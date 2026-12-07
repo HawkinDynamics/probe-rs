@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use crate::architecture::arm::{
+    ArmDebugInterface, ArmError, FullyQualifiedApAddress,
     component::TraceSink,
     memory::CoresightComponent,
     sequences::{ArmDebugSequence, ArmDebugSequenceError},
-    ArmError, ArmProbeInterface, FullyQualifiedApAddress,
 };
 use crate::session::MissingPermissions;
 
@@ -22,10 +22,10 @@ pub enum ComponentError {
     NordicNoTraceMem,
 }
 
-const RESET: u8 = 0x00;
-const ERASEALL: u8 = 0x04;
-const ERASEALLSTATUS: u8 = 0x08;
-const APPROTECTSTATUS: u8 = 0x0C;
+const RESET: u64 = 0x00;
+const ERASEALL: u64 = 0x04;
+const ERASEALLSTATUS: u64 = 0x08;
+const APPROTECTSTATUS: u64 = 0x0C;
 
 /// Marker struct indicating initialization sequencing for nRF52 family parts.
 #[derive(Debug)]
@@ -39,7 +39,7 @@ impl Nrf52 {
 
     fn is_core_unlocked(
         &self,
-        iface: &mut dyn ArmProbeInterface,
+        iface: &mut dyn ArmDebugInterface,
         ctrl_ap: &FullyQualifiedApAddress,
     ) -> Result<bool, ArmError> {
         let status = iface.read_raw_ap_register(ctrl_ap, APPROTECTSTATUS)?;
@@ -48,7 +48,7 @@ impl Nrf52 {
 }
 
 mod clock {
-    use crate::architecture::arm::{memory::ArmMemoryInterface, ArmError};
+    use crate::architecture::arm::{ArmError, memory::ArmMemoryInterface};
     use bitfield::bitfield;
 
     /// The base address of the DBGMCU component
@@ -57,7 +57,7 @@ mod clock {
     bitfield! {
         /// The TRACECONFIG register of the CLOCK peripheral. This register is described in
         /// "nRF52840 Product Specification" section 5.4.3.11
-        pub struct TraceConfig(u32);
+        pub struct TraceConfig(pub u32);
         impl Debug;
 
         pub u8, traceportspeed, set_traceportspeed: 1, 0;
@@ -85,7 +85,7 @@ mod clock {
 impl ArmDebugSequence for Nrf52 {
     fn debug_device_unlock(
         &self,
-        iface: &mut dyn ArmProbeInterface,
+        iface: &mut dyn ArmDebugInterface,
         _default_ap: &FullyQualifiedApAddress,
         permissions: &crate::Permissions,
     ) -> Result<(), ArmError> {
@@ -125,7 +125,7 @@ impl ArmDebugSequence for Nrf52 {
 
     fn trace_start(
         &self,
-        interface: &mut dyn ArmProbeInterface,
+        interface: &mut dyn ArmDebugInterface,
         components: &[CoresightComponent],
         sink: &TraceSink,
     ) -> Result<(), ArmError> {

@@ -1,0 +1,400 @@
+//! Host-side flash programming implementation.
+//!
+//! This module provides flash programming via the host PC using debug interface
+//! commands, rather than loading a flash algorithm into target RAM.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use probe_rs_target::{FlashProperties, NvmRegion, RawFlashAlgorithm, SectorDescription};
+
+use super::builder::FlashBuilder;
+use super::{FlashError, FlashLayout, FlashProgress};
+use crate::flashing::flasher::FlashData;
+use crate::flashing::host_sequence::DebugFlashSequence;
+use crate::memory::MemoryInterface;
+use crate::session::Session;
+
+/// Build a region-specific `FlashProperties` from an algorithm's full properties.
+///
+/// The algorithm's `flash_properties` covers the entire address space of all flash regions which might be noncontiguous.
+/// When building a layout for a single `NvmRegion` we need
+/// properties scoped to just that region so the sector iterator doesn't traverse phantom
+/// sectors across the large gap between MAIN flash and other flash regions
+fn region_flash_props(
+    algo_props: &FlashProperties,
+    region_range: &std::ops::Range<u64>,
+) -> FlashProperties {
+    let offset = region_range
+        .start
+        .saturating_sub(algo_props.address_range.start);
+
+    // Find the sector descriptor whose address is <= the region offset (last such entry).
+    let sector = algo_props
+        .sectors
+        .iter()
+        .rfind(|s| s.address <= offset)
+        .cloned()
+        .unwrap_or_else(|| algo_props.sectors[0]);
+
+    FlashProperties {
+        address_range: region_range.clone(),
+        page_size: algo_props.page_size,
+        erased_byte_value: algo_props.erased_byte_value,
+        program_page_timeout: algo_props.program_page_timeout,
+        erase_sector_timeout: algo_props.erase_sector_timeout,
+        // Single sector descriptor with offset 0 (relative to region start).
+        sectors: vec![SectorDescription {
+            size: sector.size,
+            address: 0,
+        }],
+    }
+}
+
+/// A region loaded for host-side flash programming.
+pub(super) struct HostLoadedRegion {
+    /// The memory region being programmed.
+    #[allow(dead_code)] // May be used for error reporting or debugging
+    pub region: NvmRegion,
+    /// The flash data to program.
+    pub data: FlashData,
+}
+
+impl HostLoadedRegion {
+    /// Returns the flash layout for this region.
+    pub fn flash_layout(&self) -> &FlashLayout {
+        self.data.layout()
+    }
+}
+
+/// A flasher that uses host-side programming via debug interface commands.
+///
+/// Instead of loading a flash algorithm into target RAM and executing it,
+/// this flasher sends commands directly to the device via the debug interface.
+/// This is used for devices like TI CC23xx/CC27xx that support SACI commands
+/// for flash programming.
+pub struct HostSideFlasher {
+    /// The debug flash sequence implementation.
+    flash_sequence: Arc<dyn DebugFlashSequence>,
+    /// The core index to use.
+    pub(super) core_index: usize,
+    /// The raw flash algorithm (for metadata like name).
+    pub(super) flash_algorithm: RawFlashAlgorithm,
+    /// Regions to program.
+    pub(super) regions: Vec<HostLoadedRegion>,
+}
+
+impl HostSideFlasher {
+    /// Create a new host-side flasher.
+    pub fn new(
+        flash_sequence: Arc<dyn DebugFlashSequence>,
+        core_index: usize,
+        raw_flash_algorithm: RawFlashAlgorithm,
+    ) -> Self {
+        Self {
+            flash_sequence,
+            core_index,
+            flash_algorithm: raw_flash_algorithm,
+            regions: Vec::new(),
+        }
+    }
+
+    /// Add a region to be programmed.
+    pub(crate) fn add_region(
+        &mut self,
+        region: NvmRegion,
+        builder: &FlashBuilder,
+        restore_unwritten_bytes: bool,
+    ) -> Result<(), FlashError> {
+        // Build region-specific flash properties from the algorithm's YAML-defined
+        // flash_properties, scoped to exactly this NvmRegion.
+        let flash_props = region_flash_props(&self.flash_algorithm.flash_properties, &region.range);
+        let layout = builder.build_sectors_and_pages_from_properties(
+            &region,
+            &flash_props,
+            restore_unwritten_bytes,
+        )?;
+
+        self.regions.push(HostLoadedRegion {
+            region,
+            data: FlashData::Raw(layout),
+        });
+        Ok(())
+    }
+
+    /// Returns the name of the flash algorithm.
+    pub fn algorithm_name(&self) -> &str {
+        &self.flash_algorithm.name
+    }
+
+    /// Host-side flashers don't support double buffering.
+    ///
+    /// Double buffering is a RAM-algorithm optimisation (two page buffers in target RAM so
+    /// programming and data transfer can overlap).  It has no meaning for host-side flash
+    /// where there is no RAM algorithm.
+    pub(super) fn double_buffering_supported(&self) -> bool {
+        false
+    }
+
+    /// Returns whether chip erase is supported, as reported by the flash sequence.
+    ///
+    /// Delegates to [`DebugFlashSequence::supports_chip_erase`] so each device can
+    /// express its own capability.  Devices that handle erase internally (e.g. a
+    /// toolbox that performs erase as part of factory programming) should return `false`
+    /// to prevent the loader issuing a redundant separate erase step.
+    pub(super) fn is_chip_erase_supported(&self, _session: &Session) -> bool {
+        self.flash_sequence.supports_chip_erase()
+    }
+
+    /// Run chip erase via the debug flash sequence.
+    pub(super) fn run_erase_all(
+        &mut self,
+        session: &mut Session,
+        progress: &mut FlashProgress<'_>,
+    ) -> Result<(), FlashError> {
+        self.run_with_flash(session, |this, session| {
+            tracing::info!("Host-side: Running chip erase");
+            progress.started_erasing();
+
+            let result =
+                this.flash_sequence
+                    .erase_all(session)
+                    .map_err(|e| FlashError::ChipEraseFailed {
+                        source: Box::new(e),
+                    });
+
+            match result.is_ok() {
+                true => progress.finished_erasing(),
+                false => progress.failed_erasing(),
+            }
+            result
+        })
+    }
+
+    /// Runs `f` between the setup and the cleanup of the flash sequence.
+    pub(super) fn run_with_flash<R>(
+        &mut self,
+        session: &mut Session,
+        f: impl FnOnce(&mut Self, &mut Session) -> Result<R, FlashError>,
+    ) -> Result<R, FlashError> {
+        // Allow the sequence to perform any required setup (e.g. enter a special
+        // programming mode or release the probe for an external toolbox).
+        self.flash_sequence
+            .prepare_flash(session)
+            .map_err(FlashError::Core)?;
+
+        let result = f(self, session);
+
+        // Allow the sequence to perform end-of-flash cleanup (e.g., exit SACI mode
+        // and reset the device so subsequent debug sessions work normally).
+        self.flash_sequence
+            .finish_flash(session)
+            .map_err(FlashError::Core)?;
+
+        result
+    }
+
+    /// Read back bytes that will be erased but are not part of the input data.
+    fn fill_unwritten(
+        &mut self,
+        session: &mut Session,
+        progress: &mut FlashProgress<'_>,
+    ) -> Result<(), FlashError> {
+        progress.started_filling();
+
+        let result = (|| {
+            let mut core = session.core(self.core_index).map_err(FlashError::Core)?;
+
+            for region in &mut self.regions {
+                let fills: Vec<_> = region
+                    .flash_layout()
+                    .fills()
+                    .iter()
+                    .map(|fill| (fill.address(), fill.size(), fill.page_index()))
+                    .collect();
+
+                for (address, size, page_index) in fills {
+                    let start = Instant::now();
+                    let layout = region.data.layout_mut();
+                    let page = &mut layout.pages[page_index];
+                    let page_offset = (address - page.address()) as usize;
+                    let page_slice = &mut page.data_mut()[page_offset..][..size as usize];
+
+                    core.read(address, page_slice).map_err(FlashError::Core)?;
+                    progress.page_filled(size, start.elapsed());
+                }
+            }
+
+            Ok(())
+        })();
+
+        match result {
+            Ok(()) => {
+                progress.finished_filling();
+                Ok(())
+            }
+            Err(error) => {
+                progress.failed_filling();
+                Err(error)
+            }
+        }
+    }
+
+    /// Program flash via the debug flash sequence.
+    ///
+    /// The caller runs this in [`run_with_flash`](Self::run_with_flash).
+    pub(super) fn program(
+        &mut self,
+        session: &mut Session,
+        progress: &mut FlashProgress<'_>,
+        restore_unwritten_bytes: bool,
+        _enable_double_buffering: bool,
+        skip_erasing: bool,
+    ) -> Result<(), FlashError> {
+        tracing::debug!("Host-side: Starting program procedure");
+
+        if restore_unwritten_bytes {
+            self.fill_unwritten(session, progress)?;
+        }
+
+        // Check whether the sequence supports whole-image programming.  If so,
+        // collect all (region, layout) pairs and call program_image() once instead
+        // of the per-page loop below.
+        let region_layouts: Vec<(&NvmRegion, &FlashLayout)> = self
+            .regions
+            .iter()
+            .map(|r| (&r.region, r.flash_layout()))
+            .collect();
+
+        progress.started_programming();
+        let whole_image = match self.flash_sequence.program_image(session, &region_layouts) {
+            Ok(whole_image) => whole_image,
+            Err(error) => {
+                progress.failed_programming();
+                return Err(FlashError::Core(error));
+            }
+        };
+
+        if whole_image {
+            // Progress reporting for whole-image: report all pages as programmed.
+            for r in &self.regions {
+                for page in r.flash_layout().pages() {
+                    progress.page_programmed(page.size() as u64, std::time::Duration::ZERO);
+                }
+            }
+            progress.finished_programming();
+            return Ok(());
+        }
+
+        // A flasher has one Erase bar and one Program bar, so all regions are erased before any
+        // is programmed.
+        if !skip_erasing && self.flash_sequence.supports_sector_erase() {
+            progress.started_erasing();
+            let result = self.erase_sectors(session);
+            match result.is_ok() {
+                true => progress.finished_erasing(),
+                false => progress.failed_erasing(),
+            }
+            result?;
+        }
+
+        progress.started_programming();
+        let result = self.program_pages(session, progress);
+        match result.is_ok() {
+            true => progress.finished_programming(),
+            false => progress.failed_programming(),
+        }
+        result
+    }
+
+    /// Erases the sectors of each region.
+    fn erase_sectors(&self, session: &mut Session) -> Result<(), FlashError> {
+        tracing::debug!("Host-side: Erasing sectors");
+        for region in &self.regions {
+            for sector in region.flash_layout().sectors() {
+                tracing::debug!(
+                    "Host-side: Erasing sector at 0x{:08X} ({} bytes)",
+                    sector.address(),
+                    sector.size()
+                );
+                self.flash_sequence
+                    .erase_sector(session, sector.address())
+                    .map_err(|e| FlashError::EraseFailed {
+                        sector_address: sector.address(),
+                        source: Box::new(e),
+                    })?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Programs the pages of each region.
+    fn program_pages(
+        &self,
+        session: &mut Session,
+        progress: &mut FlashProgress<'_>,
+    ) -> Result<(), FlashError> {
+        tracing::debug!("Host-side: Programming pages");
+        for region in &self.regions {
+            let mut t = Instant::now();
+            for page in region.flash_layout().pages() {
+                tracing::debug!(
+                    "Host-side: Programming page at 0x{:08X} ({} bytes)",
+                    page.address(),
+                    page.data().len()
+                );
+                self.flash_sequence
+                    .program(session, page.address(), page.data())
+                    .map_err(|e| FlashError::PageWrite {
+                        page_address: page.address(),
+                        source: Box::new(e),
+                    })?;
+
+                progress.page_programmed(page.size() as u64, t.elapsed());
+                t = Instant::now();
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Returns a copy of the region and the layout of each region.
+    pub(super) fn layouts(&self) -> Vec<(NvmRegion, FlashLayout)> {
+        self.regions
+            .iter()
+            .map(|region| (region.region.clone(), region.data.layout().clone()))
+            .collect()
+    }
+
+    /// Returns `true` if a download can skip single sectors.
+    pub(super) fn can_skip_sectors(&self) -> bool {
+        self.flash_sequence.supports_sector_erase()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn region_flash_props_preserves_program_page_size() {
+        let properties = FlashProperties {
+            address_range: 0x0800_0000..0x0810_0000,
+            page_size: 32,
+            erased_byte_value: 0xff,
+            program_page_timeout: 100,
+            erase_sector_timeout: 30_000,
+            sectors: vec![SectorDescription {
+                size: 0x1000,
+                address: 0,
+            }],
+        };
+
+        let scoped = region_flash_props(&properties, &(0x0800_1000..0x0800_3000));
+
+        assert_eq!(scoped.page_size, 32);
+        assert_eq!(scoped.sectors[0].size, 0x1000);
+        assert_eq!(scoped.sectors[0].address, 0);
+    }
+}

@@ -1,5 +1,6 @@
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
+use probe_rs::probe::{DebugProbeSelector, WireProtocol};
 use probe_rs_target::ChipFamily;
 use std::{
     env::current_dir,
@@ -7,14 +8,14 @@ use std::{
     num::ParseIntError,
     path::{Path, PathBuf},
 };
-use tracing_subscriber::{filter::LevelFilter, EnvFilter};
+use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 
 use target_gen::{
     commands::{
         elf::{cmd_elf, serialize_to_yaml_string},
         test::cmd_test,
     },
-    generate,
+    generate, yaml_update,
 };
 
 #[derive(clap::Parser)]
@@ -24,7 +25,7 @@ enum TargetGen {
         #[clap(
             value_name = "INPUT",
             value_parser,
-            help = "A Pack file or the unziped Pack directory."
+            help = "A Pack file or the unzipped Pack directory."
         )]
         input: PathBuf,
         #[clap(
@@ -104,11 +105,26 @@ enum TargetGen {
         /// Name of the flash algorithm to test
         #[clap(long = "name", short = 'n')]
         name: Option<String>,
+        /// Use this flag to select a specific probe in the list.
+        ///
+        /// Use '--probe VID:PID' or '--probe VID:PID:Serial' if you have more than one
+        /// probe with the same VID:PID.",
+        #[arg(long)]
+        probe: Option<DebugProbeSelector>,
+        /// Speed to run the probe at
+        #[clap(long = "speed", default_value = None)]
+        speed: Option<u32>,
+        /// Protocol to use for the probe
+        #[clap(long = "protocol", default_value = None)]
+        protocol: Option<WireProtocol>,
     },
     /// Loads and updates target description from YAML files.
     Reformat {
         /// The path of the YAML definition file or folder.
         yaml_path: PathBuf,
+        /// Do not write the files, fail if any of them would change.
+        #[clap(long)]
+        check: bool,
     },
 }
 
@@ -118,6 +134,8 @@ pub fn parse_u64(input: &str) -> Result<u64, ParseIntError> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    probe_rs_espressif::register_plugin();
+
     tracing_subscriber::fmt()
         .compact()
         .with_env_filter(
@@ -158,6 +176,9 @@ async fn main() -> Result<()> {
             test_start_sector_address,
             chip,
             name,
+            speed,
+            protocol,
+            probe,
         } => cmd_test(
             target_artifact.as_path(),
             template_path.as_path(),
@@ -165,25 +186,11 @@ async fn main() -> Result<()> {
             test_start_sector_address,
             chip,
             name,
+            probe,
+            speed,
+            protocol,
         )?,
-        TargetGen::Reformat { yaml_path } => {
-            if yaml_path.is_dir() {
-                let entries = std::fs::read_dir(&yaml_path).context(format!(
-                    "Failed to read directory '{}'.",
-                    yaml_path.display()
-                ))?;
-
-                for entry in entries {
-                    let entry = entry.context("Failed to read directory entry.")?;
-                    let path = entry.path();
-                    if path.extension().map_or(false, |ext| ext == "yaml") {
-                        refresh_yaml(&path)?;
-                    }
-                }
-            } else {
-                refresh_yaml(&yaml_path)?;
-            }
-        }
+        TargetGen::Reformat { yaml_path, check } => cmd_reformat(&yaml_path, check)?,
     }
 
     println!("Finished in {:?}", t.elapsed());
@@ -267,19 +274,74 @@ async fn cmd_arm(out_dir: Option<PathBuf>, chip_family: Option<String>, list: bo
     Ok(())
 }
 
-fn refresh_yaml(yaml_path: &Path) -> Result<()> {
-    let yaml = std::fs::read_to_string(yaml_path)
-        .context(format!("Failed to read file '{}'.", yaml_path.display()))?;
+/// Handle the reformat subcommand. With `check`, fail instead of writing the files that would
+/// change.
+fn cmd_reformat(yaml_path: &Path, check: bool) -> Result<()> {
+    let mut unformatted = 0;
+    for path in yaml_files(yaml_path)? {
+        let original = std::fs::read_to_string(&path)
+            .context(format!("Failed to read file '{}'.", path.display()))?;
+        let reformatted = reformat_yaml(&path, &original)?;
+        if reformatted == original {
+            continue;
+        }
 
-    let family = serde_yaml::from_str::<ChipFamily>(&yaml)
-        .context(format!("Failed to parse file '{}'.", yaml_path.display()))?;
+        if check {
+            println!("Not formatted: {}", path.display());
+            unformatted += 1;
+        } else {
+            std::fs::write(&path, reformatted)
+                .context(format!("Failed to write file '{}'.", path.display()))?;
+        }
+    }
 
-    let yaml = serialize_to_yaml_string(&family)?;
-
-    std::fs::write(yaml_path, yaml)
-        .context(format!("Failed to write file '{}'.", yaml_path.display()))?;
+    ensure!(
+        unformatted == 0,
+        "{unformatted} target description(s) are not formatted. Run `target-gen reformat` on them."
+    );
 
     Ok(())
+}
+
+/// `yaml_path` itself, or the YAML files in it if it is a directory.
+fn yaml_files(yaml_path: &Path) -> Result<Vec<PathBuf>> {
+    if !yaml_path.is_dir() {
+        return Ok(vec![yaml_path.to_owned()]);
+    }
+
+    let entries = std::fs::read_dir(yaml_path).context(format!(
+        "Failed to read directory '{}'.",
+        yaml_path.display()
+    ))?;
+
+    let mut paths = vec![];
+    for entry in entries {
+        let path = entry.context("Failed to read directory entry.")?.path();
+        if path
+            .extension()
+            .is_some_and(|ext| ext == "yaml" || ext == "yml")
+        {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+fn reformat_yaml(yaml_path: &Path, yaml: &str) -> Result<String> {
+    let family = yaml_serde::from_str::<ChipFamily>(yaml)
+        .context(format!("Failed to parse file '{}'.", yaml_path.display()))?;
+
+    match yaml_update::reformat(yaml, &family) {
+        Ok(yaml) => Ok(yaml),
+        Err(error) => {
+            log::warn!(
+                "Rewriting the whole of '{}', comments are lost: {error:#}",
+                yaml_path.display()
+            );
+            serialize_to_yaml_string(&family)
+        }
+    }
 }
 
 fn save_files(out_dir: &Path, families: &[ChipFamily]) -> Result<()> {

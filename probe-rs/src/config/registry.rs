@@ -2,15 +2,11 @@
 
 use super::{Chip, ChipFamily, ChipInfo, Core, Target, TargetDescriptionSource};
 use crate::config::CoreType;
-use once_cell::sync::Lazy;
-use parking_lot::{RwLock, RwLockReadGuard};
+use parking_lot::RwLock;
 use probe_rs_target::{CoreAccessOptions, RiscvCoreAccessOptions};
+use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::io::Read;
-use std::ops::Deref;
-
-static REGISTRY: Lazy<RwLock<Registry>> =
-    Lazy::new(|| RwLock::new(Registry::from_builtin_families()));
+use std::sync::LazyLock;
 
 /// Error type for all errors which occur when working
 /// with the internal registry of targets.
@@ -27,7 +23,7 @@ pub enum RegistryError {
     /// An IO error occurred when trying to read a target description file.
     Io(#[from] std::io::Error),
     /// An error occurred while deserializing a YAML target description file.
-    Yaml(#[from] serde_yaml::Error),
+    Yaml(#[from] yaml_serde::Error),
     /// Invalid chip family definition ({0.name}): {1}
     InvalidChipFamilyDefinition(Box<ChipFamily>, String),
 }
@@ -97,13 +93,17 @@ fn add_generic_targets(vec: &mut Vec<ChipFamily>) {
                 name: "riscv".to_owned(),
                 part: None,
                 svd: None,
+                memory_ports: vec![],
                 documentation: HashMap::new(),
+                package_variants: vec![],
                 cores: vec![Core {
                     name: "core".to_owned(),
                     core_type: CoreType::Riscv,
                     core_access_options: CoreAccessOptions::Riscv(RiscvCoreAccessOptions {
                         hart_id: None,
                         jtag_tap: None,
+                        mem_ap: None,
+                        memory_access: vec![],
                     }),
                 }],
                 memory_map: vec![],
@@ -111,6 +111,40 @@ fn add_generic_targets(vec: &mut Vec<ChipFamily>) {
                 rtt_scan_ranges: None,
                 jtag: None,
                 default_binary_format: None,
+                skip_reset_on_ram_boot: false,
+            }],
+            flash_algorithms: vec![],
+            source: TargetDescriptionSource::Generic,
+        },
+        ChipFamily {
+            name: "Generic RISC-V 64-bit".to_owned(),
+            manufacturer: None,
+            pack_file_release: None,
+            generated_from_pack: false,
+            chip_detection: vec![],
+            variants: vec![Chip {
+                name: "riscv64".to_owned(),
+                part: None,
+                svd: None,
+                documentation: HashMap::new(),
+                package_variants: vec![],
+                cores: vec![Core {
+                    name: "core".to_owned(),
+                    core_type: CoreType::Riscv64,
+                    core_access_options: CoreAccessOptions::Riscv(RiscvCoreAccessOptions {
+                        hart_id: None,
+                        jtag_tap: None,
+                        mem_ap: None,
+                        memory_access: vec![],
+                    }),
+                }],
+                memory_ports: vec![],
+                memory_map: vec![],
+                flash_algorithms: vec![],
+                rtt_scan_ranges: None,
+                jtag: None,
+                default_binary_format: None,
+                skip_reset_on_ram_boot: false,
             }],
             flash_algorithms: vec![],
             source: TargetDescriptionSource::Generic,
@@ -119,16 +153,28 @@ fn add_generic_targets(vec: &mut Vec<ChipFamily>) {
 }
 
 /// Registry of all available targets.
-struct Registry {
+#[derive(Default)]
+pub struct Registry {
     /// All the available chips.
     families: Vec<ChipFamily>,
 }
 
+/// The targets built into probe-rs. They are decoded on first use.
+static BUILTIN_TARGETS: LazyLock<Vec<ChipFamily>> = LazyLock::new(builtin_targets);
+
+/// The targets added by plugins. They are stored separately so that adding a target does not
+/// decode [`BUILTIN_TARGETS`].
+static PLUGIN_TARGETS: RwLock<Vec<ChipFamily>> = RwLock::new(Vec::new());
+
+pub fn add_builtin_target(family: ChipFamily) {
+    PLUGIN_TARGETS.write().push(family);
+}
+
 #[cfg(feature = "builtin-targets")]
 fn builtin_targets() -> Vec<ChipFamily> {
-    const BUILTIN_TARGETS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/targets.bincode"));
+    const BUILTIN_TARGETS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/targets.postcard"));
 
-    bincode::deserialize(BUILTIN_TARGETS)
+    postcard::from_bytes(BUILTIN_TARGETS)
         .expect("Failed to deserialize builtin targets. This is a bug")
 }
 
@@ -138,8 +184,18 @@ fn builtin_targets() -> Vec<ChipFamily> {
 }
 
 impl Registry {
-    fn from_builtin_families() -> Self {
-        let mut families = builtin_targets();
+    /// Create a new registry.
+    pub fn new() -> Self {
+        Self { families: vec![] }
+    }
+
+    /// Add a target from the built-in targets.
+    pub fn from_builtin_families() -> Self {
+        // TODO: we could handle the registry as an overlay on top of the builtin targets, which would
+        // avoid cloning the data while keeping it extendable. Basically, at each access, look through
+        // the overlay, then look through the builtin targets.
+        let mut families = BUILTIN_TARGETS.to_vec();
+        families.extend(PLUGIN_TARGETS.read().iter().cloned());
 
         add_generic_targets(&mut families);
 
@@ -150,41 +206,72 @@ impl Registry {
         Self { families }
     }
 
-    fn get_target_by_name(&self, name: impl AsRef<str>) -> Result<Target, RegistryError> {
-        let (target, _) = self.get_target_and_family_by_name(name.as_ref())?;
+    /// Returns the list of chip families.
+    pub fn families(&self) -> &[ChipFamily] {
+        &self.families
+    }
+
+    /// Returns a particular target by its name.
+    pub fn get_target_by_name(&self, name: impl AsRef<str>) -> Result<Target, RegistryError> {
+        let (family, chip, package) = self.find_chip(name.as_ref())?;
+
+        let mut target = self.get_target(family, chip);
+        target.name = package.to_string();
         Ok(target)
     }
 
-    fn get_target_and_family_by_name(
+    /// Returns the chip variant that `name` selects, and its family. `name` can be the name of
+    /// the variant or of one of its packages, and selects the same chip as in
+    /// [`Registry::get_target_by_name`].
+    pub fn get_family_and_chip_by_name(
         &self,
         name: &str,
-    ) -> Result<(Target, ChipFamily), RegistryError> {
-        tracing::debug!("Searching registry for chip with name {}", name);
+    ) -> Result<(&ChipFamily, &Chip), RegistryError> {
+        let (family, chip, _) = self.find_chip(name)?;
+        Ok((family, chip))
+    }
+
+    /// Finds the chip variant that `name` selects, its family, and the package name that matched.
+    fn find_chip(&self, name: &str) -> Result<(&ChipFamily, &Chip, &str), RegistryError> {
+        tracing::debug!("Searching registry for chip with name {name}");
 
         // Try get the corresponding chip.
         let mut selected_family_and_chip = None;
         let mut exact_matches = 0;
         let mut partial_matches = Vec::new();
         for family in self.families.iter() {
-            for variant in family.variants.iter() {
-                if match_name_prefix(&variant.name, name) {
-                    if variant.name.len() == name.len() {
-                        tracing::debug!("Exact match for chip name: {}", variant.name);
-                        exact_matches += 1;
-                    } else {
-                        tracing::debug!("Partial match for chip name: {}", variant.name);
-                        partial_matches.push(variant.name.as_str());
-                        // Only select partial match if we don't have an exact match yet
-                        if exact_matches > 0 {
+            for (variant, package) in family
+                .variants
+                .iter()
+                .flat_map(|chip| chip.package_variants().map(move |p| (chip, p)))
+            {
+                if match_name_prefix(package, name) {
+                    match package.len().cmp(&name.len()) {
+                        Ordering::Less => {
+                            // The user specified more than the current package name, so we can't
+                            // accept this as a match.
                             continue;
                         }
+                        Ordering::Equal => {
+                            tracing::debug!("Exact match for chip name: {package}");
+                            exact_matches += 1;
+                        }
+                        Ordering::Greater => {
+                            tracing::debug!("Partial match for chip name: {package}");
+                            partial_matches.push(package.as_str());
+                            // Only select partial match if we don't have an exact match yet
+                            if exact_matches > 0 {
+                                continue;
+                            }
+                        }
                     }
-                    selected_family_and_chip = Some((family, variant));
+
+                    selected_family_and_chip = Some((family, variant, package));
                 }
             }
         }
 
-        let Some((family, chip)) = selected_family_and_chip else {
+        let Some((family, chip, package)) = selected_family_and_chip else {
             return Err(RegistryError::ChipNotFound(name.to_string()));
         };
 
@@ -194,7 +281,7 @@ impl Registry {
                 1 => {
                     tracing::warn!(
                         "Found chip {} which matches given partial name {}. Consider specifying its full name.",
-                        chip.name,
+                        package,
                         name,
                     );
                 }
@@ -221,19 +308,19 @@ impl Registry {
             }
         }
 
-        if !chip.name.eq_ignore_ascii_case(name) {
+        if !package.eq_ignore_ascii_case(name) {
             tracing::warn!(
                 "Matching {} based on wildcard. Consider specifying the chip as {} instead.",
                 name,
-                chip.name,
+                package,
             );
         }
 
-        let targ = self.get_target(family, chip);
-        Ok((targ, family.clone()))
+        Ok((family, chip, package))
     }
 
-    fn get_targets_by_family_name(&self, name: &str) -> Result<Vec<String>, RegistryError> {
+    /// Get all target names in a given family.
+    pub fn get_targets_by_family_name(&self, name: &str) -> Result<Vec<String>, RegistryError> {
         let mut found_family = None;
         let mut exact_matches = 0;
         for family in self.families.iter() {
@@ -257,14 +344,22 @@ impl Registry {
         Ok(family.variants.iter().map(|v| v.name.to_string()).collect())
     }
 
-    fn search_chips(&self, name: &str) -> Vec<String> {
-        tracing::debug!("Searching registry for chip with name {}", name);
+    /// Search for a chip.
+    ///
+    /// This function returns chips that have the given name as a prefix, with any lowercase `x`
+    /// characters in the prefix matching any character in the chip name.
+    pub fn search_chips(&self, name: &str) -> Vec<String> {
+        tracing::debug!("Searching registry for chip with name {name}");
 
         let mut targets = Vec::new();
 
         for family in &self.families {
-            for variant in family.variants.iter() {
-                if match_name_prefix(name, &variant.name) {
+            for (variant, package) in family
+                .variants
+                .iter()
+                .flat_map(|chip| chip.package_variants().map(move |p| (chip, p)))
+            {
+                if match_name_prefix(name, package.as_str()) {
                     targets.push(variant.name.to_string());
                 }
             }
@@ -273,7 +368,10 @@ impl Registry {
         targets
     }
 
-    fn get_target_by_chip_info(&self, chip_info: ChipInfo) -> Result<Target, RegistryError> {
+    pub(crate) fn get_target_by_chip_info(
+        &self,
+        chip_info: ChipInfo,
+    ) -> Result<Target, RegistryError> {
         let (family, chip) = match chip_info {
             ChipInfo::Arm(chip_info) => {
                 // Try get the corresponding chip.
@@ -318,12 +416,8 @@ impl Registry {
         Target::new(family, chip)
     }
 
-    fn add_target_from_yaml<R>(&mut self, yaml_reader: R) -> Result<String, RegistryError>
-    where
-        R: Read,
-    {
-        let family: ChipFamily = serde_yaml::from_reader(yaml_reader)?;
-
+    /// Add a target family to the registry.
+    pub fn add_target_family(&mut self, family: ChipFamily) -> Result<String, RegistryError> {
         validate_family(&family).map_err(|error| {
             RegistryError::InvalidChipFamilyDefinition(Box::new(family.clone()), error)
         })?;
@@ -337,86 +431,12 @@ impl Registry {
 
         Ok(family_name)
     }
-}
 
-/// Get a target from the internal registry based on its name.
-pub fn get_target_by_name(name: impl AsRef<str>) -> Result<Target, RegistryError> {
-    REGISTRY.read_recursive().get_target_by_name(name)
-}
-
-/// Get a target & chip family from the internal registry based on its name.
-pub fn get_target_and_family_by_name(
-    name: impl AsRef<str>,
-) -> Result<(Target, ChipFamily), RegistryError> {
-    REGISTRY
-        .read_recursive()
-        .get_target_and_family_by_name(name.as_ref())
-}
-
-/// Get all target from the internal registry based on its family name.
-pub fn get_targets_by_family_name(
-    family_name: impl AsRef<str>,
-) -> Result<Vec<String>, RegistryError> {
-    REGISTRY
-        .read_recursive()
-        .get_targets_by_family_name(family_name.as_ref())
-}
-
-/// Returns targets from the internal registry that match the given name.
-pub fn search_chips(name: impl AsRef<str>) -> Result<Vec<String>, RegistryError> {
-    Ok(REGISTRY.read_recursive().search_chips(name.as_ref()))
-}
-
-/// Try to retrieve a target based on [ChipInfo] read from a target.
-pub(crate) fn get_target_by_chip_info(chip_info: ChipInfo) -> Result<Target, RegistryError> {
-    REGISTRY.read_recursive().get_target_by_chip_info(chip_info)
-}
-
-/// Parse a target description and add the contained targets
-/// to the internal target registry.
-///
-/// # Examples
-///
-/// ## Add targets from a YAML file
-///
-/// ```no_run
-/// use std::path::Path;
-/// use std::fs::File;
-///
-/// let file = File::open(Path::new("/path/target.yaml"))?;
-/// probe_rs::config::add_target_from_yaml(file)?;
-///
-/// # Ok::<(), anyhow::Error>(())
-/// ```
-///
-/// ## Add targets from a embedded YAML file
-///
-/// ```ignore
-/// const BUILTIN_TARGET_YAML: &[u8] = include_bytes!("/path/target.yaml");
-/// probe_rs::config::add_target_from_yaml(BUILTIN_TARGET_YAML)?;
-/// ```
-pub fn add_target_from_yaml<R>(yaml_reader: R) -> Result<String, RegistryError>
-where
-    R: Read,
-{
-    REGISTRY.write().add_target_from_yaml(yaml_reader)
-}
-
-/// Get a list of all families which are contained in the internal
-/// registry.
-///
-/// As opposed to `families()` this function does not clone the families, but using it is
-/// slightly more cumbersome.
-pub fn families_ref() -> impl Deref<Target = [ChipFamily]> {
-    RwLockReadGuard::map(REGISTRY.read_recursive(), |registry| {
-        registry.families.as_slice()
-    })
-}
-
-/// Get a list of all families which are contained in the internal
-/// registry.
-pub fn families() -> Vec<ChipFamily> {
-    families_ref().to_vec()
+    /// Add a target family to the registry from a YAML-formatted string.
+    pub fn add_target_family_from_yaml(&mut self, yaml: &str) -> Result<String, RegistryError> {
+        let family: ChipFamily = yaml_serde::from_str(yaml)?;
+        self.add_target_family(family)
+    }
 }
 
 /// See if `name` matches the start of `pattern`, treating any lower-case `x`
@@ -439,8 +459,12 @@ fn validate_family(family: &ChipFamily) -> Result<(), String> {
 
     // We can't have this in the `validate` method as we need information that is not available in
     // probe-rs-target.
+    #[cfg(feature = "builtin-formats")]
     for target in family.variants() {
-        crate::flashing::FormatKind::from_optional(target.default_binary_format.as_deref())?;
+        if let Some(format) = target.default_binary_format.as_deref() {
+            crate::flashing::image_format(format)
+                .ok_or_else(|| format!("Unknown image format {format}"))?;
+        }
     }
 
     Ok(())
@@ -448,10 +472,7 @@ fn validate_family(family: &ChipFamily) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use crate::flashing::FlashAlgorithm;
-
     use super::*;
-    use std::fs::File;
     type TestResult = Result<(), RegistryError>;
 
     // Need to synchronize this with probe-rs/tests/scan_chain_test.yaml
@@ -491,7 +512,8 @@ mod tests {
     fn try_fetch3() {
         let registry = Registry::from_builtin_families();
         // ok: unique substring match
-        assert!(registry.get_target_by_name("STM32G081RBI").is_ok());
+        let target = registry.get_target_by_name("STM32G081RBI").unwrap();
+        assert_eq!(target.name, "STM32G081RBIx");
     }
 
     #[cfg(feature = "builtin-targets")]
@@ -499,7 +521,21 @@ mod tests {
     fn try_fetch4() {
         let registry = Registry::from_builtin_families();
         // ok: unique exact match
-        assert!(registry.get_target_by_name("nrf51822_Xxaa").is_ok());
+        let target = registry.get_target_by_name("nrf51822_Xxaa").unwrap();
+        assert_eq!(target.name, "nRF51822_xxAA");
+    }
+
+    #[cfg(feature = "builtin-targets")]
+    #[test]
+    fn package_name_selects_its_variant() {
+        let registry = Registry::from_builtin_families();
+
+        let (family, chip) = registry
+            .get_family_and_chip_by_name("STM32G030C6Tx")
+            .unwrap();
+
+        assert_eq!(family.name, "STM32G0 Series");
+        assert_eq!(chip.name, "STM32G030C6");
     }
 
     #[test]
@@ -532,27 +568,38 @@ mod tests {
             })
             .for_each(|target| {
                 // Walk through the flash algorithms and cores and try to create each one.
+                #[cfg(feature = "builtin-formats")]
                 for raw_flash_algo in target.flash_algorithms.iter() {
                     for core in raw_flash_algo.cores.iter() {
-                        FlashAlgorithm::assemble_from_raw_with_core(raw_flash_algo, core, &target)
-                            .unwrap_or_else(|error| {
-                                panic!(
-                                    "Failed to initialize flash algorithm ({}, {}, {core}): {}",
-                                    &target.name, &raw_flash_algo.name, error
-                                )
-                            });
+                        crate::flashing::FlashAlgorithm::assemble_from_raw_with_core(
+                            raw_flash_algo,
+                            core,
+                            &target,
+                        )
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "Failed to initialize flash algorithm ({}, {}, {core}): {error}",
+                                target.name, raw_flash_algo.name
+                            )
+                        });
                     }
                 }
+
+                // Avoid warning when `flashing` feature is not enabled
+                #[cfg(not(feature = "builtin-formats"))]
+                let _ = target;
             });
     }
 
     #[test]
     fn add_targets_with_and_without_scanchain() -> TestResult {
-        let file = File::open("tests/scan_chain_test.yaml")?;
-        add_target_from_yaml(file)?;
+        let mut registry = Registry::new();
+
+        let file = std::fs::read_to_string("tests/scan_chain_test.yaml")?;
+        registry.add_target_family_from_yaml(&file)?;
 
         // Check that the scan chain can read from a target correctly
-        let mut target = get_target_by_name("FULL_SCAN_CHAIN").unwrap();
+        let mut target = registry.get_target_by_name("FULL_SCAN_CHAIN").unwrap();
         let scan_chain = target.jtag.unwrap().scan_chain.unwrap();
         for device in scan_chain {
             if device.name == Some("core0".to_string()) {
@@ -563,15 +610,15 @@ mod tests {
         }
 
         // Now check that a device without a scan chain is read correctly
-        target = get_target_by_name("NO_JTAG_INFO").unwrap();
+        target = registry.get_target_by_name("NO_JTAG_INFO").unwrap();
         assert_eq!(target.jtag, None);
 
         // Now check that a device without a scan chain is read correctly
-        target = get_target_by_name("NO_SCAN_CHAIN").unwrap();
+        target = registry.get_target_by_name("NO_SCAN_CHAIN").unwrap();
         assert_eq!(target.jtag.unwrap().scan_chain, None);
 
         // Check a device with a minimal scan chain
-        target = get_target_by_name("PARTIAL_SCAN_CHAIN").unwrap();
+        target = registry.get_target_by_name("PARTIAL_SCAN_CHAIN").unwrap();
         let scan_chain = target.jtag.unwrap().scan_chain.unwrap();
         assert_eq!(scan_chain[0].ir_len, Some(FIRST_IR_LENGTH));
         assert_eq!(scan_chain[1].ir_len, Some(SECOND_IR_LENGTH));

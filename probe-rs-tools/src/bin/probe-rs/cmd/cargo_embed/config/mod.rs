@@ -1,14 +1,14 @@
 use anyhow::bail;
-use figment::{
-    providers::{Format, Json, Toml, Yaml},
+use figment2::{
     Figment,
+    providers::{Format, Json, Toml, Yaml},
 };
 use probe_rs::probe::WireProtocol;
-use probe_rs::rtt::ChannelMode;
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
-use crate::util::{logging::LevelFilter, rtt::DataFormat};
+use crate::util::logging::LevelFilter;
+use probe_rs_rpc::rtt_config::{ChannelMode, DataFormat};
 
 use super::rttui::tab::TabConfig;
 
@@ -28,6 +28,7 @@ pub struct Config {
     pub probe: Probe,
     pub rtt: Rtt,
     pub gdb: Gdb,
+    pub remote: Remote,
 }
 
 /// The probe config struct holding all the possible probe options.
@@ -36,8 +37,12 @@ pub struct Config {
 pub struct Probe {
     pub usb_vid: Option<String>,
     pub usb_pid: Option<String>,
+    pub interface: Option<u8>,
     pub serial: Option<String>,
-    pub protocol: WireProtocol,
+    /// Wire protocol to talk to the target with.
+    ///
+    /// Falls back to the probe default.
+    pub protocol: Option<WireProtocol>,
     pub speed: Option<u32>,
 }
 
@@ -45,12 +50,24 @@ pub struct Probe {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Flashing {
+    /// Whether or not the target should be flashed.
     pub enabled: bool,
+    /// Whether or not bytes erased but not rewritten with data from the ELF
+    /// should be restored with their contents before erasing.
     pub restore_unwritten_bytes: bool,
+    /// The path where an SVG of the assembled flash layout should be written to.
     pub flash_layout_output_path: Option<String>,
+    /// Triggers a full chip erase instead of a page by page erase.
     pub do_chip_erase: bool,
+    /// Whether to disable double buffering.
     pub disable_double_buffering: bool,
+    /// Whether to compare each erase sector with the image before flashing, to skip the sectors
+    /// that are up to date.
+    pub preverify: bool,
+    /// Whether to verify flash contents after downloading.
     pub verify: bool,
+    /// Whether to read RTT output from the flash loader.
+    pub read_flasher_rtt: bool,
 }
 
 /// The reset config struct holding all the possible reset options.
@@ -73,10 +90,9 @@ pub struct General {
     pub connect_under_reset: bool,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-// Note: default values are defined in `RttChannelConfig`.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct UpChannelConfig {
-    pub channel: usize,
+    pub channel: u32,
     #[serde(default)]
     pub mode: Option<ChannelMode>,
     #[serde(default)]
@@ -96,7 +112,7 @@ pub struct UpChannelConfig {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DownChannelConfig {
-    pub channel: usize,
+    pub channel: u32,
     #[serde(default)]
     pub mode: Option<ChannelMode>,
 }
@@ -125,7 +141,7 @@ pub struct Rtt {
 
 impl Rtt {
     /// Returns the configuration for the specified up channel number, if it exists.
-    pub fn up_channel_config(&self, channel_number: usize) -> Option<&UpChannelConfig> {
+    pub fn up_channel_config(&self, channel_number: u32) -> Option<&UpChannelConfig> {
         self.up_channels
             .iter()
             .find(|ch| ch.channel == channel_number)
@@ -158,6 +174,14 @@ mod duration_ms {
 pub struct Gdb {
     pub enabled: bool,
     pub gdb_connection_string: Option<String>,
+}
+
+/// Remote RPC connection options for cargo-embed.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Remote {
+    pub host: Option<String>,
+    pub token: Option<String>,
 }
 
 impl Configs {
@@ -201,6 +225,21 @@ impl Configs {
         Configs { figment: figments }
     }
 
+    pub fn merge(&mut self, conf_file: PathBuf) -> anyhow::Result<()> {
+        let original = self.figment.clone();
+        self.figment = match conf_file.extension().and_then(|e| e.to_str()) {
+            Some("toml") => original.merge(Toml::file(conf_file).nested()),
+            Some("json") => original.merge(Json::file(conf_file).nested()),
+            Some("yml" | "yaml") => original.merge(Yaml::file(conf_file).nested()),
+            _ => {
+                return Err(anyhow::anyhow!(
+                    "File format not recognized from extension (supported: .toml, .json, .yaml / .yml)"
+                ));
+            }
+        };
+        Ok(())
+    }
+
     pub fn prof_names(&self) -> Vec<String> {
         self.figment
             .profiles()
@@ -217,7 +256,7 @@ impl Configs {
             .iter()
             .any(|p| p.to_lowercase() == name.to_lowercase());
 
-        let figext: figment::error::Result<Config> = self.figment.select(name).extract();
+        let figext: figment2::error::Result<Config> = self.figment.select(name).extract();
         match figext {
             Err(figerr) => {
                 // Join all the figment errors into a multiline string.
@@ -233,7 +272,7 @@ impl Configs {
             Ok(config) => {
                 // Gross errors (e.g. config file syntax problems) have already been caught by the
                 // other match arm.  Guard against Figment coercing previously undefined profiles
-                // into existance.
+                // into existence.
                 if !requested_profile_defined {
                     bail!(
                         "the requested configuration profile \"{}\" hasn't been defined (defined profiles: {})",
@@ -263,6 +302,9 @@ impl Configs {
 
 #[cfg(test)]
 mod test {
+    use figment2::providers::{Format, Toml};
+    use probe_rs::probe::WireProtocol;
+
     use super::Configs;
 
     #[test]
@@ -271,16 +313,43 @@ mod test {
         let configs = Configs::new(std::env::current_dir().unwrap());
         let _config = configs.select_defined("default").unwrap();
     }
+    /// An explicitly configured protocol still reaches the config.
     #[test]
-    fn non_existant_profile_is_error() {
-        // Selecting a non-existant profile.
+    fn explicit_protocol_is_preserved() {
+        let mut configs = Configs::new(std::env::current_dir().unwrap());
+        configs.figment = configs.figment.merge(
+            Toml::string(
+                r#"
+                [default.probe]
+                protocol = "Jtag"
+                "#,
+            )
+            .nested(),
+        );
+        let config = configs.select_defined("default").unwrap();
+
+        assert_eq!(config.probe.protocol, Some(WireProtocol::Jtag));
+    }
+    #[test]
+    fn non_existent_profile_is_error() {
+        // Selecting a non-existent profile.
         let configs = Configs::new(std::env::current_dir().unwrap());
-        let _noprofile = configs.select_defined("nonexxistantprofle").unwrap_err();
+        let _noprofile = configs.select_defined("nonexistentprofile").unwrap_err();
     }
     #[test]
     fn unknown_config_items_in_config_fail() {
         // Selecting a profile with an invalid item.
         let configs = Configs::new_with_test_data(std::env::current_dir().unwrap());
         let _superfluous: anyhow::Error = configs.select_defined("default").unwrap_err();
+    }
+    #[test]
+    fn file_name_patterns() {
+        // Existence of files is not tested here, so it is fine to use a file that does not exist
+        Configs::new(std::env::current_dir().unwrap())
+            .merge("nonexistent-file.yml".into())
+            .unwrap();
+        Configs::new(std::env::current_dir().unwrap())
+            .merge("nonexistent-file.unknown".into())
+            .unwrap_err();
     }
 }

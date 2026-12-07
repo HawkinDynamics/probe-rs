@@ -8,19 +8,19 @@
 
 use super::super::memory::romtable::CoresightComponent;
 use super::DebugComponentInterface;
-use crate::architecture::arm::{ArmError, ArmProbeInterface};
-use crate::{memory_mapped_bitfield_register, Error};
+use crate::architecture::arm::{ArmDebugInterface, ArmError};
+use crate::{Error, memory_mapped_bitfield_register};
 
 /// A struct representing a DWT unit on target.
 pub struct Dwt<'a> {
     component: &'a CoresightComponent,
-    interface: &'a mut dyn ArmProbeInterface,
+    interface: &'a mut dyn ArmDebugInterface,
 }
 
 impl<'a> Dwt<'a> {
     /// Creates a new DWT component representation.
     pub fn new(
-        interface: &'a mut dyn ArmProbeInterface,
+        interface: &'a mut dyn ArmDebugInterface,
         component: &'a CoresightComponent,
     ) -> Self {
         Dwt {
@@ -62,7 +62,7 @@ impl<'a> Dwt<'a> {
         mask.store_unit(self.component, self.interface, unit)?;
 
         let mut function = Function::load_unit(self.component, self.interface, unit)?;
-        function.set_datavsize(0x10);
+        function.set_datavsize(0b10);
         function.set_emitrange(false);
         function.set_datavmatch(false);
         function.set_cycmatch(false);
@@ -100,10 +100,36 @@ impl<'a> Dwt<'a> {
         ctrl.set_postpreset(0x3);
         ctrl.store(self.component, self.interface)
     }
+
+    /// Disable PC sample trace output
+    pub fn disable_pc_sampling(&mut self) -> Result<(), ArmError> {
+        let mut ctrl = Ctrl::load(self.component, self.interface)?;
+        ctrl.set_pcsamplena(false);
+        ctrl.set_cyctap(false);
+        ctrl.set_postpreset(0x0);
+        ctrl.store(self.component, self.interface)
+    }
+
+    /// Read the program counter sample register for the PC value.
+    ///
+    /// This is an optional DWT component, so your DWT may not implement
+    /// it. An implementation that doesn't include this component returns
+    /// zero.
+    ///
+    /// Make sure that tracing is enabled. Otherwise, the value is unknown.
+    ///
+    /// The PC value is `!0` if the processor is in a debug state or another
+    /// state that disables the DWT.
+    ///
+    /// For more information, see section C1.8.5 of the ARMv7-M architecture
+    /// reference manual.
+    pub fn read_pcsr(&mut self) -> Result<u32, ArmError> {
+        Ok(Pcsr::load(self.component, self.interface)?.eiasample())
+    }
 }
 
 memory_mapped_bitfield_register! {
-    pub struct Ctrl(u32);
+    pub struct Ctrl(pub u32);
     0x00, "DWT/CTRL",
     impl From;
     pub u8, numcomp, _: 31, 28;
@@ -134,25 +160,25 @@ memory_mapped_bitfield_register! {
 impl DebugComponentInterface for Ctrl {}
 
 memory_mapped_bitfield_register! {
-    pub struct Cyccnt(u32);
+    pub struct Cyccnt(pub u32);
     0x04, "DWT/CYCCNT",
     impl From;
 }
 
 memory_mapped_bitfield_register! {
-    pub struct Cpicnt(u32);
+    pub struct Cpicnt(pub u32);
     0x08, "DWT/CPICNT",
     impl From;
 }
 
 memory_mapped_bitfield_register! {
-    pub struct Exccnt(u32);
+    pub struct Exccnt(pub u32);
     0x0C, "DWT/EXCCNT",
     impl From;
 }
 
 memory_mapped_bitfield_register! {
-    pub struct Comp(u32);
+    pub struct Comp(pub u32);
     0x20, "DWT/COMP",
     impl From;
     pub u32, comp, set_comp: 31, 0;
@@ -161,7 +187,7 @@ memory_mapped_bitfield_register! {
 impl DebugComponentInterface for Comp {}
 
 memory_mapped_bitfield_register! {
-    pub struct Mask(u32);
+    pub struct Mask(pub u32);
     0x24, "DWT/MASK",
     impl From;
     pub u32, mask, set_mask: 4, 0;
@@ -170,7 +196,7 @@ memory_mapped_bitfield_register! {
 impl DebugComponentInterface for Mask {}
 
 memory_mapped_bitfield_register! {
-    pub struct Function(u32);
+    pub struct Function(pub u32);
     0x28, "DWT/FUNCTION",
     impl From;
     pub matched, _: 24;
@@ -188,3 +214,30 @@ memory_mapped_bitfield_register! {
 }
 
 impl DebugComponentInterface for Function {}
+
+memory_mapped_bitfield_register! {
+    pub struct Pcsr(pub u32);
+    0x1C, "DWT/PCSR",
+    impl From;
+    pub u32, eiasample, _: 31, 0;
+}
+
+impl DebugComponentInterface for Pcsr {}
+
+#[cfg(test)]
+mod tests {
+    use super::Function;
+
+    /// Demonstrates a field usage that
+    /// was previously in this module.
+    #[test]
+    fn invalid_datavsize() {
+        let mut func = Function(0);
+
+        func.set_datavsize(0x10);
+        assert_eq!(func.0, 0);
+
+        func.set_datavsize(0b10);
+        assert_eq!(func.0, 0b10 << 10);
+    }
+}

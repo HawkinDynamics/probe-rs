@@ -9,64 +9,72 @@ homepage = "https://probe.rs"
 repository.workspace = true
 readme.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 description = "A collection of on chip debugging tools to communicate with microchips."
 
 default-run = "probe-rs"
 
-[dependencies]
-anyhow = { workspace = true }
-base64 = "0.22"
-docsplay = { workspace = true }
-jep106 = "0.2"
-once_cell = "1"
-num-traits = "0.2"
-scroll = "0.12"
-serde = { version = "1", features = ["derive"] }
-thiserror = { workspace = true }
-tracing = "0.1"
-typed-path = "0.9"
-# path
-probe-rs-target = { workspace = true }
-probe-rs-mi = { workspace = true }
+[features]
+default = ["remote", "cmsisdap_v1"]
+cmsisdap_v1 = ["probe-rs/cmsisdap_v1", "probe-rs/hidapi-basic-udev"]
+# Include server/client functionality. Disable with `--no-default-features`.
+remote = ["dep:axum", "probe-rs-rpc/remote", "probe-rs-rpc-client/remote"]
 
-itertools = "0.13"
+[dependencies]
+anyhow.workspace = true
+docsplay.workspace = true
+thiserror.workspace = true
+
+base64 = "0.23"
+jep106 = "0.3"
+num-traits = "0.2"
+scroll = "0.13"
+serde = { version = "1", features = ["derive"] }
+tracing = "0.1"
+typed-path = "0.13"
+espflash = { version = "4.7", default-features = false }
+
+itertools = "0.15"
+indexmap = "2.14"
 
 # CLI-only
-addr2line = "0.24"
-bytesize = "1"
-capstone = "0.12"
-cargo_metadata = "0.18"
-clap = { version = "4", features = ["derive", "env"] }
-colored = "2"
-crossterm = "<= 0.27"
-defmt-decoder = { version = "=0.3.11", features = [
-    "unstable",
-] } # pinned because "unstable" has potential for breaking changes
-directories = "5"
-dunce = "1"
-figment = { version = "0.10", features = ["toml", "json", "yaml", "env"] }
-goblin = { version = "0.8", default-features = false, features = [
-    "elf32",
-    "elf64",
-    "endian_fd",
+addr2line = "0.27"
+bytesize = "2"
+# Only the architectures probe-rs can disassemble; the default feature set
+# compiles every Capstone backend, which dominates the build script time.
+capstone = { version = "0.14", default-features = false, features = [
+    "full",
+    "std",
+    "arch_arm",
+    "arch_arm64",
+    "arch_riscv",
 ] }
-indicatif = "0.17"
+cargo_metadata = "0.23"
+clap = { version = "4", features = ["derive", "env"] }
+colored = "3"
+defmt-decoder = "1.0"
+directories = "6"
+dunce = "1"
+figment2 = { version = "0.11", features = ["toml", "json", "yaml", "env"] }
+ihex = "3.0"
+indicatif = "0.18"
 insta = { version = "1.38", default-features = false, features = ["yaml"] }
 itm = { version = "0.9.0-rc.1", default-features = false }
-parse_int = "0.6"
-libtest-mimic = "0.7.2"
+parse_int = "0.9"
+libtest-mimic = "0.8.2"
 fastrand = "2.1"
-rustyline = { version = "14", default-features = false, features = [
-    "with-dirs",
-    "with-file-history",
+object = { version = "0.41", default-features = false, features = [
+    "elf",
+    "read_core",
+    "std",
 ] }
-sanitize-filename = "0.5"
-schemafy = "0.6"
+rustyline-async = "0.4.7"
+sanitize-filename = "0.6"
 serde_json = "1.0.116"
-signal-hook = { version = "0.3", default-features = false }
-svd-parser = { version = "0.14", features = ["expand"] }
-termtree = "0.5"
+# Version 0.14.6 fails to compile
+svd-parser = { version = "=0.14.10", features = ["expand"] }
+termtree = "1.0"
 textwrap = { version = "0.16", default-features = false, features = [
     "unicode-linebreak",
     "unicode-width",
@@ -78,29 +86,64 @@ time = { version = "0.3", default-features = false, features = [
 ] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"
-ratatui = { version = "0.27.0", default-features = false, features = [
+ratatui = { version = "0.30.0", default-features = false, features = [
     "crossterm",
 ] }
 ansi-parser = "0.9.0"
+linkme = "0.3.25"
 
-probe-rs = { version = "0.24.0", path = "../probe-rs", features = [
-    "gdb-server",
-] }
-parking_lot = "0.12.2"
-cargo-config2 = "0.1.26"
+parking_lot = "0.13.0"
+toml = "1.0"
 clap_complete = "4.5.2"
 regex = "1.10.4"
-zip = { version = "2.0.0", default-features = false, features = [
+zip = { version = "9.0.0", default-features = false, features = [
     "deflate",
     "time",
 ] }
 urlencoding = "2"
+svg = "0.18"
+
+probe-rs = { version = "0.32.0", path = "../probe-rs", default-features = false, features = ["builtin-targets", "builtin-formats", "coredump"] }
+probe-rs-debug = { version = "0.32.0", path = "../probe-rs-debug" }
+probe-rs-zephyr.workspace = true
+probe-rs-mi.workspace = true
+probe-rs-target.workspace = true
+probe-rs-espressif.workspace = true
+probe-rs-rpc.workspace = true
+probe-rs-rpc-client.workspace = true
+
+# Server-only
+tokio = { version = "1.0", features = ["full"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+futures-util = { version = "0.3" }
+axum = { version = "0.8", features = ["ws"], optional = true }
+tempfile = "3.0"
+postcard-rpc = { version = "0.12.0", features = ["use-std"] }
+postcard-schema = { version = "0.2.0", features = ["use-std", "derive"] }
+sha2 = "0.11"
+nusb = { workspace = true, features = ["tokio"] }
+
+# gdb server
+# 0.7.9 causes this regression:
+# https://github.com/probe-rs/probe-rs/issues/3805
+gdbstub = "=0.7.8"
+
+# profiling
+fxprof-processed-profile = { version = "0.8.1", default-features = false }
+flate2 = { version = "1.1.2", default-features = false, features = ["zlib-rs"] }
+# samply-object dependencies for profiling, to replace with samply-object when released
+debugid = { version = "0.8.0", default-features = false }
+uuid = { version = "1.0", default-features = false }
 
 [build-dependencies]
 git-version = "0.3"
 
 [dev-dependencies]
 pretty_assertions = "1.4.0"
+proptest = "1"
+test-case = "3"
+tokio-tungstenite = "0.30"
+probe-rs = { version = "0.32.0", path = "../probe-rs", features = ["test"] }
 
 # Set the proper name for the homebrew formula
 [package.metadata.dist]
@@ -108,3 +151,7 @@ formula = "probe-rs"
 
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.4", features = ["fs"] }
+probe-rs-linux.workspace = true

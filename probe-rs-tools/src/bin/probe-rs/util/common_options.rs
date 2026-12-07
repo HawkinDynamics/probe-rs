@@ -1,21 +1,50 @@
 use std::{
-    fs::File,
     io::Write,
-    path::{Path, PathBuf},
+    path::PathBuf,
+    time::{Duration, Instant},
 };
 
 use super::cargo::ArtifactError;
 use crate::util::parse_u64;
 use probe_rs::{
-    config::{RegistryError, TargetSelector},
-    flashing::{FileDownloadError, FlashError},
-    integration::FakeProbe,
-    probe::{
-        list::Lister, DebugProbeError, DebugProbeInfo, DebugProbeSelector, Probe, WireProtocol,
-    },
     Permissions, Session, Target,
+    config::{Registry, RegistryError, TargetSelector},
+    flashing::{FileDownloadError, FlashError},
+    meta::ImageChipError,
+    probe::{
+        DebugProbeError, DebugProbeInfo, DebugProbeSelector, Probe, ProbeCreationError,
+        WireProtocol,
+        list::{Accessibility, Lister, default_probe_index},
+    },
 };
 use serde::{Deserialize, Serialize};
+
+/// How long to wait before another attempt at a probe that another process
+/// holds.
+pub const OPEN_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Whether waiting for the probe can still turn this failure into a successful
+/// open.
+///
+/// The wait covers a probe that another process holds, or that has not been
+/// plugged in yet. Both clear on their own. A probe that answers the open and
+/// then faults does not, so retrying it only hides the reason until the attach
+/// timeout runs out.
+pub fn probe_may_become_available(error: &OperationError) -> bool {
+    let OperationError::FailedToOpenProbe(error) = error else {
+        // The probe is absent, or the caller must choose between several.
+        return matches!(error, OperationError::NoProbesFound);
+    };
+
+    match error {
+        DebugProbeError::ProbeCouldNotBeCreated(
+            ProbeCreationError::NotFound | ProbeCreationError::CouldNotOpen,
+        ) => true,
+        DebugProbeError::ProbeCouldNotBeCreated(ProbeCreationError::Usb(error))
+        | DebugProbeError::Usb(error) => error.kind() == std::io::ErrorKind::ResourceBusy,
+        _ => false,
+    }
+}
 
 /// Common options when flashing a target device.
 #[derive(Debug, clap::Parser)]
@@ -36,9 +65,38 @@ pub struct BinaryDownloadOptions {
         help_heading = "DOWNLOAD CONFIGURATION"
     )]
     pub flash_layout_output_path: Option<String>,
+    /// Before flashing, compare each erase sector with the image, and skip the sectors that are up
+    /// to date.
+    #[arg(long, help_heading = "DOWNLOAD CONFIGURATION")]
+    pub preverify: bool,
     /// After flashing, read back all the flashed data to verify it has been written correctly.
     #[arg(long, help_heading = "DOWNLOAD CONFIGURATION")]
     pub verify: bool,
+
+    /// Whether to erase the entire chip before downloading
+    #[arg(long, help_heading = "DOWNLOAD CONFIGURATION")]
+    pub chip_erase: bool,
+
+    /// Whether to read the RTT output from the flash loader, if available.
+    #[arg(long, help_heading = "DOWNLOAD CONFIGURATION")]
+    pub read_flasher_rtt: bool,
+    /// The preferred flash algorithms for specific memory regions can be overridden.
+    ///
+    /// Multiple algorithms can be specified as a comma-separated list, e.g. --prefer-flash-algorithm=algo1,algo2
+    #[arg(
+        long,
+        env = "PROBE_RS_PREFER_FLASH_ALGO",
+        value_delimiter = ',',
+        num_args = 1..,
+        help_heading = "PROBE CONFIGURATION"
+    )]
+    pub prefer_flash_algorithm: Vec<String>,
+
+    /// Chunk size, in bytes, for writing data directly to RAM.
+    ///
+    /// If unset, each RAM region is written in one go, so progress jumps straight to 100%.
+    #[arg(long, help_heading = "DOWNLOAD CONFIGURATION")]
+    pub ram_chunk_size: Option<u64>,
 }
 
 /// Supported bit-widths for read/write commands (not every device may support each width).
@@ -46,6 +104,8 @@ pub struct BinaryDownloadOptions {
 pub enum ReadWriteBitWidth {
     /// 8-bit width
     B8 = 8,
+    /// 16-bit width
+    B16 = 16,
     /// 32-bit width
     B32 = 32,
     /// 64-bit width
@@ -65,7 +125,7 @@ pub struct ReadWriteOptions {
 }
 
 /// Common options and logic when interfacing with a [Probe].
-#[derive(clap::Parser, Debug)]
+#[derive(clap::Parser, Clone, Debug, Serialize, Deserialize)]
 pub struct ProbeOptions {
     #[arg(long, env = "PROBE_RS_CHIP", help_heading = "PROBE CONFIGURATION")]
     pub chip: Option<String>,
@@ -77,9 +137,17 @@ pub struct ProbeOptions {
     )]
     pub chip_description_path: Option<PathBuf>,
 
-    /// Protocol used to connect to chip. Possible options: [swd, jtag]
+    /// Protocol used to connect to chip. Possible options: [swd, jtag, cjtag]
     #[arg(long, env = "PROBE_RS_PROTOCOL", help_heading = "PROBE CONFIGURATION")]
     pub protocol: Option<WireProtocol>,
+
+    /// Whether to cycle usb power before run.
+    #[arg(
+        long,
+        env = "PROBE_RS_CYCLE_POWER",
+        help_heading = "PROBE CONFIGURATION"
+    )]
+    pub cycle_power: bool,
 
     /// Disable interactive probe selection
     #[arg(
@@ -92,12 +160,16 @@ pub struct ProbeOptions {
     /// Use this flag to select a specific probe in the list.
     ///
     /// Use '--probe VID:PID' or '--probe VID:PID:Serial' if you have more than one
-    /// probe with the same VID:PID.",
+    /// probe with the same VID:PID. For multi-channel FTDI probes (e.g. FT2232H),
+    /// use '--probe VID:PID-INTERFACE' to select the channel (0=A, 1=B, 2=C, 3=D).
+    /// Example: '--probe 0403:6010-1' selects Channel B.
     #[arg(long, env = "PROBE_RS_PROBE", help_heading = "PROBE CONFIGURATION")]
     pub probe: Option<DebugProbeSelector>,
+
     /// The protocol speed in kHz.
     #[arg(long, env = "PROBE_RS_SPEED", help_heading = "PROBE CONFIGURATION")]
     pub speed: Option<u32>,
+
     /// Use this flag to assert the nreset & ntrst pins during attaching the probe to
     /// the chip.
     #[arg(
@@ -106,8 +178,7 @@ pub struct ProbeOptions {
         help_heading = "PROBE CONFIGURATION"
     )]
     pub connect_under_reset: bool,
-    #[arg(long, env = "PROBE_RS_DRY_RUN", help_heading = "PROBE CONFIGURATION")]
-    pub dry_run: bool,
+
     /// Use this flag to allow all memory, including security keys and 3rd party
     /// firmware, to be erased even when it has read-only protection.
     #[arg(
@@ -116,20 +187,41 @@ pub struct ProbeOptions {
         help_heading = "PROBE CONFIGURATION"
     )]
     pub allow_erase_all: bool,
+
+    /// How long to wait for a busy probe, in seconds.
+    ///
+    /// Another process, or another user of the same server, can hold the probe.
+    /// With this option the attach waits for the probe instead of failing
+    /// immediately.
+    #[arg(
+        long,
+        value_name = "seconds",
+        value_parser = crate::util::parse_duration_secs,
+        env = "PROBE_RS_ATTACH_TIMEOUT",
+        help_heading = "PROBE CONFIGURATION"
+    )]
+    #[serde(default)]
+    pub attach_timeout: Option<Duration>,
+
+    /// Open the serial port to the target. The commands that show target output set it.
+    #[arg(skip)]
+    #[serde(skip)]
+    pub target_serial: bool,
 }
 
 impl ProbeOptions {
-    pub fn load(self) -> Result<LoadedProbeOptions, OperationError> {
-        LoadedProbeOptions::new(self)
+    pub fn load(self, registry: &mut Registry) -> Result<LoadedProbeOptions<'_>, OperationError> {
+        LoadedProbeOptions::new(self, registry)
     }
 
     /// Convenience method that attaches to the specified probe, target,
     /// and target session.
-    pub fn simple_attach(
+    pub fn simple_attach<'r>(
         self,
+        registry: &'r mut Registry,
         lister: &Lister,
-    ) -> Result<(Session, LoadedProbeOptions), OperationError> {
-        let common_options = self.load()?;
+    ) -> Result<(Session, LoadedProbeOptions<'r>), OperationError> {
+        let common_options = self.load(registry)?;
 
         let target = common_options.get_target_selector()?;
         let probe = common_options.attach_probe(lister)?;
@@ -140,14 +232,16 @@ impl ProbeOptions {
 }
 
 /// Common options and logic when interfacing with a [Probe] which already did all pre operation preparation.
-#[derive(Debug)]
-pub struct LoadedProbeOptions(ProbeOptions);
+pub struct LoadedProbeOptions<'r>(ProbeOptions, &'r mut Registry);
 
-impl LoadedProbeOptions {
+impl<'r> LoadedProbeOptions<'r> {
     /// Performs necessary init calls such as loading all chip descriptions
     /// and returns a newtype that ensures initialization.
-    pub(crate) fn new(probe_options: ProbeOptions) -> Result<Self, OperationError> {
-        let options = Self(probe_options);
+    pub(crate) fn new(
+        probe_options: ProbeOptions,
+        registry: &'r mut Registry,
+    ) -> Result<Self, OperationError> {
+        let mut options = Self(probe_options, registry);
         // Load the target description, if given in the cli parameters.
         options.maybe_load_chip_desc()?;
         Ok(options)
@@ -157,15 +251,16 @@ impl LoadedProbeOptions {
     /// to probe-rs registry.
     ///
     /// Note: should be called before any functions in [ProbeOptions].
-    fn maybe_load_chip_desc(&self) -> Result<(), OperationError> {
+    fn maybe_load_chip_desc(&mut self) -> Result<(), OperationError> {
         if let Some(ref cdp) = self.0.chip_description_path {
-            let file = File::open(Path::new(cdp)).map_err(|error| {
+            let yaml = std::fs::read_to_string(cdp).map_err(|error| {
                 OperationError::ChipDescriptionNotFound {
                     source: error,
                     path: cdp.clone(),
                 }
             })?;
-            probe_rs::config::add_target_from_yaml(file).map_err(|error| {
+
+            self.1.add_target_family_from_yaml(&yaml).map_err(|error| {
                 OperationError::FailedChipDescriptionParsing {
                     source: error,
                     path: cdp.clone(),
@@ -176,17 +271,22 @@ impl LoadedProbeOptions {
         Ok(())
     }
 
+    /// The registry, with the chip description of the options loaded.
+    pub(crate) fn registry(&self) -> &Registry {
+        self.1
+    }
+
     /// Resolves a resultant target selector from passed [ProbeOptions].
     pub fn get_target_selector(&self) -> Result<TargetSelector, OperationError> {
         let target = if let Some(chip_name) = &self.0.chip {
-            let target = probe_rs::config::get_target_by_name(chip_name).map_err(|error| {
+            let target = self.1.get_target_by_name(chip_name).map_err(|error| {
                 OperationError::ChipNotFound {
                     source: error,
                     name: chip_name.clone(),
                 }
             })?;
 
-            TargetSelector::Specified(target)
+            TargetSelector::Specified(Box::new(target))
         } else {
             TargetSelector::Auto
         };
@@ -198,13 +298,13 @@ impl LoadedProbeOptions {
     fn interactive_probe_select(
         list: &[DebugProbeInfo],
     ) -> Result<&DebugProbeInfo, OperationError> {
-        println!("Available Probes:");
+        eprintln!("Available Probes:");
         for (i, probe_info) in list.iter().enumerate() {
-            println!("{i}: {probe_info}");
+            eprintln!("{i}: {probe_info}");
         }
 
-        print!("Selection: ");
-        std::io::stdout().flush().unwrap();
+        eprint!("Selection: ");
+        std::io::stderr().flush().unwrap();
 
         let mut input = String::new();
         std::io::stdin()
@@ -220,32 +320,58 @@ impl LoadedProbeOptions {
     }
 
     /// Selects a probe from a list of probes.
-    /// If there is only one probe, it will be selected automatically.
-    /// If there are multiple probes, the user will be prompted to select one unless
-    /// started in non-interactive mode.
+    /// If there is only one probe, or all listed probes are one device, it will be selected
+    /// automatically. Otherwise, the user will be prompted to select one unless started in
+    /// non-interactive mode.
     fn select_probe(lister: &Lister, non_interactive: bool) -> Result<Probe, OperationError> {
         let list = lister.list_all();
-        let selected = match list.len() {
-            0 | 1 => list.first().ok_or(OperationError::NoProbesFound),
-            _ if non_interactive => Err(OperationError::MultipleProbesFound { list }),
-            _ => Self::interactive_probe_select(&list),
+        let selected = match default_probe_index(&list) {
+            Some(index) => Ok(&list[index]),
+            None if list.is_empty() => Err(OperationError::NoProbesFound),
+            None if non_interactive => Err(OperationError::MultipleProbesFound { list }),
+            None => Self::interactive_probe_select(&list),
         };
 
         selected.and_then(|probe_info| Ok(lister.open(probe_info)?))
     }
 
-    /// Attaches to specified probe and configures it.
-    pub fn attach_probe(&self, lister: &Lister) -> Result<Probe, OperationError> {
-        let mut probe = if self.0.dry_run {
-            Probe::from_specific_probe(Box::new(FakeProbe::with_mocked_core()))
-        } else {
+    /// Opens the probe, waiting for it while [`ProbeOptions::attach_timeout`]
+    /// has not passed.
+    ///
+    /// Another process can hold the probe, in which case opening it fails, or
+    /// the probe drops out of the probe list altogether.
+    fn open_probe(&self, lister: &Lister) -> Result<Probe, OperationError> {
+        let wait_for_probe = self.0.attach_timeout.unwrap_or(Duration::ZERO);
+        let start = Instant::now();
+
+        loop {
             // If we got a probe selector as an argument, open the probe
             // matching the selector if possible.
-            match &self.0.probe {
-                Some(selector) => lister.open(selector)?,
-                None => Self::select_probe(lister, self.0.non_interactive)?,
+            let error = match &self.0.probe {
+                Some(selector) => lister.open(selector.clone()).map_err(OperationError::from),
+                None => Self::select_probe(lister, self.0.non_interactive),
+            };
+
+            let error = match error {
+                Ok(probe) => return Ok(probe),
+                Err(error) => error,
+            };
+
+            let elapsed = start.elapsed();
+            if elapsed >= wait_for_probe || !probe_may_become_available(&error) {
+                if setup_hint_warranted(&error, lister) {
+                    crate::util::setup_hints::print_setup_hints();
+                }
+                return Err(error);
             }
-        };
+
+            std::thread::sleep(OPEN_RETRY_INTERVAL.min(wait_for_probe - elapsed));
+        }
+    }
+
+    /// Attaches to specified probe and configures it.
+    pub fn attach_probe(&self, lister: &Lister) -> Result<Probe, OperationError> {
+        let mut probe = self.open_probe(lister)?;
 
         if let Some(protocol) = self.0.protocol {
             // Select protocol and speed
@@ -268,14 +394,14 @@ impl LoadedProbeOptions {
             // Warn the user if they specified a speed the debug probe does not support
             // and a fitting speed was automatically selected.
             let protocol_speed = probe.speed_khz();
-            if let Some(speed) = self.0.speed {
-                if protocol_speed < speed {
-                    tracing::warn!(
-                        "Unable to use specified speed of {} kHz, actual speed used is {} kHz",
-                        speed,
-                        protocol_speed
-                    );
-                }
+            if let Some(speed) = self.0.speed
+                && protocol_speed < speed
+            {
+                tracing::warn!(
+                    "Unable to use specified speed of {} kHz, actual speed used is {} kHz",
+                    speed,
+                    protocol_speed
+                );
             }
 
             tracing::info!("Protocol speed {} kHz", protocol_speed);
@@ -291,34 +417,36 @@ impl LoadedProbeOptions {
         probe: Probe,
         target: TargetSelector,
     ) -> Result<Session, OperationError> {
+        self.attach_session_with(probe, target, self.0.connect_under_reset)
+    }
+
+    /// Attaches to target device session. Attaches under reset if `under_reset` is set.
+    pub fn attach_session_with(
+        &self,
+        probe: Probe,
+        target: TargetSelector,
+        under_reset: bool,
+    ) -> Result<Session, OperationError> {
         let mut permissions = Permissions::new();
         if self.0.allow_erase_all {
             permissions = permissions.allow_erase_all();
         }
 
-        let session = if self.0.connect_under_reset {
-            probe.attach_under_reset(target, permissions)
+        let session = if under_reset {
+            probe.attach_under_reset_with_registry(target, permissions, self.1)
         } else {
-            probe.attach(target, permissions)
+            probe.attach_with_registry(target, permissions, self.1)
         }
         .map_err(|error| OperationError::AttachingFailed {
             source: error,
-            connect_under_reset: self.0.connect_under_reset,
+            connect_under_reset: under_reset,
         })?;
 
         Ok(session)
     }
 
-    pub(crate) fn protocol(&self) -> Option<WireProtocol> {
-        self.0.protocol
-    }
-
     pub(crate) fn connect_under_reset(&self) -> bool {
         self.0.connect_under_reset
-    }
-
-    pub(crate) fn dry_run(&self) -> bool {
-        self.0.dry_run
     }
 
     pub(crate) fn chip(&self) -> Option<String> {
@@ -326,7 +454,7 @@ impl LoadedProbeOptions {
     }
 }
 
-impl AsRef<ProbeOptions> for LoadedProbeOptions {
+impl AsRef<ProbeOptions> for LoadedProbeOptions<'_> {
     fn as_ref(&self) -> &ProbeOptions {
         &self.0
     }
@@ -355,7 +483,11 @@ pub struct CargoOptions {
     /// Escape hatch: all args passed after a sentinel `--` end up here,
     /// unprocessed. Used to pass arguments to cargo not declared in
     /// [CargoOptions].
-    #[arg(hide = true)]
+    ///
+    /// `last = true` keeps these values from being claimed by an earlier
+    /// positional (notably cargo-embed's optional config profile), matching
+    /// cargo-flash and the help text above.
+    #[arg(hide = true, last = true)]
     pub trailing_opts: Vec<String>,
 }
 
@@ -450,16 +582,17 @@ pub enum OperationError {
     #[error("No connected probes were found.")]
     NoProbesFound,
 
-    #[error("Failed to open the ELF file '{path}' for flashing.")]
-    #[allow(dead_code)]
+    #[error("Failed to open the ELF file '{path}'.")]
     FailedToOpenElf {
         #[source]
         source: std::io::Error,
         path: PathBuf,
     },
 
+    #[error(transparent)]
+    ImageChip(#[from] ImageChipError),
+
     #[error("Failed to load the ELF data.")]
-    #[allow(dead_code)]
     FailedToLoadElfData(#[source] FileDownloadError),
 
     #[error("Failed to open the debug probe.")]
@@ -470,7 +603,7 @@ pub enum OperationError {
 
     #[error("The flashing procedure failed for '{path}'.")]
     FlashingFailed {
-        source: FlashError,
+        source: Box<FlashError>,
         target: Box<Target>, // Box to reduce enum size
         target_spec: Option<String>,
         path: PathBuf,
@@ -524,12 +657,6 @@ pub enum OperationError {
     #[error("Failed to get a handle to the first core.")]
     AttachingToCoreFailed(#[source] probe_rs::Error),
 
-    #[error("The reset of the target failed.")]
-    TargetResetFailed(#[source] probe_rs::Error),
-
-    #[error("The target could not be reset and halted.")]
-    TargetResetHaltFailed(#[source] probe_rs::Error),
-
     #[error("Failed to write to file")]
     IOError(#[source] std::io::Error),
 
@@ -537,6 +664,24 @@ pub enum OperationError {
     CliArgument(#[from] clap::Error),
     #[error("Failed to parse interactive probe index selection")]
     ParseProbeIndex(#[source] std::num::ParseIntError),
+
+    #[error(transparent)]
+    Anyhow(#[from] anyhow::Error),
+}
+
+/// Whether to nudge the user about probe setup after a failed attach.
+///
+/// We key this off the accessibility signal from listing, not the open error: a
+/// permission problem can surface as several different error variants (or get
+/// swallowed into "no probe found"), while a busy device (EBUSY) is fully
+/// accessible and shouldn't trigger it. So we show the hint when no probe was
+/// found at all, or when the lister reports a probe the current user can't access.
+fn setup_hint_warranted(error: &OperationError, lister: &Lister) -> bool {
+    matches!(error, OperationError::NoProbesFound)
+        || lister
+            .list_all_with_access()
+            .iter()
+            .any(|probe| probe.accessibility != Accessibility::Accessible)
 }
 
 /// Used in errors it can print a list of items.
@@ -559,6 +704,99 @@ impl From<std::io::Error> for OperationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::busy_lister::BusyLister;
+    use probe_rs::integration::FakeProbe;
+    use std::sync::Arc;
+
+    fn busy_lister(free_after: usize) -> (Arc<BusyLister>, Lister) {
+        make_lister(free_after, false)
+    }
+
+    fn faulty_lister() -> (Arc<BusyLister>, Lister) {
+        make_lister(usize::MAX, true)
+    }
+
+    fn make_lister(free_after: usize, faulty: bool) -> (Arc<BusyLister>, Lister) {
+        let lister = BusyLister::new(free_after, FakeProbe::with_mocked_core());
+        let lister = Arc::new(if faulty { lister.faulty() } else { lister });
+
+        struct ArcLister(Arc<BusyLister>);
+
+        impl std::fmt::Debug for ArcLister {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("ArcLister")
+            }
+        }
+
+        impl probe_rs::integration::ProbeLister for ArcLister {
+            fn open(&self, selector: &DebugProbeSelector) -> Result<Probe, DebugProbeError> {
+                self.0.open(selector)
+            }
+            fn list_with_access(
+                &self,
+                selector: Option<&DebugProbeSelector>,
+            ) -> Vec<probe_rs::probe::list::ProbeListItem> {
+                self.0.list_with_access(selector)
+            }
+        }
+
+        let handle = Lister::with_lister(Box::new(ArcLister(lister.clone())));
+        (lister, handle)
+    }
+
+    fn probe_options(attach_timeout: Option<Duration>) -> ProbeOptions {
+        ProbeOptions {
+            chip: None,
+            chip_description_path: None,
+            protocol: None,
+            cycle_power: false,
+            non_interactive: true,
+            probe: None,
+            speed: None,
+            connect_under_reset: false,
+            allow_erase_all: false,
+            attach_timeout,
+            target_serial: false,
+        }
+    }
+
+    /// `--attach-timeout` must also work for the commands that attach directly
+    /// instead of over RPC, such as `gdb` and `itm`.
+    #[test]
+    fn busy_probe_is_retried_until_the_attach_timeout() {
+        let (lister, handle) = busy_lister(2);
+        let mut registry = Registry::from_builtin_families();
+        let options = probe_options(Some(Duration::from_secs(30)))
+            .load(&mut registry)
+            .unwrap();
+
+        assert!(options.attach_probe(&handle).is_ok());
+        assert_eq!(lister.attempts(), 3);
+    }
+
+    /// The wait cannot repair a probe that faults, so the attach timeout must
+    /// not delay the report.
+    #[test]
+    fn faulting_probe_is_reported_without_waiting_out_the_attach_timeout() {
+        let (lister, handle) = faulty_lister();
+        let mut registry = Registry::from_builtin_families();
+        let options = probe_options(Some(Duration::from_secs(600)))
+            .load(&mut registry)
+            .unwrap();
+
+        assert!(options.attach_probe(&handle).is_err());
+        assert_eq!(lister.attempts(), 1);
+    }
+
+    #[test]
+    fn busy_probe_is_tried_once_without_an_attach_timeout() {
+        let (lister, handle) = busy_lister(usize::MAX);
+        let mut registry = Registry::from_builtin_families();
+        let options = probe_options(None).load(&mut registry).unwrap();
+
+        assert!(options.attach_probe(&handle).is_err());
+        assert_eq!(lister.attempts(), 1);
+    }
 
     #[test]
     fn to_cargo_options() {

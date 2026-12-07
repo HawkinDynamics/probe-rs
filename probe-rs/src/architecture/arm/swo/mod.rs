@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::architecture::arm::communication_interface::ArmProbeInterface;
+use crate::architecture::arm::communication_interface::ArmDebugInterface;
 
 use super::ArmError;
 
@@ -168,12 +168,12 @@ pub(crate) fn poll_interval_from_buf_size(config: &SwoConfig, buf_size: usize) -
 
 /// A reader interface to pull SWO data from the underlying driver.
 pub struct SwoReader<'a> {
-    interface: &'a mut dyn ArmProbeInterface,
+    interface: &'a mut dyn ArmDebugInterface,
     buf: Vec<u8>,
 }
 
 impl<'a> SwoReader<'a> {
-    pub(crate) fn new(interface: &'a mut dyn ArmProbeInterface) -> Self {
+    pub(crate) fn new(interface: &'a mut dyn ArmDebugInterface) -> Self {
         Self {
             interface,
             buf: Vec::new(),
@@ -181,24 +181,16 @@ impl<'a> SwoReader<'a> {
     }
 }
 
-impl<'a> std::io::Read for SwoReader<'a> {
+impl std::io::Read for SwoReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        use std::{
-            cmp,
-            io::{Error, ErrorKind},
-            mem,
-        };
+        use std::{cmp, io::Error, mem};
 
         // Always buffer: this pulls data as quickly as possible from
         // the target to clear it's embedded trace buffer, minimizing
         // the chance of an overflow event during which packets are
         // lost.
-        self.buf.append(
-            &mut self
-                .interface
-                .read_swo()
-                .map_err(|e| Error::new(ErrorKind::Other, e))?,
-        );
+        self.buf
+            .append(&mut self.interface.read_swo().map_err(Error::other)?);
 
         let swo = {
             let next_buf = self.buf.split_off(cmp::min(self.buf.len(), buf.len()));

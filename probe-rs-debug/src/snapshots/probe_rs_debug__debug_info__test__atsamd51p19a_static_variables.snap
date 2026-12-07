@@ -1,0 +1,3027 @@
+---
+source: probe-rs-debug/src/debug_info.rs
+expression: static_variables
+---
+Child Variables:
+  name: StaticScopeRoot
+  type_name: Unknown
+  value: "<unknown> { exception_table = < The value of this variable may have been optimized out of the debug info, by the compiler. >, _aTerminalId = < The value of this variable may have been optimized out of the debug info, by the compiler. >, _SEGGER_RTT = SEGGER_RTT_CB @ 0x20002000, char[1024] = [H, e, l, l, o,  , H, e, l, l, ... and 1014 more], char[16] = [\u0000, \u0000, \u0000, \u0000, \u0000, \u0000, \u0000, \u0000, \u0000, \u0000, ... and 6 more], _ActiveTerminal = < The value of this variable may have been optimized out of the debug info, by the compiler. >, foo = Foo_t @ 0x20000000, const Foo_t[2] = [Foo_t @ 0x00001684, Foo_t @ 0x0000168C], uint8_t[9][6] = [uint8_t[9] = [0, 1, 2, 3, 4, 5, 6, 7, 8], uint8_t[9] = [10, 11, 12, 13, 14, 15, 16, 17, 18], uint8_t[9] = [20, 21, 22, 23, 24, 25, 26, 27, 28], uint8_t[9] = [30, 31, 32, 33, 34, 35, 36, 37, 38], uint8_t[9] = [40, 41, 42, 43, 44, 45, 46, 47, 48], uint8_t[9] = [50, 51, 52, 53, 54, 55, 56, 57, 58]], uint16_t[3][2] = [uint16_t[3] = [0, 1, 2], uint16_t[3] = [3, 4, 5]] }"
+  children:
+    - name:
+        Named: exception_table
+      type_name: Unknown
+      value: "< The value of this variable may have been optimized out of the debug info, by the compiler. >"
+      source_location:
+        path: "C:\\_Hobby\\probe-rs-test-c-firmware\\Atmel\\Device_Startup\\startup_samd51.c"
+        line: 239
+        column:
+          Column: 21
+        address: ~
+    - name:
+        Named: _aTerminalId
+      type_name: Unknown
+      value: "< The value of this variable may have been optimized out of the debug info, by the compiler. >"
+      source_location:
+        path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+        line: 258
+        column:
+          Column: 22
+        address: ~
+    - name:
+        Named: _SEGGER_RTT
+      type_name:
+        Modified:
+          - Typedef: SEGGER_RTT_CB
+          - Struct:
+              ident: "<unnamed struct>"
+              namespace: []
+              args: []
+      value: SEGGER_RTT_CB @ 0x20002000
+      source_location:
+        path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+        line: 348
+        column:
+          Column: 22
+        address: ~
+      children:
+        - name:
+            Named: acID
+          type_name:
+            Array:
+              item_type_name:
+                Base: char
+              count: 16
+          value: "char[16] = [S, E, G, G, E, R,  , R, T, T, ... and 6 more]"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+            line: 332
+            column:
+              Column: 27
+            address: ~
+          children:
+            - name:
+                Indexed: 0
+              type_name:
+                Base: char
+              value: S
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                line: 332
+                column:
+                  Column: 27
+                address: ~
+            - name:
+                Indexed: 1
+              type_name:
+                Base: char
+              value: E
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                line: 332
+                column:
+                  Column: 27
+                address: ~
+            - name:
+                Indexed: 2
+              type_name:
+                Base: char
+              value: G
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                line: 332
+                column:
+                  Column: 27
+                address: ~
+            - name:
+                Indexed: 3
+              type_name:
+                Base: char
+              value: G
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                line: 332
+                column:
+                  Column: 27
+                address: ~
+            - name:
+                Indexed: 4
+              type_name:
+                Base: char
+              value: E
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                line: 332
+                column:
+                  Column: 27
+                address: ~
+            - name:
+                Indexed: 5
+              type_name:
+                Base: char
+              value: R
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                line: 332
+                column:
+                  Column: 27
+                address: ~
+            - name:
+                Indexed: 6
+              type_name:
+                Base: char
+              value: " "
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                line: 332
+                column:
+                  Column: 27
+                address: ~
+            - name:
+                Indexed: 7
+              type_name:
+                Base: char
+              value: R
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                line: 332
+                column:
+                  Column: 27
+                address: ~
+            - name:
+                Indexed: 8
+              type_name:
+                Base: char
+              value: T
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                line: 332
+                column:
+                  Column: 27
+                address: ~
+            - name:
+                Indexed: 9
+              type_name:
+                Base: char
+              value: T
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                line: 332
+                column:
+                  Column: 27
+                address: ~
+            - name:
+                Indexed: 10
+              type_name:
+                Base: char
+              value: "\u0000"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                line: 332
+                column:
+                  Column: 27
+                address: ~
+            - name:
+                Indexed: 11
+              type_name:
+                Base: char
+              value: "\u0000"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                line: 332
+                column:
+                  Column: 27
+                address: ~
+            - name:
+                Indexed: 12
+              type_name:
+                Base: char
+              value: "\u0000"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                line: 332
+                column:
+                  Column: 27
+                address: ~
+            - name:
+                Indexed: 13
+              type_name:
+                Base: char
+              value: "\u0000"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                line: 332
+                column:
+                  Column: 27
+                address: ~
+            - name:
+                Indexed: 14
+              type_name:
+                Base: char
+              value: "\u0000"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                line: 332
+                column:
+                  Column: 27
+                address: ~
+            - name:
+                Indexed: 15
+              type_name:
+                Base: char
+              value: "\u0000"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                line: 332
+                column:
+                  Column: 27
+                address: ~
+        - name:
+            Named: MaxNumUpBuffers
+          type_name:
+            Base: int
+          value: "1"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+            line: 333
+            column:
+              Column: 27
+            address: ~
+        - name:
+            Named: MaxNumDownBuffers
+          type_name:
+            Base: int
+          value: "1"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+            line: 334
+            column:
+              Column: 27
+            address: ~
+        - name:
+            Named: aUp
+          type_name:
+            Array:
+              item_type_name:
+                Modified:
+                  - Typedef: SEGGER_RTT_BUFFER_UP
+                  - Struct:
+                      ident: "<unnamed struct>"
+                      namespace: []
+                      args: []
+              count: 1
+          value: "SEGGER_RTT_BUFFER_UP[1] = [SEGGER_RTT_BUFFER_UP @ 0x20002018]"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+            line: 335
+            column:
+              Column: 27
+            address: ~
+          children:
+            - name:
+                Indexed: 0
+              type_name:
+                Modified:
+                  - Typedef: SEGGER_RTT_BUFFER_UP
+                  - Struct:
+                      ident: "<unnamed struct>"
+                      namespace: []
+                      args: []
+              value: SEGGER_RTT_BUFFER_UP @ 0x20002018
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                line: 335
+                column:
+                  Column: 27
+                address: ~
+              children:
+                - name:
+                    Named: sName
+                  type_name:
+                    Pointer:
+                      Other: char
+                  value: char* @ 0x00001654
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                    line: 305
+                    column:
+                      Column: 22
+                    address: ~
+                  children:
+                    - name:
+                        Named: "*sName"
+                      type_name:
+                        Modified:
+                          - Const
+                          - Base: char
+                      value: T
+                - name:
+                    Named: pBuffer
+                  type_name:
+                    Pointer:
+                      Other: char
+                  value: char* @ 0x20002048
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                    line: 306
+                    column:
+                      Column: 22
+                    address: ~
+                  children:
+                    - name:
+                        Named: "*pBuffer"
+                      type_name:
+                        Base: char
+                      value: H
+                - name:
+                    Named: SizeOfBuffer
+                  type_name:
+                    Base: unsigned int
+                  value: "1024"
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                    line: 307
+                    column:
+                      Column: 22
+                    address: ~
+                - name:
+                    Named: WrOff
+                  type_name:
+                    Base: unsigned int
+                  value: "113"
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                    line: 308
+                    column:
+                      Column: 22
+                    address: ~
+                - name:
+                    Named: RdOff
+                  type_name:
+                    Modified:
+                      - Volatile
+                      - Base: unsigned int
+                  value: "113"
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                    line: 309
+                    column:
+                      Column: 22
+                    address: ~
+                - name:
+                    Named: Flags
+                  type_name:
+                    Base: unsigned int
+                  value: "0"
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                    line: 310
+                    column:
+                      Column: 22
+                    address: ~
+        - name:
+            Named: aDown
+          type_name:
+            Array:
+              item_type_name:
+                Modified:
+                  - Typedef: SEGGER_RTT_BUFFER_DOWN
+                  - Struct:
+                      ident: "<unnamed struct>"
+                      namespace: []
+                      args: []
+              count: 1
+          value: "SEGGER_RTT_BUFFER_DOWN[1] = [SEGGER_RTT_BUFFER_DOWN @ 0x20002030]"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+            line: 336
+            column:
+              Column: 27
+            address: ~
+          children:
+            - name:
+                Indexed: 0
+              type_name:
+                Modified:
+                  - Typedef: SEGGER_RTT_BUFFER_DOWN
+                  - Struct:
+                      ident: "<unnamed struct>"
+                      namespace: []
+                      args: []
+              value: SEGGER_RTT_BUFFER_DOWN @ 0x20002030
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                line: 336
+                column:
+                  Column: 27
+                address: ~
+              children:
+                - name:
+                    Named: sName
+                  type_name:
+                    Pointer:
+                      Other: char
+                  value: char* @ 0x00001654
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                    line: 318
+                    column:
+                      Column: 22
+                    address: ~
+                  children:
+                    - name:
+                        Named: "*sName"
+                      type_name:
+                        Modified:
+                          - Const
+                          - Base: char
+                      value: T
+                - name:
+                    Named: pBuffer
+                  type_name:
+                    Pointer:
+                      Other: char
+                  value: char* @ 0x20002448
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                    line: 319
+                    column:
+                      Column: 22
+                    address: ~
+                  children:
+                    - name:
+                        Named: "*pBuffer"
+                      type_name:
+                        Base: char
+                      value: "\u0000"
+                - name:
+                    Named: SizeOfBuffer
+                  type_name:
+                    Base: unsigned int
+                  value: "16"
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                    line: 320
+                    column:
+                      Column: 22
+                    address: ~
+                - name:
+                    Named: WrOff
+                  type_name:
+                    Modified:
+                      - Volatile
+                      - Base: unsigned int
+                  value: "0"
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                    line: 321
+                    column:
+                      Column: 22
+                    address: ~
+                - name:
+                    Named: RdOff
+                  type_name:
+                    Base: unsigned int
+                  value: "0"
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                    line: 322
+                    column:
+                      Column: 22
+                    address: ~
+                - name:
+                    Named: Flags
+                  type_name:
+                    Base: unsigned int
+                  value: "0"
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.h"
+                    line: 323
+                    column:
+                      Column: 22
+                    address: ~
+    - name:
+        Named: _acUpBuffer
+      type_name:
+        Array:
+          item_type_name:
+            Base: char
+          count: 1024
+      value: "char[1024] = [H, e, l, l, o,  , H, e, l, l, ... and 1014 more]"
+      source_location:
+        path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+        line: 280
+        column:
+          Column: 3
+        address: ~
+      children:
+        - name:
+            Indexed: 0
+          type_name:
+            Base: char
+          value: H
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 1
+          type_name:
+            Base: char
+          value: e
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 2
+          type_name:
+            Base: char
+          value: l
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 3
+          type_name:
+            Base: char
+          value: l
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 4
+          type_name:
+            Base: char
+          value: o
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 5
+          type_name:
+            Base: char
+          value: " "
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 6
+          type_name:
+            Base: char
+          value: H
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 7
+          type_name:
+            Base: char
+          value: e
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 8
+          type_name:
+            Base: char
+          value: l
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 9
+          type_name:
+            Base: char
+          value: l
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 10
+          type_name:
+            Base: char
+          value: o
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 11
+          type_name:
+            Base: char
+          value: ","
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 12
+          type_name:
+            Base: char
+          value: " "
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 13
+          type_name:
+            Base: char
+          value: W
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 14
+          type_name:
+            Base: char
+          value: o
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 15
+          type_name:
+            Base: char
+          value: r
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 16
+          type_name:
+            Base: char
+          value: l
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 17
+          type_name:
+            Base: char
+          value: d
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 18
+          type_name:
+            Base: char
+          value: "!"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 19
+          type_name:
+            Base: char
+          value: "\r"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 20
+          type_name:
+            Base: char
+          value: "\n"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 21
+          type_name:
+            Base: char
+          value: v
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 22
+          type_name:
+            Base: char
+          value: o
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 23
+          type_name:
+            Base: char
+          value: i
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 24
+          type_name:
+            Base: char
+          value: d
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 25
+          type_name:
+            Base: char
+          value: "*"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 26
+          type_name:
+            Base: char
+          value: " "
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 27
+          type_name:
+            Base: char
+          value: "5"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 28
+          type_name:
+            Base: char
+          value: "3"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 29
+          type_name:
+            Base: char
+          value: "6"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 30
+          type_name:
+            Base: char
+          value: "8"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 31
+          type_name:
+            Base: char
+          value: "7"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 32
+          type_name:
+            Base: char
+          value: "0"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 33
+          type_name:
+            Base: char
+          value: "9"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 34
+          type_name:
+            Base: char
+          value: "1"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 35
+          type_name:
+            Base: char
+          value: "2"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 36
+          type_name:
+            Base: char
+          value: "\r"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 37
+          type_name:
+            Base: char
+          value: "\n"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 38
+          type_name:
+            Base: char
+          value: v
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 39
+          type_name:
+            Base: char
+          value: o
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 40
+          type_name:
+            Base: char
+          value: i
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 41
+          type_name:
+            Base: char
+          value: d
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 42
+          type_name:
+            Base: char
+          value: "*"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 43
+          type_name:
+            Base: char
+          value: " "
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 44
+          type_name:
+            Base: char
+          value: c
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 45
+          type_name:
+            Base: char
+          value: o
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 46
+          type_name:
+            Base: char
+          value: n
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 47
+          type_name:
+            Base: char
+          value: s
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 48
+          type_name:
+            Base: char
+          value: t
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 49
+          type_name:
+            Base: char
+          value: " "
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 280
+            column:
+              Column: 3
+            address: ~
+        - name: Artificial
+          type_name: Unknown
+          value: "... and 974 more"
+    - name:
+        Named: _acDownBuffer
+      type_name:
+        Array:
+          item_type_name:
+            Base: char
+          count: 16
+      value: "char[16] = [\u0000, \u0000, \u0000, \u0000, \u0000, \u0000, \u0000, \u0000, \u0000, \u0000, ... and 6 more]"
+      source_location:
+        path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+        line: 281
+        column:
+          Column: 3
+        address: ~
+      children:
+        - name:
+            Indexed: 0
+          type_name:
+            Base: char
+          value: "\u0000"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 281
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 1
+          type_name:
+            Base: char
+          value: "\u0000"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 281
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 2
+          type_name:
+            Base: char
+          value: "\u0000"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 281
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 3
+          type_name:
+            Base: char
+          value: "\u0000"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 281
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 4
+          type_name:
+            Base: char
+          value: "\u0000"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 281
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 5
+          type_name:
+            Base: char
+          value: "\u0000"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 281
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 6
+          type_name:
+            Base: char
+          value: "\u0000"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 281
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 7
+          type_name:
+            Base: char
+          value: "\u0000"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 281
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 8
+          type_name:
+            Base: char
+          value: "\u0000"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 281
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 9
+          type_name:
+            Base: char
+          value: "\u0000"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 281
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 10
+          type_name:
+            Base: char
+          value: "\u0000"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 281
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 11
+          type_name:
+            Base: char
+          value: "\u0000"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 281
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 12
+          type_name:
+            Base: char
+          value: "\u0000"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 281
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 13
+          type_name:
+            Base: char
+          value: "\u0000"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 281
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 14
+          type_name:
+            Base: char
+          value: "\u0000"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 281
+            column:
+              Column: 3
+            address: ~
+        - name:
+            Indexed: 15
+          type_name:
+            Base: char
+          value: "\u0000"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+            line: 281
+            column:
+              Column: 3
+            address: ~
+    - name:
+        Named: _ActiveTerminal
+      type_name: Unknown
+      value: "< The value of this variable may have been optimized out of the debug info, by the compiler. >"
+      source_location:
+        path: "C:\\_Hobby\\probe-rs-test-c-firmware\\SEGGER\\RTT\\SEGGER_RTT.c"
+        line: 284
+        column:
+          Column: 22
+        address: ~
+    - name:
+        Named: foo
+      type_name:
+        Modified:
+          - Typedef: Foo_t
+          - Struct:
+              ident: "<unnamed struct>"
+              namespace: []
+              args: []
+      value: Foo_t @ 0x20000000
+      source_location:
+        path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+        line: 38
+        column:
+          Column: 14
+        address: ~
+      children:
+        - name: Unknown
+          type_name:
+            Base: "<unnamed union>"
+          value: "<unnamed union> @ 0x20000000"
+          children:
+            - name: Unknown
+              type_name:
+                Struct:
+                  ident: "<unnamed struct>"
+                  namespace: []
+                  args: []
+              value: "<unnamed struct> @ 0x20000000"
+              children:
+                - name:
+                    Named: a
+                  type_name:
+                    Modified:
+                      - Typedef: uint8_t
+                      - Modified:
+                          - Typedef: __uint8_t
+                          - Base: unsigned char
+                  value: "128"
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                    line: 19
+                    column:
+                      Column: 21
+                    address: ~
+                - name:
+                    Named: b
+                  type_name:
+                    Modified:
+                      - Typedef: uint8_t
+                      - Modified:
+                          - Typedef: __uint8_t
+                          - Base: unsigned char
+                  value: "79"
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                    line: 20
+                    column:
+                      Column: 21
+                    address: ~
+                - name:
+                    Named: c
+                  type_name:
+                    Modified:
+                      - Typedef: uint8_t
+                      - Modified:
+                          - Typedef: __uint8_t
+                          - Base: unsigned char
+                  value: "18"
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                    line: 21
+                    column:
+                      Column: 21
+                    address: ~
+                - name:
+                    Named: d
+                  type_name:
+                    Modified:
+                      - Typedef: uint8_t
+                      - Modified:
+                          - Typedef: __uint8_t
+                          - Base: unsigned char
+                  value: "0"
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                    line: 22
+                    column:
+                      Column: 21
+                    address: ~
+            - name:
+                Named: x
+              type_name:
+                Modified:
+                  - Typedef: uint32_t
+                  - Modified:
+                      - Typedef: __uint32_t
+                      - Base: long unsigned int
+              value: "1200000"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 24
+                column:
+                  Column: 18
+                address: ~
+        - name:
+            Named: unsigned_bitfields
+          type_name:
+            Struct:
+              ident: "<unnamed struct>"
+              namespace: []
+              args: []
+          value: "<unnamed struct> @ 0x20000004"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+            line: 30
+            column:
+              Column: 7
+            address: ~
+          children:
+            - name:
+                Named: f
+              type_name:
+                Bitfield:
+                  - offset:
+                      FromLsb: 0
+                    length: 5
+                  - Modified:
+                      - Typedef: uint8_t
+                      - Modified:
+                          - Typedef: __uint8_t
+                          - Base: unsigned char
+              value: "31"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 28
+                column:
+                  Column: 17
+                address: ~
+            - name:
+                Named: g
+              type_name:
+                Bitfield:
+                  - offset:
+                      FromLsb: 5
+                    length: 3
+                  - Modified:
+                      - Typedef: uint8_t
+                      - Modified:
+                          - Typedef: __uint8_t
+                          - Base: unsigned char
+              value: "7"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 29
+                column:
+                  Column: 17
+                address: ~
+        - name:
+            Named: signed_bitfields
+          type_name:
+            Struct:
+              ident: "<unnamed struct>"
+              namespace: []
+              args: []
+          value: "<unnamed struct> @ 0x20000005"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+            line: 35
+            column:
+              Column: 7
+            address: ~
+          children:
+            - name:
+                Named: f
+              type_name:
+                Bitfield:
+                  - offset:
+                      FromLsb: 0
+                    length: 5
+                  - Modified:
+                      - Typedef: int8_t
+                      - Modified:
+                          - Typedef: __int8_t
+                          - Base: signed char
+              value: "15"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 33
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Named: g
+              type_name:
+                Bitfield:
+                  - offset:
+                      FromLsb: 5
+                    length: 3
+                  - Modified:
+                      - Typedef: int8_t
+                      - Modified:
+                          - Typedef: __int8_t
+                          - Base: signed char
+              value: "-1"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 34
+                column:
+                  Column: 16
+                address: ~
+    - name:
+        Named: foo_array
+      type_name:
+        Modified:
+          - Const
+          - Array:
+              item_type_name:
+                Modified:
+                  - Const
+                  - Modified:
+                      - Typedef: Foo_t
+                      - Struct:
+                          ident: "<unnamed struct>"
+                          namespace: []
+                          args: []
+              count: 2
+      value: "const Foo_t[2] = [Foo_t @ 0x00001684, Foo_t @ 0x0000168C]"
+      source_location:
+        path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+        line: 53
+        column:
+          Column: 13
+        address: ~
+      children:
+        - name:
+            Indexed: 0
+          type_name:
+            Modified:
+              - Const
+              - Modified:
+                  - Typedef: Foo_t
+                  - Struct:
+                      ident: "<unnamed struct>"
+                      namespace: []
+                      args: []
+          value: Foo_t @ 0x00001684
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+            line: 53
+            column:
+              Column: 13
+            address: ~
+          children:
+            - name: Unknown
+              type_name:
+                Base: "<unnamed union>"
+              value: "<unnamed union> @ 0x00001684"
+              children:
+                - name: Unknown
+                  type_name:
+                    Struct:
+                      ident: "<unnamed struct>"
+                      namespace: []
+                      args: []
+                  value: "<unnamed struct> @ 0x00001684"
+                  children:
+                    - name:
+                        Named: a
+                      type_name:
+                        Modified:
+                          - Typedef: uint8_t
+                          - Modified:
+                              - Typedef: __uint8_t
+                              - Base: unsigned char
+                      value: "0"
+                      source_location:
+                        path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                        line: 19
+                        column:
+                          Column: 21
+                        address: ~
+                    - name:
+                        Named: b
+                      type_name:
+                        Modified:
+                          - Typedef: uint8_t
+                          - Modified:
+                              - Typedef: __uint8_t
+                              - Base: unsigned char
+                      value: "0"
+                      source_location:
+                        path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                        line: 20
+                        column:
+                          Column: 21
+                        address: ~
+                    - name:
+                        Named: c
+                      type_name:
+                        Modified:
+                          - Typedef: uint8_t
+                          - Modified:
+                              - Typedef: __uint8_t
+                              - Base: unsigned char
+                      value: "0"
+                      source_location:
+                        path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                        line: 21
+                        column:
+                          Column: 21
+                        address: ~
+                    - name:
+                        Named: d
+                      type_name:
+                        Modified:
+                          - Typedef: uint8_t
+                          - Modified:
+                              - Typedef: __uint8_t
+                              - Base: unsigned char
+                      value: "0"
+                      source_location:
+                        path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                        line: 22
+                        column:
+                          Column: 21
+                        address: ~
+                - name:
+                    Named: x
+                  type_name:
+                    Modified:
+                      - Typedef: uint32_t
+                      - Modified:
+                          - Typedef: __uint32_t
+                          - Base: long unsigned int
+                  value: "0"
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                    line: 24
+                    column:
+                      Column: 18
+                    address: ~
+            - name:
+                Named: unsigned_bitfields
+              type_name:
+                Struct:
+                  ident: "<unnamed struct>"
+                  namespace: []
+                  args: []
+              value: "<unnamed struct> @ 0x00001688"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 30
+                column:
+                  Column: 7
+                address: ~
+              children:
+                - name:
+                    Named: f
+                  type_name:
+                    Bitfield:
+                      - offset:
+                          FromLsb: 0
+                        length: 5
+                      - Modified:
+                          - Typedef: uint8_t
+                          - Modified:
+                              - Typedef: __uint8_t
+                              - Base: unsigned char
+                  value: "0"
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                    line: 28
+                    column:
+                      Column: 17
+                    address: ~
+                - name:
+                    Named: g
+                  type_name:
+                    Bitfield:
+                      - offset:
+                          FromLsb: 5
+                        length: 3
+                      - Modified:
+                          - Typedef: uint8_t
+                          - Modified:
+                              - Typedef: __uint8_t
+                              - Base: unsigned char
+                  value: "0"
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                    line: 29
+                    column:
+                      Column: 17
+                    address: ~
+            - name:
+                Named: signed_bitfields
+              type_name:
+                Struct:
+                  ident: "<unnamed struct>"
+                  namespace: []
+                  args: []
+              value: "<unnamed struct> @ 0x00001689"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 35
+                column:
+                  Column: 7
+                address: ~
+              children:
+                - name:
+                    Named: f
+                  type_name:
+                    Bitfield:
+                      - offset:
+                          FromLsb: 0
+                        length: 5
+                      - Modified:
+                          - Typedef: int8_t
+                          - Modified:
+                              - Typedef: __int8_t
+                              - Base: signed char
+                  value: "0"
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                    line: 33
+                    column:
+                      Column: 16
+                    address: ~
+                - name:
+                    Named: g
+                  type_name:
+                    Bitfield:
+                      - offset:
+                          FromLsb: 5
+                        length: 3
+                      - Modified:
+                          - Typedef: int8_t
+                          - Modified:
+                              - Typedef: __int8_t
+                              - Base: signed char
+                  value: "0"
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                    line: 34
+                    column:
+                      Column: 16
+                    address: ~
+        - name:
+            Indexed: 1
+          type_name:
+            Modified:
+              - Const
+              - Modified:
+                  - Typedef: Foo_t
+                  - Struct:
+                      ident: "<unnamed struct>"
+                      namespace: []
+                      args: []
+          value: Foo_t @ 0x0000168C
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+            line: 53
+            column:
+              Column: 13
+            address: ~
+          children:
+            - name: Unknown
+              type_name:
+                Base: "<unnamed union>"
+              value: "<unnamed union> @ 0x0000168C"
+              children:
+                - name: Unknown
+                  type_name:
+                    Struct:
+                      ident: "<unnamed struct>"
+                      namespace: []
+                      args: []
+                  value: "<unnamed struct> @ 0x0000168C"
+                  children:
+                    - name:
+                        Named: a
+                      type_name:
+                        Modified:
+                          - Typedef: uint8_t
+                          - Modified:
+                              - Typedef: __uint8_t
+                              - Base: unsigned char
+                      value: "0"
+                      source_location:
+                        path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                        line: 19
+                        column:
+                          Column: 21
+                        address: ~
+                    - name:
+                        Named: b
+                      type_name:
+                        Modified:
+                          - Typedef: uint8_t
+                          - Modified:
+                              - Typedef: __uint8_t
+                              - Base: unsigned char
+                      value: "0"
+                      source_location:
+                        path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                        line: 20
+                        column:
+                          Column: 21
+                        address: ~
+                    - name:
+                        Named: c
+                      type_name:
+                        Modified:
+                          - Typedef: uint8_t
+                          - Modified:
+                              - Typedef: __uint8_t
+                              - Base: unsigned char
+                      value: "0"
+                      source_location:
+                        path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                        line: 21
+                        column:
+                          Column: 21
+                        address: ~
+                    - name:
+                        Named: d
+                      type_name:
+                        Modified:
+                          - Typedef: uint8_t
+                          - Modified:
+                              - Typedef: __uint8_t
+                              - Base: unsigned char
+                      value: "0"
+                      source_location:
+                        path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                        line: 22
+                        column:
+                          Column: 21
+                        address: ~
+                - name:
+                    Named: x
+                  type_name:
+                    Modified:
+                      - Typedef: uint32_t
+                      - Modified:
+                          - Typedef: __uint32_t
+                          - Base: long unsigned int
+                  value: "0"
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                    line: 24
+                    column:
+                      Column: 18
+                    address: ~
+            - name:
+                Named: unsigned_bitfields
+              type_name:
+                Struct:
+                  ident: "<unnamed struct>"
+                  namespace: []
+                  args: []
+              value: "<unnamed struct> @ 0x00001690"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 30
+                column:
+                  Column: 7
+                address: ~
+              children:
+                - name:
+                    Named: f
+                  type_name:
+                    Bitfield:
+                      - offset:
+                          FromLsb: 0
+                        length: 5
+                      - Modified:
+                          - Typedef: uint8_t
+                          - Modified:
+                              - Typedef: __uint8_t
+                              - Base: unsigned char
+                  value: "0"
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                    line: 28
+                    column:
+                      Column: 17
+                    address: ~
+                - name:
+                    Named: g
+                  type_name:
+                    Bitfield:
+                      - offset:
+                          FromLsb: 5
+                        length: 3
+                      - Modified:
+                          - Typedef: uint8_t
+                          - Modified:
+                              - Typedef: __uint8_t
+                              - Base: unsigned char
+                  value: "0"
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                    line: 29
+                    column:
+                      Column: 17
+                    address: ~
+            - name:
+                Named: signed_bitfields
+              type_name:
+                Struct:
+                  ident: "<unnamed struct>"
+                  namespace: []
+                  args: []
+              value: "<unnamed struct> @ 0x00001691"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 35
+                column:
+                  Column: 7
+                address: ~
+              children:
+                - name:
+                    Named: f
+                  type_name:
+                    Bitfield:
+                      - offset:
+                          FromLsb: 0
+                        length: 5
+                      - Modified:
+                          - Typedef: int8_t
+                          - Modified:
+                              - Typedef: __int8_t
+                              - Base: signed char
+                  value: "0"
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                    line: 33
+                    column:
+                      Column: 16
+                    address: ~
+                - name:
+                    Named: g
+                  type_name:
+                    Bitfield:
+                      - offset:
+                          FromLsb: 5
+                        length: 3
+                      - Modified:
+                          - Typedef: int8_t
+                          - Modified:
+                              - Typedef: __int8_t
+                              - Base: signed char
+                  value: "0"
+                  source_location:
+                    path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                    line: 34
+                    column:
+                      Column: 16
+                    address: ~
+    - name:
+        Named: nested_array
+      type_name:
+        Array:
+          item_type_name:
+            Array:
+              item_type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              count: 9
+          count: 6
+      value: "uint8_t[9][6] = [uint8_t[9] = [0, 1, 2, 3, 4, 5, 6, 7, 8], uint8_t[9] = [10, 11, 12, 13, 14, 15, 16, 17, 18], uint8_t[9] = [20, 21, 22, 23, 24, 25, 26, 27, 28], uint8_t[9] = [30, 31, 32, 33, 34, 35, 36, 37, 38], uint8_t[9] = [40, 41, 42, 43, 44, 45, 46, 47, 48], uint8_t[9] = [50, 51, 52, 53, 54, 55, 56, 57, 58]]"
+      source_location:
+        path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+        line: 54
+        column:
+          Column: 16
+        address: ~
+      children:
+        - name:
+            Indexed: 0
+          type_name:
+            Array:
+              item_type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              count: 9
+          value: "uint8_t[9] = [0, 1, 2, 3, 4, 5, 6, 7, 8]"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+            line: 54
+            column:
+              Column: 16
+            address: ~
+          children:
+            - name:
+                Indexed: 0
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "0"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 1
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "1"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 2
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "2"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 3
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "3"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 4
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "4"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 5
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "5"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 6
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "6"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 7
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "7"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 8
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "8"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+        - name:
+            Indexed: 1
+          type_name:
+            Array:
+              item_type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              count: 9
+          value: "uint8_t[9] = [10, 11, 12, 13, 14, 15, 16, 17, 18]"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+            line: 54
+            column:
+              Column: 16
+            address: ~
+          children:
+            - name:
+                Indexed: 0
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "10"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 1
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "11"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 2
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "12"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 3
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "13"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 4
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "14"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 5
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "15"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 6
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "16"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 7
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "17"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 8
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "18"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+        - name:
+            Indexed: 2
+          type_name:
+            Array:
+              item_type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              count: 9
+          value: "uint8_t[9] = [20, 21, 22, 23, 24, 25, 26, 27, 28]"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+            line: 54
+            column:
+              Column: 16
+            address: ~
+          children:
+            - name:
+                Indexed: 0
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "20"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 1
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "21"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 2
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "22"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 3
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "23"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 4
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "24"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 5
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "25"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 6
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "26"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 7
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "27"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 8
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "28"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+        - name:
+            Indexed: 3
+          type_name:
+            Array:
+              item_type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              count: 9
+          value: "uint8_t[9] = [30, 31, 32, 33, 34, 35, 36, 37, 38]"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+            line: 54
+            column:
+              Column: 16
+            address: ~
+          children:
+            - name:
+                Indexed: 0
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "30"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 1
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "31"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 2
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "32"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 3
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "33"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 4
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "34"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 5
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "35"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 6
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "36"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 7
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "37"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 8
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "38"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+        - name:
+            Indexed: 4
+          type_name:
+            Array:
+              item_type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              count: 9
+          value: "uint8_t[9] = [40, 41, 42, 43, 44, 45, 46, 47, 48]"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+            line: 54
+            column:
+              Column: 16
+            address: ~
+          children:
+            - name:
+                Indexed: 0
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "40"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 1
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "41"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 2
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "42"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 3
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "43"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 4
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "44"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 5
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "45"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 6
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "46"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 7
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "47"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 8
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "48"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+        - name:
+            Indexed: 5
+          type_name:
+            Array:
+              item_type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              count: 9
+          value: "uint8_t[9] = [50, 51, 52, 53, 54, 55, 56, 57, 58]"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+            line: 54
+            column:
+              Column: 16
+            address: ~
+          children:
+            - name:
+                Indexed: 0
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "50"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 1
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "51"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 2
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "52"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 3
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "53"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 4
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "54"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 5
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "55"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 6
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "56"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 7
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "57"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+            - name:
+                Indexed: 8
+              type_name:
+                Modified:
+                  - Typedef: uint8_t
+                  - Modified:
+                      - Typedef: __uint8_t
+                      - Base: unsigned char
+              value: "58"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 54
+                column:
+                  Column: 16
+                address: ~
+    - name:
+        Named: nested_array2
+      type_name:
+        Array:
+          item_type_name:
+            Array:
+              item_type_name:
+                Modified:
+                  - Typedef: uint16_t
+                  - Modified:
+                      - Typedef: __uint16_t
+                      - Base: short unsigned int
+              count: 3
+          count: 2
+      value: "uint16_t[3][2] = [uint16_t[3] = [0, 1, 2], uint16_t[3] = [3, 4, 5]]"
+      source_location:
+        path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+        line: 65
+        column:
+          Column: 17
+        address: ~
+      children:
+        - name:
+            Indexed: 0
+          type_name:
+            Array:
+              item_type_name:
+                Modified:
+                  - Typedef: uint16_t
+                  - Modified:
+                      - Typedef: __uint16_t
+                      - Base: short unsigned int
+              count: 3
+          value: "uint16_t[3] = [0, 1, 2]"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+            line: 65
+            column:
+              Column: 17
+            address: ~
+          children:
+            - name:
+                Indexed: 0
+              type_name:
+                Modified:
+                  - Typedef: uint16_t
+                  - Modified:
+                      - Typedef: __uint16_t
+                      - Base: short unsigned int
+              value: "0"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 65
+                column:
+                  Column: 17
+                address: ~
+            - name:
+                Indexed: 1
+              type_name:
+                Modified:
+                  - Typedef: uint16_t
+                  - Modified:
+                      - Typedef: __uint16_t
+                      - Base: short unsigned int
+              value: "1"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 65
+                column:
+                  Column: 17
+                address: ~
+            - name:
+                Indexed: 2
+              type_name:
+                Modified:
+                  - Typedef: uint16_t
+                  - Modified:
+                      - Typedef: __uint16_t
+                      - Base: short unsigned int
+              value: "2"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 65
+                column:
+                  Column: 17
+                address: ~
+        - name:
+            Indexed: 1
+          type_name:
+            Array:
+              item_type_name:
+                Modified:
+                  - Typedef: uint16_t
+                  - Modified:
+                      - Typedef: __uint16_t
+                      - Base: short unsigned int
+              count: 3
+          value: "uint16_t[3] = [3, 4, 5]"
+          source_location:
+            path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+            line: 65
+            column:
+              Column: 17
+            address: ~
+          children:
+            - name:
+                Indexed: 0
+              type_name:
+                Modified:
+                  - Typedef: uint16_t
+                  - Modified:
+                      - Typedef: __uint16_t
+                      - Base: short unsigned int
+              value: "3"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 65
+                column:
+                  Column: 17
+                address: ~
+            - name:
+                Indexed: 1
+              type_name:
+                Modified:
+                  - Typedef: uint16_t
+                  - Modified:
+                      - Typedef: __uint16_t
+                      - Base: short unsigned int
+              value: "4"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 65
+                column:
+                  Column: 17
+                address: ~
+            - name:
+                Indexed: 2
+              type_name:
+                Modified:
+                  - Typedef: uint16_t
+                  - Modified:
+                      - Typedef: __uint16_t
+                      - Base: short unsigned int
+              value: "5"
+              source_location:
+                path: "C:\\_Hobby\\probe-rs-test-c-firmware\\main.c"
+                line: 65
+                column:
+                  Column: 17
+                address: ~

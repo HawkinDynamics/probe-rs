@@ -1,5 +1,5 @@
 use super::FlashLayout;
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 /// A structure to manage the flashing procedure progress reporting.
 ///
@@ -14,108 +14,162 @@ use std::{sync::Arc, time::Duration};
 /// // Print events
 /// let progress = FlashProgress::new(|event| println!("Event: {:#?}", event));
 /// ```
-#[derive(Clone)]
-pub struct FlashProgress {
-    handler: Arc<dyn Fn(ProgressEvent)>,
+pub struct FlashProgress<'a> {
+    handler: Box<dyn FnMut(ProgressEvent) + 'a>,
 }
 
-impl FlashProgress {
+impl<'a> Default for FlashProgress<'a> {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<'a> FlashProgress<'a> {
     /// Create a new `FlashProgress` structure with a given `handler` to be called on events.
-    pub fn new(handler: impl Fn(ProgressEvent) + 'static) -> Self {
+    pub fn new(handler: impl FnMut(ProgressEvent) + 'a) -> Self {
         Self {
-            handler: Arc::new(handler),
+            handler: Box::new(handler),
         }
     }
 
     /// Create a new `FlashProgress` structure with an empty handler.
     pub fn empty() -> Self {
         Self {
-            handler: Arc::new(|_| {}),
+            handler: Box::new(|_| {}),
         }
     }
 
     /// Emit a flashing progress event.
-    fn emit(&self, event: ProgressEvent) {
+    pub fn emit(&mut self, event: ProgressEvent) {
         (self.handler)(event);
     }
 
-    /// Signalize that the flashing algorithm was set up and is initialized.
-    pub(super) fn initialized(
-        &self,
-        chip_erase: bool,
-        restore_unwritten: bool,
-        phases: Vec<FlashLayout>,
-    ) {
-        self.emit(ProgressEvent::Initialized {
-            chip_erase,
-            restore_unwritten,
-            phases,
+    // --- Methods for emitting specific kinds of events.
+
+    /// Signal that the flashing algorithm was set up and is initialized.
+    pub(super) fn initialized(&mut self, phases: Vec<FlashLayout>) {
+        self.emit(ProgressEvent::FlashLayoutReady {
+            flash_layout: phases,
         });
     }
 
-    /// Signalize that the erasing procedure started.
-    pub(super) fn started_erasing(&self) {
-        self.emit(ProgressEvent::StartedErasing);
+    /// Signal that a new progress bar should be created.
+    pub(super) fn add_progress_bar(&mut self, operation: ProgressOperation, total: Option<u64>) {
+        self.emit(ProgressEvent::AddProgressBar { operation, total });
     }
 
-    /// Signalize that the filling procedure started.
-    pub(super) fn started_filling(&self) {
-        self.emit(ProgressEvent::StartedFilling);
+    /// Signal that the procedure started.
+    pub(super) fn started(&mut self, operation: ProgressOperation) {
+        self.emit(ProgressEvent::Started(operation));
     }
 
-    /// Signalize that the programming procedure started.
-    pub(super) fn started_programming(&self, length: u64) {
-        self.emit(ProgressEvent::StartedProgramming { length });
+    /// Signal that the procedure has made progress.
+    pub(super) fn progressed(&mut self, operation: ProgressOperation, size: u64, time: Duration) {
+        self.emit(ProgressEvent::Progress {
+            operation,
+            size,
+            time,
+        });
     }
 
-    /// Signalize that the page programming procedure has made progress.
-    pub(super) fn page_programmed(&self, size: u32, time: Duration) {
-        self.emit(ProgressEvent::PageProgrammed { size, time });
+    /// Signal that the procedure failed.
+    pub(super) fn failed(&mut self, operation: ProgressOperation) {
+        self.emit(ProgressEvent::Failed(operation));
     }
 
-    /// Signalize that the sector erasing procedure has made progress.
-    pub(super) fn sector_erased(&self, size: u64, time: Duration) {
-        self.emit(ProgressEvent::SectorErased { size, time });
+    /// Signal that the procedure completed successfully.
+    pub(super) fn finished(&mut self, operation: ProgressOperation) {
+        self.emit(ProgressEvent::Finished(operation));
     }
 
-    /// Signalize that the page filling procedure has made progress.
-    pub(super) fn page_filled(&self, size: u64, time: Duration) {
-        self.emit(ProgressEvent::PageFilled { size, time });
-    }
-
-    /// Signalize that the programming procedure failed.
-    pub(super) fn failed_programming(&self) {
-        self.emit(ProgressEvent::FailedProgramming);
-    }
-
-    /// Signalize that the programming procedure completed successfully.
-    pub(super) fn finished_programming(&self) {
-        self.emit(ProgressEvent::FinishedProgramming);
-    }
-
-    /// Signalize that the erasing procedure failed.
-    pub(super) fn failed_erasing(&self) {
-        self.emit(ProgressEvent::FailedErasing);
-    }
-
-    /// Signalize that the erasing procedure completed successfully.
-    pub(super) fn finished_erasing(&self) {
-        self.emit(ProgressEvent::FinishedErasing);
-    }
-
-    /// Signalize that the filling procedure failed.
-    pub(super) fn failed_filling(&self) {
-        self.emit(ProgressEvent::FailedFilling);
-    }
-
-    /// Signalize that the filling procedure completed successfully.
-    pub(super) fn finished_filling(&self) {
-        self.emit(ProgressEvent::FinishedFilling);
-    }
-
-    pub(super) fn message(&self, message: String) {
+    /// Signal that a flashing algorithm produced a diagnostic message.
+    pub(super) fn message(&mut self, message: String) {
         self.emit(ProgressEvent::DiagnosticMessage { message });
     }
+
+    // --- Methods for emitting events for a specific operation.
+
+    /// Signal that the erasing procedure started.
+    pub(super) fn started_erasing(&mut self) {
+        self.started(ProgressOperation::Erase);
+    }
+
+    /// Signal that the filling procedure started.
+    pub(super) fn started_filling(&mut self) {
+        self.started(ProgressOperation::Fill);
+    }
+
+    /// Signal that the programming procedure started.
+    pub(super) fn started_programming(&mut self) {
+        self.started(ProgressOperation::Program);
+    }
+
+    /// Signal that the sector erasing procedure has made progress.
+    pub(super) fn sector_erased(&mut self, size: u64, time: Duration) {
+        self.progressed(ProgressOperation::Erase, size, time);
+    }
+
+    /// Signal that the page filling procedure has made progress.
+    pub(super) fn page_filled(&mut self, size: u64, time: Duration) {
+        self.progressed(ProgressOperation::Fill, size, time);
+    }
+
+    /// Signal that the page programming procedure has made progress.
+    pub(super) fn page_programmed(&mut self, size: u64, time: Duration) {
+        self.progressed(ProgressOperation::Program, size, time);
+    }
+
+    /// Signal that the erasing procedure failed.
+    pub(super) fn failed_erasing(&mut self) {
+        self.failed(ProgressOperation::Erase);
+    }
+
+    /// Signal that the filling procedure failed.
+    pub(super) fn failed_filling(&mut self) {
+        self.failed(ProgressOperation::Fill);
+    }
+
+    /// Signal that the programming procedure failed.
+    pub(super) fn failed_programming(&mut self) {
+        self.failed(ProgressOperation::Program);
+    }
+
+    /// Signal that the programming procedure completed successfully.
+    pub(super) fn finished_programming(&mut self) {
+        self.finished(ProgressOperation::Program);
+    }
+
+    /// Signal that the erasing procedure completed successfully.
+    pub(super) fn finished_erasing(&mut self) {
+        self.finished(ProgressOperation::Erase);
+    }
+
+    /// Signal that the filling procedure completed successfully.
+    pub(super) fn finished_filling(&mut self) {
+        self.finished(ProgressOperation::Fill);
+    }
+}
+
+/// The operation that is currently in progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgressOperation {
+    /// Comparing flash contents with the image.
+    Compare,
+
+    /// Reading back flash contents to restore erased regions that should be kept unchanged.
+    Fill,
+
+    /// Erasing flash sectors.
+    Erase,
+
+    /// Writing data to flash.
+    Program,
+
+    /// Checking flash contents.
+    Verify,
+
+    /// Writing data directly to RAM.
+    Ram,
 }
 
 /// Possible events during the flashing process.
@@ -123,81 +177,54 @@ impl FlashProgress {
 /// If flashing works without problems, the events will arrive in the
 /// following order:
 ///
-/// * `Initialized`
-/// * `StartedFilling`
-/// * `PageFilled` for every page
-/// * `FinishedFilling`
-/// * `StartedErasing`
-/// * `SectorErased` for every sector
-/// * `FinishedErasing`
-/// * `StartedProgramming`
-/// * `PageProgrammed` for every page
-/// * `FinishedProgramming`
+/// * `FlashLayoutReady`
+/// * A number of `AddProgressBar` events
+/// * `Started`, `Progress`, and `Finished` events for each operation
 ///
-/// If an error occurs in any stage, one of the `Failed*` event will be returned,
+/// If an error occurs in any stage, the `Failed` event will be returned,
 /// and no further events will be returned.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ProgressEvent {
-    /// The flash layout has been built and the flashing procedure was initialized.
-    Initialized {
-        /// Whether the chip erase feature is enabled.
-        /// If this is true, the chip will be erased before any other operation. No separate erase
-        /// progress bars are necessary in this case.
-        chip_erase: bool,
-
-        /// The layout of the flash contents as it will be used by the flash procedure, grouped by
-        /// phases (fill, erase, program sequences).
-        /// This is an exact report of what the flashing procedure will do during the flashing process.
-        phases: Vec<FlashLayout>,
-
-        /// Whether the unwritten flash contents will be restored after erasing.
-        restore_unwritten: bool,
+    /// The flash layout is ready.
+    FlashLayoutReady {
+        /// The flash layout before the download starts. With preverify, each flasher can remove
+        /// work from it later.
+        flash_layout: Vec<FlashLayout>,
     },
-    /// Filling of flash pages has started.
-    StartedFilling,
-    /// A page has been filled successfully.
-    /// This does not mean the page has been programmed yet.
-    /// Only its contents are determined at this point!
-    PageFilled {
+
+    /// Display a new progress bar to the user.
+    AddProgressBar {
+        /// The operation that the progress bar is for.
+        operation: ProgressOperation,
+        /// The total size of the operation, if known.
+        ///
+        /// If `None`, the total size is indeterminate.
+        total: Option<u64>,
+    },
+
+    /// Started an operation with the given total size.
+    Started(ProgressOperation),
+
+    /// An operation has made progress.
+    ///
+    /// Progress before the `Started` event of its operation is work that the download skips,
+    /// because the target holds that data already.
+    Progress {
+        /// The operation that made progress.
+        operation: ProgressOperation,
         /// The size of the page in bytes.
         size: u64,
-        /// The time it took to fill this flash page.
+        /// The time it took to perform the operation.
         time: Duration,
     },
-    /// Filling of the pages has failed.
-    FailedFilling,
-    /// Filling of the pages has finished successfully.
-    FinishedFilling,
-    /// Erasing of flash has started.
-    StartedErasing,
-    /// A sector has been erased successfully.
-    SectorErased {
-        /// The size of the sector in bytes.
-        size: u64,
-        /// The time it took to erase this sector.
-        time: Duration,
-    },
-    /// Erasing of the flash has failed.
-    FailedErasing,
-    /// Erasing of the flash has finished successfully.
-    FinishedErasing,
-    /// Programming of the flash has started.
-    StartedProgramming {
-        /// The total length of the data to be programmed in bytes.
-        length: u64,
-    },
-    /// A flash page has been programmed successfully.
-    PageProgrammed {
-        /// The size of this page in bytes.
-        size: u32,
-        /// The time it took to program this page.
-        time: Duration,
-    },
-    /// Programming of the flash failed.
-    FailedProgramming,
-    /// Programming of the flash has finished successfully.
-    FinishedProgramming,
-    /// a message was received from the algo.
+
+    /// An operation has failed.
+    Failed(ProgressOperation),
+
+    /// An operation has finished successfully.
+    Finished(ProgressOperation),
+
+    /// A message was received from the algo.
     DiagnosticMessage {
         /// The message that was emitted.
         message: String,

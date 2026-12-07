@@ -3,24 +3,27 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    CoreStatus, HaltReason,
     core::{BreakpointCause, RegisterValue},
-    memory_mapped_bitfield_register, CoreStatus, Error, HaltReason, MemoryInterface,
-    SemihostingCommand,
+    memory_mapped_bitfield_register,
+    semihosting::SemihostingCommand,
 };
 
 use super::memory::ArmMemoryInterface;
 
 pub mod armv6m;
-pub mod armv7a;
+pub mod armv7ar;
 pub mod armv7m;
 pub mod armv8a;
 pub mod armv8m;
 
-pub(crate) mod armv7a_debug_regs;
+pub(crate) mod armv7ar_debug_regs;
 pub(crate) mod armv8a_debug_regs;
 pub(crate) mod cortex_m;
 pub(crate) mod instructions;
-pub(crate) mod registers;
+#[cfg(test)]
+pub(crate) mod mock;
+pub mod registers;
 
 /// Core information data which is downloaded from the target, represents its state and can be used for debugging.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,7 +46,7 @@ impl Dump {
 }
 
 memory_mapped_bitfield_register! {
-    pub struct Dfsr(u32);
+    pub struct Dfsr(pub u32);
     0xE000_ED30, "DFSR",
     /// Indicates an asynchronous debug event generated because of **EDBGRQ** being asserted:
     /// * `false`: no **EDBGRQ** debug event.
@@ -76,7 +79,7 @@ impl Dfsr {
 
     /// This only returns the correct halt_reason for armv(x)-m variants. The armv(x)-a variants have their own implementation.
     // TODO: The different implementations between -m and -a can do with cleanup/refactoring.
-    fn halt_reason(&self) -> HaltReason {
+    pub(crate) fn halt_reason(&self) -> HaltReason {
         if self.0 == 0 {
             // No bit is set
             HaltReason::Unknown
@@ -142,6 +145,17 @@ pub struct CortexMState {
 
     /// The semihosting command that was decoded at the current program counter
     semihosting_command: Option<SemihostingCommand>,
+
+    /// Set after issuing `C_STEP` until `CoreInterface::status()` reads the halt from DFSR.
+    /// Cortex-M DFSR.HALTED is set for halt requests from both `C_HALT` and `C_STEP`, but it cannot
+    /// be determined from registers alone which was the cause.
+    /// `pending_step` tracks whether we're waiting for a step so that `CoreInterface::status()`
+    /// can return `HaltReason::Step` instead of `HaltReason::Request` if a step was pending.
+    pending_step: bool,
+
+    /// Whether the PC was written since we last halted. Used to avoid stepping over a
+    /// breakpoint the core is no longer sitting on.
+    pc_written: bool,
 }
 
 impl CortexMState {
@@ -152,6 +166,31 @@ impl CortexMState {
             current_state: CoreStatus::Unknown,
             fp_present: false,
             semihosting_command: None,
+            pending_step: false,
+            pc_written: false,
+        }
+    }
+
+    pub(crate) fn begin_step(&mut self) {
+        self.pending_step = true;
+    }
+
+    pub(crate) fn clear_pending_step(&mut self) {
+        self.pending_step = false;
+    }
+
+    /// Apply step context to a halt reason read from DFSR.
+    pub(crate) fn resolve_halt_reason(&mut self, reason: HaltReason) -> HaltReason {
+        if !self.pending_step {
+            return reason;
+        }
+
+        self.pending_step = false;
+
+        if reason == HaltReason::Request {
+            HaltReason::Step
+        } else {
+            reason
         }
     }
 
@@ -164,11 +203,11 @@ impl CortexMState {
     }
 }
 
-/// The state cache of a Cortex-A core.
+/// The state cache of a Cortex-A/R core.
 ///
 /// This state is used internally to not having to poll the core constantly.
 #[derive(Debug)]
-pub struct CortexAState {
+pub struct CortexARState {
     initialized: bool,
 
     current_state: CoreStatus,
@@ -180,9 +219,16 @@ pub struct CortexAState {
 
     // Number of floating point registers
     fp_reg_count: usize,
+
+    // Cached semihosting command (for A/R-profile semihosting)
+    pub(crate) semihosting_command: Option<SemihostingCommand>,
+
+    // Enabled vector catches that use the Undefined Instruction vector catch
+    pub(crate) catch_hardfault: bool,
+    pub(crate) catch_hlt: bool,
 }
 
-impl CortexAState {
+impl CortexARState {
     pub(crate) fn new() -> Self {
         Self {
             initialized: false,
@@ -190,6 +236,9 @@ impl CortexAState {
             is_64_bit: false,
             register_cache: vec![],
             fp_reg_count: 0,
+            semihosting_command: None,
+            catch_hardfault: false,
+            catch_hlt: false,
         }
     }
 
@@ -217,116 +266,4 @@ pub fn update_core_status<P: ArmMemoryInterface + ?Sized, T: core::ops::DerefMut
         probe.deref_mut().update_core_status(new_status);
     }
     *current_status = new_status;
-}
-
-trait CoreMemoryInterface {
-    fn memory(&self) -> &dyn ArmMemoryInterface;
-    fn memory_mut(&mut self) -> &mut dyn ArmMemoryInterface;
-}
-
-impl<T> MemoryInterface<Error> for T
-where
-    T: CoreMemoryInterface,
-{
-    fn supports_native_64bit_access(&mut self) -> bool {
-        self.memory_mut().supports_native_64bit_access()
-    }
-
-    fn read_word_64(&mut self, address: u64) -> Result<u64, Error> {
-        self.memory_mut().read_word_64(address).map_err(Error::from)
-    }
-
-    fn read_word_32(&mut self, address: u64) -> Result<u32, Error> {
-        self.memory_mut().read_word_32(address).map_err(Error::from)
-    }
-
-    fn read_word_16(&mut self, address: u64) -> Result<u16, Error> {
-        self.memory_mut().read_word_16(address).map_err(Error::from)
-    }
-
-    fn read_word_8(&mut self, address: u64) -> Result<u8, Error> {
-        self.memory_mut().read_word_8(address).map_err(Error::from)
-    }
-
-    fn read_64(&mut self, address: u64, data: &mut [u64]) -> Result<(), Error> {
-        self.memory_mut()
-            .read_64(address, data)
-            .map_err(Error::from)
-    }
-
-    fn read_32(&mut self, address: u64, data: &mut [u32]) -> Result<(), Error> {
-        self.memory_mut()
-            .read_32(address, data)
-            .map_err(Error::from)
-    }
-
-    fn read_16(&mut self, address: u64, data: &mut [u16]) -> Result<(), Error> {
-        self.memory_mut()
-            .read_16(address, data)
-            .map_err(Error::from)
-    }
-
-    fn read_8(&mut self, address: u64, data: &mut [u8]) -> Result<(), Error> {
-        self.memory_mut().read_8(address, data).map_err(Error::from)
-    }
-
-    fn write_word_64(&mut self, address: u64, data: u64) -> Result<(), Error> {
-        self.memory_mut()
-            .write_word_64(address, data)
-            .map_err(Error::from)
-    }
-
-    fn write_word_32(&mut self, address: u64, data: u32) -> Result<(), Error> {
-        self.memory_mut()
-            .write_word_32(address, data)
-            .map_err(Error::from)
-    }
-
-    fn write_word_16(&mut self, address: u64, data: u16) -> Result<(), Error> {
-        self.memory_mut()
-            .write_word_16(address, data)
-            .map_err(Error::from)
-    }
-
-    fn write_word_8(&mut self, address: u64, data: u8) -> Result<(), Error> {
-        self.memory_mut()
-            .write_word_8(address, data)
-            .map_err(Error::from)
-    }
-
-    fn write_64(&mut self, address: u64, data: &[u64]) -> Result<(), Error> {
-        self.memory_mut()
-            .write_64(address, data)
-            .map_err(Error::from)
-    }
-
-    fn write_32(&mut self, address: u64, data: &[u32]) -> Result<(), Error> {
-        self.memory_mut()
-            .write_32(address, data)
-            .map_err(Error::from)
-    }
-
-    fn write_16(&mut self, address: u64, data: &[u16]) -> Result<(), Error> {
-        self.memory_mut()
-            .write_16(address, data)
-            .map_err(Error::from)
-    }
-
-    fn write_8(&mut self, address: u64, data: &[u8]) -> Result<(), Error> {
-        self.memory_mut()
-            .write_8(address, data)
-            .map_err(Error::from)
-    }
-
-    fn write(&mut self, address: u64, data: &[u8]) -> Result<(), Error> {
-        self.memory_mut().write(address, data).map_err(Error::from)
-    }
-
-    fn supports_8bit_transfers(&self) -> Result<bool, Error> {
-        self.memory().supports_8bit_transfers().map_err(Error::from)
-    }
-
-    fn flush(&mut self) -> Result<(), Error> {
-        self.memory_mut().flush().map_err(Error::from)
-    }
 }

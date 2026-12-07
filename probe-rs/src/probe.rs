@@ -1,46 +1,112 @@
 //! Probe drivers
-pub(crate) mod arm_debug_interface;
+mod bits;
 pub(crate) mod common;
-pub(crate) mod usb_util;
+mod held_reset;
+pub mod usb_util;
 
+pub mod blackmagic;
+pub mod ch347;
 pub mod cmsisdap;
-pub mod espusbjtag;
+#[cfg(any(test, feature = "test"))]
 pub mod fake_probe;
 pub mod ftdi;
+pub mod glasgow;
 pub mod jlink;
+pub mod jtag;
 pub mod list;
+pub(crate) mod queue;
+mod selector;
+pub mod sifliuart;
 pub mod stlink;
+pub mod swd;
+pub mod target_serial;
+pub mod ti_icdi;
 pub mod wlink;
+pub mod xds110;
+pub mod xvc;
 
+use crate::CoreStatus;
 use crate::architecture::arm::sequences::{ArmDebugSequence, DefaultArmSequence};
-use crate::architecture::arm::ArmError;
 use crate::architecture::arm::{
-    communication_interface::{DapProbe, UninitializedArmProbe},
-    PortType, SwoAccess,
+    ArmDebugInterface, ArmError, SwoAccess,
+    communication_interface::{ArmCommunicationInterface, probe_debug_port_wire},
+    traits::DebugPortWire,
 };
 use crate::architecture::riscv::communication_interface::{RiscvError, RiscvInterfaceBuilder};
 use crate::architecture::xtensa::communication_interface::{
     XtensaCommunicationInterface, XtensaDebugInterfaceState, XtensaError,
 };
-use crate::config::RegistryError;
 use crate::config::TargetSelector;
-use crate::probe::common::IdCode;
+use crate::config::registry::Registry;
 use crate::{Error, Permissions, Session};
+use bitvec::slice::BitSlice;
 use common::ScanChainError;
-use nusb::DeviceInfo;
-use probe_rs_target::ScanChainElement;
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::any::Any;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use target_serial::TargetSerial;
+
+pub use bits::BitSequence;
+pub use jtag::chain::ChainParams;
+pub use jtag::{
+    BitbangJtag, JtagBatch, JtagChain, JtagChainAccess, JtagChainState, JtagOp, JtagProbe, TapState,
+};
+pub use queue::{
+    Batch, BatchError, BatchExecutionError, ErasedBatch, Handle, HandleId, JtagQueue, Results,
+};
+#[allow(deprecated)]
+pub use queue::{DeferredResultIndex, DeferredResultSet, ErasedQueue, Queue};
+pub use selector::{DebugProbeSelector, TcpAddress, UsbSelector};
+
+pub(crate) use held_reset::{HeldReset, ResetAssertion};
+pub use swd::{
+    BitbangSwd, Direction, IoSequenceItem, Pins, Port, SwdBatch, SwdOp, SwdPort, SwdProbe,
+    SwdSettings, SwdTransferError,
+};
 
 /// Used to log warnings when the measured target voltage is
 /// lower than 1.4V, if at all measurable.
 const LOW_TARGET_VOLTAGE_WARNING_THRESHOLD: f32 = 1.4;
 
+static DRIVERS: LazyLock<RwLock<Vec<&'static dyn ProbeFactory>>> = LazyLock::new(|| {
+    let probes: Vec<&'static dyn ProbeFactory> = vec![
+        &blackmagic::BlackMagicProbeFactory,
+        // Before CMSIS-DAP, which also opens the XDS110.
+        &xds110::Xds110Factory,
+        &cmsisdap::CmsisDapFactory,
+        &ftdi::FtdiProbeFactory,
+        &stlink::StLinkFactory,
+        &jlink::JLinkFactory,
+        &wlink::WchLinkFactory,
+        &sifliuart::SifliUartFactory,
+        &glasgow::GlasgowFactory,
+        &ch347::Ch347Factory,
+        &xvc::XvcFactory,
+        &ti_icdi::IcdiFactory,
+    ];
+
+    RwLock::new(probes)
+});
+
+pub(crate) fn register_probe_factory(factory: &'static dyn ProbeFactory) {
+    DRIVERS.write().push(factory);
+}
+
+/// Which  selection sequence to use when cJTAG is selected.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum CjtagActivation {
+    /// Long-form sequence
+    Long,
+    /// Short-form sequence
+    Short,
+}
+
 /// The protocol that is to be used by the probe when communicating with the target.
 ///
-/// For ARM select `Swd` or `Jtag`, for RISC-V select `Jtag`.
+/// For ARM select `Swd` or `Jtag`, for RISC-V select `Jtag`. `CJtag` is JTAG over the two
+/// wires of IEEE 1149.7 (OScan1), for probes that translate it.
 #[derive(Copy, Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum WireProtocol {
     /// Serial Wire Debug is ARMs proprietary standard for communicating with ARM cores.
@@ -49,13 +115,35 @@ pub enum WireProtocol {
     /// JTAG is a standard which is supported by many chips independent of architecture.
     /// See [`Wikipedia`](https://en.wikipedia.org/wiki/JTAG) for more info.
     Jtag,
+    /// Compact JTAG (IEEE 1149.7) on two wires, TMSC and TCKC, in the OScan1 format. The probe
+    /// translates the JTAG operations, so the target sees JTAG.
+    CJtag(CjtagActivation),
+}
+
+impl WireProtocol {
+    /// Whether the protocol carries JTAG operations: JTAG or cJTAG.
+    pub fn is_jtag(self) -> bool {
+        matches!(self, WireProtocol::Jtag | WireProtocol::CJtag(_))
+    }
+
+    /// Whether the protocol is cJTAG specifically.
+    pub fn is_cjtag(self) -> bool {
+        matches!(self, WireProtocol::CJtag(_))
+    }
 }
 
 impl fmt::Display for WireProtocol {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            WireProtocol::Swd => write!(f, "SWD"),
-            WireProtocol::Jtag => write!(f, "JTAG"),
+            WireProtocol::Swd => f.write_str("SWD"),
+            WireProtocol::Jtag => f.write_str("JTAG"),
+            WireProtocol::CJtag(selection_sequence) => {
+                if selection_sequence == &CjtagActivation::Long {
+                    f.write_str("cJTAG")
+                } else {
+                    f.write_str("cJTAG (Short OAC)")
+                }
+            }
         }
     }
 }
@@ -67,36 +155,64 @@ impl std::str::FromStr for WireProtocol {
         match &s.to_ascii_lowercase()[..] {
             "swd" => Ok(WireProtocol::Swd),
             "jtag" => Ok(WireProtocol::Jtag),
+            "cjtag" => Ok(WireProtocol::CJtag(CjtagActivation::Long)),
+            "cjtag-short" => Ok(WireProtocol::CJtag(CjtagActivation::Short)),
             _ => Err(format!(
-                "'{s}' is not a valid protocol. Choose from [swd, jtag]."
+                "'{s}' is not a valid protocol. Choose 'swd', 'jtag', 'cjtag', or 'cjtag-short'."
             )),
         }
     }
 }
 
-/// A command queued in a batch for later execution
-///
-/// Mostly used internally but returned in DebugProbeError to indicate
-/// which batched command actually encountered the error.
-#[derive(Copy, Clone, Debug)]
-pub enum BatchCommand {
-    /// Read from a port
-    Read(PortType, u16),
-
-    /// Write to a port
-    Write(PortType, u16, u32),
+/// Sends a line reset, the SWJ-DP SWD to JTAG switch sequence and a TAP reset.
+fn switch_swd_to_jtag(wire: &mut dyn DebugPortWire) -> Result<(), ArmError> {
+    wire.swj_sequence(&BitSequence::from_u64(51, (1 << 51) - 1))?;
+    wire.swj_sequence(&BitSequence::from_u64(16, 0xE73C))?;
+    wire.swj_sequence(&BitSequence::from_u64(6, 0x3F))
 }
 
-impl fmt::Display for BatchCommand {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match *self {
-            BatchCommand::Read(port, addr) => {
-                write!(f, "Read(port={port:?}, addr={addr})")
-            }
-            BatchCommand::Write(port, addr, data) => {
-                write!(f, "Write(port={port:?}, addr={addr}, data={data:#010x})")
-            }
-        }
+/// Marker trait for all probe errors.
+pub trait ProbeError: std::error::Error + Send + Sync + std::any::Any {}
+
+impl std::error::Error for Box<dyn ProbeError> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.as_ref().source()
+    }
+}
+
+/// A probe-specific error.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct BoxedProbeError(#[from] Box<dyn ProbeError>);
+
+impl BoxedProbeError {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self.0.as_ref()
+    }
+
+    /// Returns true if the underlying error is of type `T`.
+    pub fn is<T: ProbeError>(&self) -> bool {
+        self.as_any().is::<T>()
+    }
+
+    /// Attempts to downcast the error to a specific error type.
+    pub fn downcast_ref<T: ProbeError>(&self) -> Option<&T> {
+        self.as_any().downcast_ref()
+    }
+
+    /// Attempts to downcast the error to a specific error type.
+    pub fn downcast_mut<T: ProbeError>(&mut self) -> Option<&mut T> {
+        let any: &mut dyn std::any::Any = self.0.as_mut();
+        any.downcast_mut()
+    }
+}
+
+impl<T> From<T> for BoxedProbeError
+where
+    T: ProbeError,
+{
+    fn from(e: T) -> Self {
+        BoxedProbeError(Box::new(e))
     }
 }
 
@@ -106,16 +222,8 @@ pub enum DebugProbeError {
     /// USB Communication Error
     Usb(#[source] std::io::Error),
 
-    /// The firmware on the probe is outdated, and not supported by probe-rs.
-    ///
-    /// This error is especially prominent with ST-Links.
-    /// You can use their official updater utility to update your probe firmware.
-    // TODO: Shouldn't this be probe-specific?
-    #[ignore_extra_doc_attributes]
-    ProbeFirmwareOutdated,
-
     /// An error which is specific to the debug probe in use occurred.
-    ProbeSpecific(#[source] Box<dyn std::error::Error + Send + Sync>),
+    ProbeSpecific(#[source] BoxedProbeError),
 
     /// The debug probe could not be created.
     ProbeCouldNotBeCreated(#[from] ProbeCreationError),
@@ -135,10 +243,7 @@ pub enum DebugProbeError {
         interface_name: &'static str,
     },
 
-    /// An error occurred while working with the registry.
-    Registry(#[from] RegistryError),
-
-    /// The probe does not support he requested speed setting ({0} kHz).
+    /// The probe does not support the requested speed setting ({0} kHz).
     UnsupportedSpeed(u32),
 
     /// You need to be attached to the target to perform this action.
@@ -158,8 +263,8 @@ pub enum DebugProbeError {
     /// Failed to find or attach to the target. Please check the wiring before retrying.
     TargetNotFound,
 
-    /// Error in previous batched command.
-    BatchError(BatchCommand),
+    /// The reset line of the probe cannot be used: `reset_line_connected` is false for this probe.
+    ResetLineNotConnected,
 
     /// The '{function_name}' functionality is not implemented yet.
     ///
@@ -181,12 +286,21 @@ pub enum DebugProbeError {
     /// An error occurred handling the JTAG scan chain.
     JtagScanChain(#[from] ScanChainError),
 
+    /// An SWD transfer received an error response from the target.
+    SwdTransfer(#[from] swd::SwdTransferError),
+
     /// Some other error occurred
     #[display("{0}")]
     Other(String),
 
     /// A timeout occurred during probe operation.
     Timeout,
+}
+
+impl<T: ProbeError> From<T> for DebugProbeError {
+    fn from(e: T) -> Self {
+        Self::ProbeSpecific(BoxedProbeError::from(e))
+    }
 }
 
 /// An error during probe creation occurred.
@@ -198,17 +312,69 @@ pub enum ProbeCreationError {
     /// The selected debug probe was not found.
     /// This can be due to permissions.
     NotFound,
+
     /// The selected USB device could not be opened.
     CouldNotOpen,
+
     /// An HID API occurred.
+    #[cfg(feature = "cmsisdap_v1")]
     HidApi(#[from] hidapi::HidError),
+
     /// A USB error occurred.
     Usb(#[source] std::io::Error),
+
     /// An error specific with the selected probe occurred.
-    ProbeSpecific(#[source] Box<dyn std::error::Error + Send + Sync>),
+    ProbeSpecific(#[source] BoxedProbeError),
+
     /// Something else happened.
     #[display("{0}")]
     Other(&'static str),
+}
+
+impl<T: ProbeError> From<T> for ProbeCreationError {
+    fn from(e: T) -> Self {
+        Self::ProbeSpecific(BoxedProbeError::from(e))
+    }
+}
+
+/// The `reset_line_connected` setting of a probe.
+///
+/// A probe driver keeps one, and checks it before it asserts the reset line. Release and read
+/// of the reset line stay possible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResetLine {
+    connected: bool,
+}
+
+impl Default for ResetLine {
+    fn default() -> Self {
+        Self { connected: true }
+    }
+}
+
+impl ResetLine {
+    /// Sets whether the reset line is connected to the target.
+    pub fn set_connected(&mut self, connected: bool) {
+        self.connected = connected;
+    }
+
+    /// Fails if the reset line is not connected.
+    pub fn check_assert(&self) -> Result<(), DebugProbeError> {
+        if self.connected {
+            Ok(())
+        } else {
+            Err(DebugProbeError::ResetLineNotConnected)
+        }
+    }
+
+    /// Fails if the reset line is not connected and the pins drive nRESET low.
+    pub fn check_pins(&self, out: swd::Pins, select: swd::Pins) -> Result<(), DebugProbeError> {
+        if select.nreset() && !out.nreset() {
+            self.check_assert()
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// The Probe struct is a generic wrapper over the different
@@ -238,10 +404,7 @@ pub struct Probe {
 impl Probe {
     /// Create a new probe from a more specific probe driver.
     pub fn new(probe: impl DebugProbe + 'static) -> Self {
-        Self {
-            inner: Box::new(probe),
-            attached: false,
-        }
+        Self::from_specific_probe(Box::new(probe))
     }
 
     pub(crate) fn from_attached_probe(probe: Box<dyn DebugProbe>) -> Self {
@@ -259,6 +422,13 @@ impl Probe {
         }
     }
 
+    /// Sets whether the reset line of the probe is connected to the target. If it is not,
+    /// all operations that assert the reset line fail. See
+    /// [`DebugProbe::set_reset_line_connected`].
+    pub fn set_reset_line_connected(&mut self, connected: bool) {
+        self.inner.set_reset_line_connected(connected);
+    }
+
     /// Get the human readable name for the probe.
     pub fn get_name(&self) -> String {
         self.inner.get_name().to_string()
@@ -268,13 +438,36 @@ impl Probe {
     ///
     /// This runs all the necessary protocol init routines.
     ///
-    /// If this doesn't work, you might want to try [`Probe::attach_under_reset`]
+    /// The target is loaded from the builtin list of targets.
+    /// If this doesn't work, you might want to try [`Probe::attach_under_reset`].
     pub fn attach(
         self,
         target: impl Into<TargetSelector>,
         permissions: Permissions,
     ) -> Result<Session, Error> {
-        Session::new(self, target.into(), AttachMethod::Normal, permissions)
+        let registry = Registry::from_builtin_families();
+        self.attach_with_registry(target, permissions, &registry)
+    }
+
+    /// Attach to the chip.
+    ///
+    /// This runs all the necessary protocol init routines.
+    ///
+    /// The target is loaded from a custom registry.
+    /// If this doesn't work, you might want to try [`Probe::attach_under_reset`].
+    pub fn attach_with_registry(
+        self,
+        target: impl Into<TargetSelector>,
+        permissions: Permissions,
+        registry: &Registry,
+    ) -> Result<Session, Error> {
+        Session::new(
+            self,
+            target.into(),
+            AttachMethod::Normal,
+            permissions,
+            registry,
+        )
     }
 
     /// Attach to a target without knowing what target you have at hand.
@@ -282,13 +475,57 @@ impl Probe {
     pub fn attach_to_unspecified(&mut self) -> Result<(), Error> {
         self.inner.attach()?;
         self.attached = true;
+
+        // A debug port with SWJ pin switching that an earlier session left in SWD mode keeps
+        // its JTAG TAPs off TDO, so the scan below would find an empty chain. The switch
+        // sequence never enters a Capture or Update state, so JTAG-only TAPs ignore it.
+        if self.protocol().is_some_and(WireProtocol::is_jtag)
+            && self.inner.try_as_jtag_chain_access_mut().is_some()
+            && let Err(error) = self.with_debug_port_wire(switch_swd_to_jtag)
+        {
+            tracing::debug!("Unable to send the SWD to JTAG switch sequence: {error}");
+        }
+
+        // A JTAG consumer needs the padding parameters of a TAP. Select the first one, so that a
+        // caller that does not know the chain can access the target. A chain that is not visible
+        // yet is not an error here: a debug sequence may route the TAP later.
+        if self.protocol().is_some_and(WireProtocol::is_jtag)
+            && let Some(mut chain) = self.try_as_jtag_chain()
+            && let Err(error) = chain.select(0)
+        {
+            tracing::debug!("Unable to select JTAG TAP 0: {error}");
+        }
+
         Ok(())
+    }
+
+    /// Run a debug-port wire operation before the ARM interface is created.
+    pub fn with_debug_port_wire<R>(
+        &mut self,
+        f: impl FnOnce(&mut dyn DebugPortWire) -> Result<R, ArmError>,
+    ) -> Result<R, ArmError> {
+        probe_debug_port_wire(self.inner.as_mut(), f)
     }
 
     /// A combination of [`Probe::attach_to_unspecified`] and [`Probe::attach_under_reset`].
     pub fn attach_to_unspecified_under_reset(&mut self) -> Result<(), Error> {
-        if let Some(dap_probe) = self.try_as_dap_probe() {
-            DefaultArmSequence(()).reset_hardware_assert(dap_probe)?;
+        let assertion = self.assert_reset(&DefaultArmSequence(()))?;
+        let mut probe = HeldReset::new(self, Some(assertion));
+        probe.attach_to_unspecified()?;
+        // Attached: nRESET stays asserted for the caller to release.
+        probe.into_inner();
+        Ok(())
+    }
+
+    /// Asserts nRESET: with `sequence`'s hardware reset where the probe drives the debug port's
+    /// pins, with the probe's own reset command where it doesn't.
+    pub(crate) fn assert_reset(
+        &mut self,
+        sequence: &dyn ArmDebugSequence,
+    ) -> Result<ResetAssertion, Error> {
+        if self.try_as_swd_probe_mut().is_some() || self.try_as_jtag_chain_access_mut().is_some() {
+            self.with_debug_port_wire(|wire| sequence.reset_hardware_assert(wire))?;
+            Ok(ResetAssertion::Pins)
         } else {
             tracing::info!(
                 "Custom reset sequences are not supported on {}.",
@@ -296,9 +533,8 @@ impl Probe {
             );
             tracing::info!("Falling back to standard probe reset.");
             self.target_reset_assert()?;
+            Ok(ResetAssertion::Command)
         }
-        self.attach_to_unspecified()?;
-        Ok(())
     }
 
     /// Attach to the chip under hard-reset.
@@ -306,27 +542,51 @@ impl Probe {
     /// This asserts the reset pin via the probe, plays the protocol init routines and deasserts the pin.
     /// This is necessary if the chip is not responding to the SWD reset sequence.
     /// For example this can happen if the chip has the SWDIO pin remapped.
+    ///
+    /// The target is loaded from the builtin list of targets.
     pub fn attach_under_reset(
         self,
         target: impl Into<TargetSelector>,
         permissions: Permissions,
     ) -> Result<Session, Error> {
+        let registry = Registry::from_builtin_families();
+        self.attach_under_reset_with_registry(target, permissions, &registry)
+    }
+
+    /// Attach to the chip under hard-reset.
+    ///
+    /// This asserts the reset pin via the probe, plays the protocol init routines and deasserts the pin.
+    /// This is necessary if the chip is not responding to the SWD reset sequence.
+    /// For example this can happen if the chip has the SWDIO pin remapped.
+    ///
+    /// The target is loaded from a custom registry.
+    pub fn attach_under_reset_with_registry(
+        self,
+        target: impl Into<TargetSelector>,
+        permissions: Permissions,
+        registry: &Registry,
+    ) -> Result<Session, Error> {
         // The session will de-assert reset after connecting to the debug interface.
-        Session::new(self, target.into(), AttachMethod::UnderReset, permissions).map_err(
-            |e| match e {
-                Error::Arm(ArmError::Timeout)
-                | Error::Riscv(RiscvError::Timeout)
-                | Error::Xtensa(XtensaError::Timeout) => Error::Other(
-                    "Timeout while attaching to target under reset. \
+        Session::new(
+            self,
+            target.into(),
+            AttachMethod::UnderReset,
+            permissions,
+            registry,
+        )
+        .map_err(|e| match e {
+            Error::Arm(ArmError::Timeout)
+            | Error::Riscv(RiscvError::Timeout)
+            | Error::Xtensa(XtensaError::Timeout) => Error::Other(
+                "Timeout while attaching to target under reset. \
                     This can happen if the target is not responding to the reset sequence. \
                     Ensure the chip's reset pin is connected, or try attaching without reset \
                     (`connectUnderReset = false` for DAP Clients, or remove `connect-under-reset` \
                         option from CLI options.)."
-                        .to_string(),
-                ),
-                e => e,
-            },
-        )
+                    .to_string(),
+            ),
+            e => e,
+        })
     }
 
     /// Selects the transport protocol to be used by the debug probe.
@@ -384,30 +644,6 @@ impl Probe {
         }
     }
 
-    /// Configure the scan chain to use for the attached target.
-    ///
-    /// See [`DebugProbe::set_scan_chain`] for more information and usage
-    pub fn set_scan_chain(
-        &mut self,
-        scan_chain: Vec<ScanChainElement>,
-    ) -> Result<(), DebugProbeError> {
-        if !self.attached {
-            self.inner.set_scan_chain(scan_chain)
-        } else {
-            Err(DebugProbeError::Attached)
-        }
-    }
-
-    /// Returns the JTAG scan chain
-    pub fn scan_chain(&self) -> Result<&[ScanChainElement], DebugProbeError> {
-        self.inner.scan_chain()
-    }
-
-    /// Selects the JTAG TAP to be used for communication.
-    pub fn select_jtag_tap(&mut self, index: usize) -> Result<(), DebugProbeError> {
-        self.inner.select_jtag_tap(index)
-    }
-
     /// Get the currently used maximum speed for the debug protocol in kHz.
     ///
     /// Not all probes report which speed is used, meaning this value is not
@@ -434,34 +670,51 @@ impl Probe {
     pub fn try_get_xtensa_interface<'probe>(
         &'probe mut self,
         state: &'probe mut XtensaDebugInterfaceState,
-    ) -> Result<XtensaCommunicationInterface<'probe>, DebugProbeError> {
+    ) -> Result<XtensaCommunicationInterface<'probe>, XtensaError> {
         if !self.attached {
-            Err(DebugProbeError::NotAttached)
+            Err(DebugProbeError::NotAttached.into())
         } else {
             Ok(self.inner.try_get_xtensa_interface(state)?)
         }
     }
 
-    /// Check if the probe has an interface to
-    /// debug ARM chips.
-    pub fn has_arm_interface(&self) -> bool {
+    /// Checks if the probe supports connecting to chips
+    /// using the Arm Debug Interface.
+    pub fn has_arm_debug_interface(&self) -> bool {
         self.inner.has_arm_interface()
     }
 
-    /// Try to get a trait object implementing `UninitializedArmProbe`, which can
-    /// can be used to communicate with chips using the ARM architecture.
+    /// Try to get a trait object implementing [`ArmDebugInterface`], which can
+    /// can be used to communicate with chips using the ARM debug interface.
     ///
     /// If an error occurs while trying to connect, the probe is returned.
-    pub fn try_into_arm_interface<'probe>(
+    pub fn try_into_arm_debug_interface<'probe>(
         self,
-    ) -> Result<Box<dyn UninitializedArmProbe + 'probe>, (Self, DebugProbeError)> {
+        sequence: Arc<dyn ArmDebugSequence>,
+    ) -> Result<Box<dyn ArmDebugInterface + 'probe>, (Self, ArmError)> {
         if !self.attached {
-            Err((self, DebugProbeError::NotAttached))
-        } else {
-            self.inner
-                .try_get_arm_interface()
-                .map_err(|(probe, err)| (Probe::from_attached_probe(probe), err))
+            return Err((self, DebugProbeError::NotAttached.into()));
         }
+
+        let interface = match self.inner.try_get_arm_debug_interface(sequence.clone()) {
+            Ok(interface) => interface,
+            Err((probe, err)) => match probe.try_as_swd_probe() {
+                Ok(swd_probe) => {
+                    let settings = swd_probe.swd_settings();
+                    // A probe that answers WAIT itself paces the transfers, the
+                    // others need overrun detection for stable communication.
+                    let use_overrun_detect = !swd_probe.handles_wait();
+                    ArmCommunicationInterface::create_swd(
+                        swd_probe,
+                        settings,
+                        sequence,
+                        use_overrun_detect,
+                    )
+                }
+                Err(probe) => return Err((Probe::from_attached_probe(probe), err)),
+            },
+        };
+        Ok(interface)
     }
 
     /// Check if the probe has an interface to debug RISC-V chips.
@@ -478,12 +731,25 @@ impl Probe {
     /// If an error occurs while trying to connect, the probe is returned.
     pub fn try_get_riscv_interface_builder<'probe>(
         &'probe mut self,
-    ) -> Result<Box<dyn RiscvInterfaceBuilder<'probe> + 'probe>, DebugProbeError> {
+    ) -> Result<Box<dyn RiscvInterfaceBuilder<'probe> + 'probe>, RiscvError> {
         if !self.attached {
-            Err(DebugProbeError::NotAttached)
+            Err(DebugProbeError::NotAttached.into())
         } else {
             self.inner.try_get_riscv_interface_builder()
         }
+    }
+
+    /// Returns a [`JtagChain`] from the debug probe, if implemented.
+    pub fn try_as_jtag_chain(&mut self) -> Option<JtagChain<'_>> {
+        self.inner.try_as_jtag_chain()
+    }
+
+    pub(crate) fn try_as_swd_probe_mut(&mut self) -> Option<&mut dyn SwdProbe> {
+        self.inner.try_as_swd_probe_mut()
+    }
+
+    pub(crate) fn try_as_jtag_chain_access_mut(&mut self) -> Option<&mut dyn JtagChainAccess> {
+        self.inner.try_as_jtag_chain_access_mut()
     }
 
     /// Gets a SWO interface from the debug probe.
@@ -500,11 +766,11 @@ impl Probe {
         self.inner.get_swo_interface_mut()
     }
 
-    /// Gets a DAP interface from the debug probe.
+    /// Takes the serial port to the target, if the probe has one.
     ///
-    /// This does not work on all probes.
-    pub fn try_as_dap_probe(&mut self) -> Option<&mut dyn DapProbe> {
-        self.inner.try_as_dap_probe()
+    /// Call this before attach. The port is not open yet.
+    pub fn target_serial(&mut self) -> Option<Box<dyn TargetSerial>> {
+        self.inner.target_serial()
     }
 
     /// Try reading the target voltage of via the connected voltage pin.
@@ -514,9 +780,9 @@ impl Probe {
         self.inner.get_target_voltage()
     }
 
-    /// Try to get a J-Link interface from the debug probe.
-    pub fn try_into_jlink(&mut self) -> Result<&mut jlink::JLink, DebugProbeError> {
-        self.inner.try_into_jlink()
+    /// Returns the probe driver. Downcast it through [`Any`] to use a specific driver's own API.
+    pub fn driver_mut(&mut self) -> &mut dyn DebugProbe {
+        self.inner.as_mut()
     }
 }
 
@@ -532,14 +798,34 @@ pub trait ProbeFactory: std::any::Any + std::fmt::Display + std::fmt::Debug + Sy
     /// When opening, it will open the first probe which succeeds during this call.
     fn open(&self, selector: &DebugProbeSelector) -> Result<Box<dyn DebugProbe>, DebugProbeError>;
 
-    /// Returns a list of all available debug probes of the current type.
-    fn list_probes(&self) -> Vec<DebugProbeInfo>;
+    /// Returns a list of all available debug probes of the current type, each annotated with
+    /// whether the current process can access it.
+    fn list_probes(&self) -> Vec<list::ProbeListItem>;
+
+    /// Returns a list of probes that match the optional selector.
+    ///
+    /// If the selector is `None`, all available probes are returned.
+    fn list_probes_filtered(
+        &self,
+        selector: Option<&DebugProbeSelector>,
+    ) -> Vec<list::ProbeListItem> {
+        // The default implementation falls back to listing all probes so that drivers don't need
+        // to deal with the common filtering logic.
+        self.list_probes()
+            .into_iter()
+            .filter(|probe| {
+                selector
+                    .as_ref()
+                    .is_none_or(|s| s.matches_probe(&probe.info))
+            })
+            .collect()
+    }
 }
 
-/// An abstraction over general debug probe.
+/// An abstraction over a general debug probe.
 ///
 /// This trait has to be implemented by ever debug probe driver.
-pub trait DebugProbe: Send + fmt::Debug {
+pub trait DebugProbe: Any + Send + fmt::Debug {
     /// Get human readable name for the probe.
     fn get_name(&self) -> &str;
 
@@ -563,41 +849,10 @@ pub trait DebugProbe: Send + fmt::Debug {
     ///
     fn set_speed(&mut self, speed_khz: u32) -> Result<u32, DebugProbeError>;
 
-    /// Set the JTAG scan chain information for the target under debug.
-    ///
-    /// This allows the probe to know which TAPs are in the scan chain and their
-    /// position and IR lengths.
-    ///
-    /// If the scan chain is provided, and the selected protocol is JTAG, the
-    /// probe will automatically configure the JTAG interface to match the
-    /// scan chain configuration without trying to determine the chain at
-    /// runtime.
-    ///
-    /// This is called by the `Session` when attaching to a target.
-    /// So this does not need to be called manually, unless you want to
-    /// modify the scan chain. You must be attached to a target to set the
-    /// scan_chain since the scan chain only applies to the attached target.
-    ///
-    fn set_scan_chain(&mut self, scan_chain: Vec<ScanChainElement>) -> Result<(), DebugProbeError>;
-
-    /// Returns the JTAG scan chain
-    fn scan_chain(&self) -> Result<&[ScanChainElement], DebugProbeError>;
-
     /// Attach to the chip.
     ///
     /// This should run all the necessary protocol init routines.
     fn attach(&mut self) -> Result<(), DebugProbeError>;
-
-    /// Selects the JTAG TAP to be used for communication.
-    fn select_jtag_tap(&mut self, index: usize) -> Result<(), DebugProbeError> {
-        if index != 0 {
-            return Err(DebugProbeError::NotImplemented {
-                function_name: "select_jtag_tap",
-            });
-        }
-
-        Ok(())
-    }
 
     /// Detach from the chip.
     ///
@@ -617,6 +872,15 @@ pub trait DebugProbe: Send + fmt::Debug {
     /// This should deassert the reset pin of the target via debug probe.
     fn target_reset_deassert(&mut self) -> Result<(), DebugProbeError>;
 
+    /// Tells the probe that its reset line is connected to the target, or not.
+    ///
+    /// If `connected` is false, the probe must not assert its reset line:
+    /// [`DebugProbe::target_reset`], [`DebugProbe::target_reset_assert`] and pin operations that
+    /// drive nRESET low fail with [`DebugProbeError::ResetLineNotConnected`]. Use [`ResetLine`]
+    /// for these checks. A probe that does not use its reset line by default can use it after
+    /// this is called with `true`.
+    fn set_reset_line_connected(&mut self, connected: bool);
+
     /// Selects the transport protocol to be used by the debug probe.
     fn select_protocol(&mut self, protocol: WireProtocol) -> Result<(), DebugProbeError>;
 
@@ -628,17 +892,23 @@ pub trait DebugProbe: Send + fmt::Debug {
         false
     }
 
+    /// Returns a [`JtagChain`] from the debug probe, if implemented.
+    fn try_as_jtag_chain(&mut self) -> Option<JtagChain<'_>> {
+        None
+    }
+
     /// Get the dedicated interface to debug ARM chips. To check that the
     /// probe actually supports this, call [DebugProbe::has_arm_interface] first.
-    fn try_get_arm_interface<'probe>(
+    fn try_get_arm_debug_interface<'probe>(
         self: Box<Self>,
-    ) -> Result<Box<dyn UninitializedArmProbe + 'probe>, (Box<dyn DebugProbe>, DebugProbeError)>
-    {
+        _sequence: Arc<dyn ArmDebugSequence>,
+    ) -> Result<Box<dyn ArmDebugInterface + 'probe>, (Box<dyn DebugProbe>, ArmError)> {
         Err((
             self.into_probe(),
             DebugProbeError::InterfaceNotAvailable {
                 interface_name: "ARM",
-            },
+            }
+            .into(),
         ))
     }
 
@@ -649,10 +919,11 @@ pub trait DebugProbe: Send + fmt::Debug {
     /// [DebugProbe::has_riscv_interface] first.
     fn try_get_riscv_interface_builder<'probe>(
         &'probe mut self,
-    ) -> Result<Box<dyn RiscvInterfaceBuilder<'probe> + 'probe>, DebugProbeError> {
+    ) -> Result<Box<dyn RiscvInterfaceBuilder<'probe> + 'probe>, RiscvError> {
         Err(DebugProbeError::InterfaceNotAvailable {
             interface_name: "RISC-V",
-        })
+        }
+        .into())
     }
 
     /// Check if the probe offers an interface to debug RISC-V chips.
@@ -665,10 +936,11 @@ pub trait DebugProbe: Send + fmt::Debug {
     fn try_get_xtensa_interface<'probe>(
         &'probe mut self,
         _state: &'probe mut XtensaDebugInterfaceState,
-    ) -> Result<XtensaCommunicationInterface<'probe>, DebugProbeError> {
+    ) -> Result<XtensaCommunicationInterface<'probe>, XtensaError> {
         Err(DebugProbeError::InterfaceNotAvailable {
             interface_name: "Xtensa",
-        })
+        }
+        .into())
     }
 
     /// Check if the probe offers an interface to debug Xtensa chips.
@@ -690,13 +962,38 @@ pub trait DebugProbe: Send + fmt::Debug {
         None
     }
 
+    /// Creates a handle to the serial port to the target, if the probe has one.
+    ///
+    /// The handle is not open, and it does not depend on the probe.
+    fn target_serial(&mut self) -> Option<Box<dyn TargetSerial>> {
+        None
+    }
+
     /// Boxes itself.
     fn into_probe(self: Box<Self>) -> Box<dyn DebugProbe>;
 
-    /// Try creating a DAP interface for the given probe.
+    /// Inform the probe of the [`CoreStatus`] of the chip attached to the probe.
+    fn core_status_notification(&mut self, _state: CoreStatus) -> Result<(), DebugProbeError> {
+        Ok(())
+    }
+
+    /// Convert this probe into a layer-0 SWD probe, if it implements [`SwdProbe`].
     ///
-    /// This is not available on all probes.
-    fn try_as_dap_probe(&mut self) -> Option<&mut dyn DapProbe> {
+    /// A probe in JTAG mode refuses, so that the caller uses the JTAG transport.
+    fn try_as_swd_probe(self: Box<Self>) -> Result<Box<dyn SwdProbe>, Box<dyn DebugProbe>> {
+        Err(self.into_probe())
+    }
+
+    /// Borrow this probe as a layer-0 SWD probe, if it implements [`SwdProbe`].
+    ///
+    /// A probe in JTAG mode may return itself, to run SWJ sequences and pin operations on the
+    /// JTAG pins.
+    fn try_as_swd_probe_mut(&mut self) -> Option<&mut dyn SwdProbe> {
+        None
+    }
+
+    /// Borrow this probe as a layer-0 JTAG chain driver, if it implements [`JtagChainAccess`].
+    fn try_as_jtag_chain_access_mut(&mut self) -> Option<&mut dyn JtagChainAccess> {
         None
     }
 
@@ -704,13 +1001,6 @@ pub trait DebugProbe: Send + fmt::Debug {
     /// if the probe doesn’t support reading the target voltage.
     fn get_target_voltage(&mut self) -> Result<Option<f32>, DebugProbeError> {
         Ok(None)
-    }
-
-    /// Try to get a J-Link interface from the debug probe.
-    fn try_into_jlink(&mut self) -> Result<&mut jlink::JLink, DebugProbeError> {
-        Err(DebugProbeError::Other(
-            "This probe is not a J-Link.".to_string(),
-        ))
     }
 }
 
@@ -732,31 +1022,69 @@ impl PartialEq for dyn ProbeFactory {
 pub struct DebugProbeInfo {
     /// The name of the debug probe.
     pub identifier: String,
+    /// How the probe is reached.
+    pub transport: ProbeTransport,
+
+    /// A reference to the [`ProbeFactory`] that created this info object.
+    probe_factory: &'static dyn ProbeFactory,
+}
+
+/// How a debug probe is reached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProbeTransport {
+    /// A USB probe.
+    ///
+    /// Some probes that are not on USB, such as the Linux GPIO and SPI probes and some probes
+    /// reached over TCP, are listed with this variant too for now: with a placeholder VID and PID,
+    /// and their address as the serial number.
+    Usb(UsbProbeInfo),
+    /// A probe reached over TCP.
+    Tcp(TcpAddress),
+}
+
+/// A USB debug probe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsbProbeInfo {
     /// The USB vendor ID of the debug probe.
     pub vendor_id: u16,
     /// The USB product ID of the debug probe.
     pub product_id: u16,
     /// The serial number of the debug probe.
     pub serial_number: Option<String>,
+    /// The interface index of the debug probe
+    pub interface: Option<u8>,
 
-    /// The USB HID interface which should be used.
-    /// This is necessary for composite HID devices.
-    pub hid_interface: Option<u8>,
+    /// This is a composite HID device.
+    pub is_hid_interface: bool,
 
-    /// A reference to the [`ProbeFactory`] that created this info object.
-    probe_factory: &'static dyn ProbeFactory,
+    /// USB bus ID and device address, if known.
+    ///
+    /// Tells identical probes (same VID/PID, no serial number) apart while they stay plugged
+    /// in. It is not part of the string form of a [`DebugProbeSelector`].
+    pub usb_location: Option<(String, u8)>,
+}
+
+impl std::fmt::Display for ProbeTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            ProbeTransport::Usb(usb) => {
+                write!(f, "{:04x}:{:04x}", usb.vendor_id, usb.product_id)?;
+                if let Some(interface) = usb.interface {
+                    write!(f, "-{interface}")?;
+                }
+                write!(f, ":{}", usb.serial_number.as_deref().unwrap_or(""))
+            }
+            ProbeTransport::Tcp(address) => address.fmt(f),
+        }
+    }
 }
 
 impl std::fmt::Display for DebugProbeInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(
             f,
-            "{} -- {:04x}:{:04x}:{} ({})",
-            self.identifier,
-            self.vendor_id,
-            self.product_id,
-            self.serial_number.as_deref().unwrap_or(""),
-            self.probe_factory,
+            "{} -- {} ({})",
+            self.identifier, self.transport, self.probe_factory
         )
     }
 }
@@ -769,15 +1097,20 @@ impl DebugProbeInfo {
         product_id: u16,
         serial_number: Option<String>,
         probe_factory: &'static dyn ProbeFactory,
-        hid_interface: Option<u8>,
+        interface: Option<u8>,
+        is_hid_interface: bool,
     ) -> Self {
         Self {
             identifier: identifier.into(),
-            vendor_id,
-            product_id,
-            serial_number,
+            transport: ProbeTransport::Usb(UsbProbeInfo {
+                vendor_id,
+                product_id,
+                serial_number,
+                interface,
+                is_hid_interface,
+                usb_location: None,
+            }),
             probe_factory,
-            hid_interface,
         }
     }
 
@@ -798,337 +1131,128 @@ impl DebugProbeInfo {
     ///
     /// The exact contents of the string are unstable, this is intended for human consumption only.
     pub fn probe_type(&self) -> String {
-        format!("{}", self.probe_factory)
+        self.probe_factory.to_string()
     }
 }
 
-/// An error which can occur while parsing a [`DebugProbeSelector`].
-#[derive(thiserror::Error, Debug, docsplay::Display)]
-pub enum DebugProbeSelectorParseError {
-    /// Could not parse VID or PID: {0}
-    ParseInt(#[from] std::num::ParseIntError),
-
-    /// The format of the selector is invalid. Please use a string in the form `VID:PID:<Serial>`, where Serial is optional.
-    Format,
-}
-
-/// A struct to describe the way a probe should be selected.
-///
-/// Construct this from a set of info or from a string. The
-/// string has to be in the format "VID:PID:SERIALNUMBER",
-/// where the serial number is optional, and VID and PID are
-/// parsed as hexadecimal numbers.
-///
-/// ## Example:
-///
-/// ```
-/// use std::convert::TryInto;
-/// let selector: probe_rs::probe::DebugProbeSelector = "1942:1337:SERIAL".try_into().unwrap();
-///
-/// assert_eq!(selector.vendor_id, 0x1942);
-/// assert_eq!(selector.product_id, 0x1337);
-/// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
-// We need this so that serde will first convert from the string `VID:PID:<Serial>` to a struct before deserializing.
-#[serde(try_from = "String")]
-pub struct DebugProbeSelector {
-    /// The the USB vendor id of the debug probe to be used.
-    pub vendor_id: u16,
-    /// The the USB product id of the debug probe to be used.
-    pub product_id: u16,
-    /// The the serial number of the debug probe to be used.
-    pub serial_number: Option<String>,
-}
-
-impl DebugProbeSelector {
-    pub(crate) fn matches(&self, info: &DeviceInfo) -> bool {
-        info.vendor_id() == self.vendor_id
-            && info.product_id() == self.product_id
-            && self
-                .serial_number
-                .as_ref()
-                .map(|s| info.serial_number() == Some(s))
-                .unwrap_or(true)
-    }
-}
-
-impl TryFrom<&str> for DebugProbeSelector {
-    type Error = DebugProbeSelectorParseError;
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        // Split into at most 3 parts: VID, PID, Serial.
-        // We limit the number of splits to allow for colons in the
-        // serial number (EspJtag uses MAC address)
-        let mut split = value.splitn(3, ':');
-
-        let vendor_id = split.next().unwrap(); // First split is always successful
-        let product_id = split.next().ok_or(DebugProbeSelectorParseError::Format)?;
-        let serial_number = split.next().map(|s| s.to_string());
-
-        Ok(DebugProbeSelector {
-            vendor_id: u16::from_str_radix(vendor_id, 16)?,
-            product_id: u16::from_str_radix(product_id, 16)?,
-            serial_number,
-        })
-    }
-}
-
-impl TryFrom<String> for DebugProbeSelector {
-    type Error = DebugProbeSelectorParseError;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        TryFrom::<&str>::try_from(&value)
-    }
-}
-
-impl std::str::FromStr for DebugProbeSelector {
-    type Err = DebugProbeSelectorParseError;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::try_from(s)
-    }
-}
-
-impl From<DebugProbeInfo> for DebugProbeSelector {
-    fn from(selector: DebugProbeInfo) -> Self {
-        DebugProbeSelector {
-            vendor_id: selector.vendor_id,
-            product_id: selector.product_id,
-            serial_number: selector.serial_number,
-        }
-    }
-}
-
-impl From<&DebugProbeInfo> for DebugProbeSelector {
-    fn from(selector: &DebugProbeInfo) -> Self {
-        DebugProbeSelector {
-            vendor_id: selector.vendor_id,
-            product_id: selector.product_id,
-            serial_number: selector.serial_number.clone(),
-        }
-    }
-}
-
-impl From<&DebugProbeSelector> for DebugProbeSelector {
-    fn from(selector: &DebugProbeSelector) -> Self {
-        selector.clone()
-    }
-}
-
-impl fmt::Display for DebugProbeSelector {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:04x}:{:04x}", self.vendor_id, self.product_id)?;
-        if let Some(ref sn) = self.serial_number {
-            write!(f, ":{sn}")?;
-        }
-        Ok(())
-    }
-}
-
-/// Low-Level Access to the JTAG protocol
-///
-/// This trait should be implemented by all probes which offer low-level access to
-/// the JTAG protocol, i.e. direction control over the bytes sent and received.
-pub trait JTAGAccess: DebugProbe {
-    /// Scans `IDCODE` and `IR` length information about the devices on the JTAG chain.
-    ///
-    /// If configured, this will use the data from [`DebugProbe::set_scan_chain`]. Otherwise, it
-    /// will try to measure and extract `IR` lengths by driving the JTAG interface.
-    ///
-    /// The measured scan chain will be stored in the probe's internal state.
-    fn scan_chain(&mut self) -> Result<(), DebugProbeError>;
-
-    /// Executes a TAP reset.
-    fn tap_reset(&mut self) -> Result<(), DebugProbeError>;
-
-    /// Read a JTAG register.
-    ///
-    /// This function emulates a read by performing a write with all zeros to the DR.
-    fn read_register(&mut self, address: u32, len: u32) -> Result<Vec<u8>, DebugProbeError> {
-        let data = vec![0u8; len.div_ceil(8) as usize];
-
-        self.write_register(address, &data, len)
-    }
-
-    /// For RISC-V, and possibly other interfaces, the JTAG interface has to remain in
-    /// the idle state for several cycles between consecutive accesses to the DR register.
-    ///
-    /// This function configures the number of idle cycles which are inserted after each access.
-    fn set_idle_cycles(&mut self, idle_cycles: u8);
-
-    /// Return the currently configured idle cycles.
-    fn idle_cycles(&self) -> u8;
-
-    /// Write to a JTAG register
-    ///
-    /// This function will perform a write to the IR register, if necessary,
-    /// to select the correct register, and then to the DR register, to transmit the
-    /// data. The data shifted out of the DR register will be returned.
-    fn write_register(
-        &mut self,
-        address: u32,
-        data: &[u8],
-        len: u32,
-    ) -> Result<Vec<u8>, DebugProbeError>;
-
-    /// Shift a value into the DR JTAG register
-    ///
-    /// The data shifted out of the DR register will be returned.
-    fn write_dr(&mut self, data: &[u8], len: u32) -> Result<Vec<u8>, DebugProbeError>;
-
-    /// Executes a sequence of JTAG commands.
-    fn write_register_batch(
-        &mut self,
-        writes: &JtagCommandQueue,
-    ) -> Result<DeferredResultSet, BatchExecutionError> {
-        tracing::debug!("Using default `JTAGAccess::write_register_batch` this will hurt performance. Please implement proper batching for this probe.");
-        let mut results = DeferredResultSet::new();
-
-        for (idx, write) in writes.iter() {
-            match write {
-                JtagCommand::WriteRegister(write) => {
-                    match self
-                        .write_register(write.address, &write.data, write.len)
-                        .map_err(crate::Error::Probe)
-                        .and_then(|response| (write.transform)(write, response))
-                    {
-                        Ok(res) => results.push(idx, res),
-                        Err(e) => return Err(BatchExecutionError::new(e, results)),
-                    }
-                }
-
-                JtagCommand::ShiftDr(write) => {
-                    match self
-                        .write_dr(&write.data, write.len)
-                        .map_err(crate::Error::Probe)
-                        .and_then(|response| (write.transform)(write, response))
-                    {
-                        Ok(res) => results.push(idx, res),
-                        Err(e) => return Err(BatchExecutionError::new(e, results)),
-                    }
-                }
-            }
-        }
-
-        Ok(results)
-    }
-}
-
-/// A low-level JTAG register write command.
+/// Data for a JTAG register write
 #[derive(Debug, Clone)]
-pub struct JtagWriteCommand {
+pub struct JtagWriteData {
     /// The IR register to write to.
     pub address: u32,
 
     /// The data to be written to DR.
-    pub data: Vec<u8>,
+    pub data: BitSequence,
 
-    /// The number of bits in `data`
-    pub len: u32,
-
-    /// A function to transform the raw response into a [`CommandResult`]
-    pub transform: fn(&JtagWriteCommand, Vec<u8>) -> Result<CommandResult, crate::Error>,
+    /// TCK cycles in Run-Test/Idle after the DR exchange.
+    pub idle_cycles: u32,
 }
 
-/// A low-level JTAG register write command.
+/// Data for a DR shift - no transform, just the payload.
 #[derive(Debug, Clone)]
-pub struct ShiftDrCommand {
+pub struct ShiftDrData {
     /// The data to be written to DR.
-    pub data: Vec<u8>,
+    pub data: BitSequence,
 
-    /// The number of bits in `data`
-    pub len: u32,
-
-    /// A function to transform the raw response into a [`CommandResult`]
-    pub transform: fn(&ShiftDrCommand, Vec<u8>) -> Result<CommandResult, crate::Error>,
+    /// TCK cycles in Run-Test/Idle after the DR exchange.
+    pub idle_cycles: u32,
 }
 
-/// A low-level JTAG command.
+/// A typed JTAG register write command with compile-time error type.
 #[derive(Debug, Clone)]
+pub struct JtagWriteCommand<E> {
+    /// The inner data for the write command.
+    pub data: JtagWriteData,
+
+    /// A function to transform the raw response into a [`CommandResult`]
+    pub transform: fn(&JtagWriteData, &BitSlice) -> Result<CommandResult, E>,
+}
+
+impl<E: std::error::Error + Send + Sync + 'static> From<JtagWriteCommand<E>> for JtagCommand {
+    fn from(value: JtagWriteCommand<E>) -> Self {
+        let typed_transform = value.transform;
+
+        let erased_command = ErasedCommand {
+            inner: value.data,
+            transform: Box::new(move |data, bits| {
+                (typed_transform)(data, bits)
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+            }),
+        };
+
+        JtagCommand::WriteRegister(erased_command)
+    }
+}
+
+/// A DR shift command
+#[derive(Debug, Clone)]
+pub struct ShiftDrCommand<E> {
+    /// The inner data for the shift command.
+    pub inner: ShiftDrData,
+
+    /// A function to transform the raw response into a [`CommandResult`]
+    pub transform: fn(&ShiftDrData, &BitSlice) -> Result<CommandResult, E>,
+}
+
+impl<E: std::error::Error + Send + Sync + 'static> From<ShiftDrCommand<E>> for JtagCommand {
+    fn from(value: ShiftDrCommand<E>) -> Self {
+        let typed_transform = value.transform;
+
+        let erased_command = ErasedCommand {
+            inner: value.inner,
+            transform: Box::new(move |data, bits| {
+                (typed_transform)(data, bits)
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+            }),
+        };
+
+        JtagCommand::ShiftDr(erased_command)
+    }
+}
+
+/// Type alias for the erased transform function used in batched JTAG commands.
+pub type ErasedTransformFn<T> = Box<
+    dyn Fn(&T, &BitSlice) -> Result<CommandResult, Box<dyn std::error::Error + Send + Sync>>
+        + Send
+        + Sync,
+>;
+
+/// An erased JTAG register write command.
+pub struct ErasedCommand<T> {
+    /// The inner data for the write command.
+    pub inner: T,
+
+    /// A function to transform the raw response into a [`CommandResult`]
+    pub transform: ErasedTransformFn<T>,
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for ErasedCommand<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ErasedCommand")
+            .field("inner", &self.inner)
+            .field("transform", &"<fn>")
+            .finish()
+    }
+}
+
+/// A low-level JTAG command (uses type-erased commands internally).
+#[derive(Debug)]
 pub enum JtagCommand {
     /// Write a register.
-    WriteRegister(JtagWriteCommand),
+    WriteRegister(ErasedCommand<JtagWriteData>),
     /// Shift a value into the DR register.
-    ShiftDr(ShiftDrCommand),
+    ShiftDr(ErasedCommand<ShiftDrData>),
 }
 
-impl From<JtagWriteCommand> for JtagCommand {
-    fn from(cmd: JtagWriteCommand) -> Self {
+impl From<ErasedCommand<JtagWriteData>> for JtagCommand {
+    fn from(cmd: ErasedCommand<JtagWriteData>) -> Self {
         JtagCommand::WriteRegister(cmd)
     }
 }
 
-impl From<ShiftDrCommand> for JtagCommand {
-    fn from(cmd: ShiftDrCommand) -> Self {
+impl From<ErasedCommand<ShiftDrData>> for JtagCommand {
+    fn from(cmd: ErasedCommand<ShiftDrData>) -> Self {
         JtagCommand::ShiftDr(cmd)
-    }
-}
-
-/// Represents a Jtag Tap within the chain.
-#[derive(Debug)]
-pub struct JtagChainItem {
-    /// The IDCODE of the device.
-    pub idcode: Option<IdCode>,
-
-    /// The length of the instruction register.
-    pub irlen: usize,
-}
-
-/// Chain parameters to select a target tap within the chain.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ChainParams {
-    pub irpre: usize,
-    pub irpost: usize,
-    pub drpre: usize,
-    pub drpost: usize,
-    pub irlen: usize,
-}
-
-impl ChainParams {
-    fn from_jtag_chain(chain: &[JtagChainItem], selected: usize) -> Option<Self> {
-        let mut params = Self::default();
-
-        let mut found = false;
-        for (index, tap) in chain.iter().enumerate() {
-            tracing::info!("{:?}", tap);
-            if index == selected {
-                params.irlen = tap.irlen;
-                found = true;
-            } else if found {
-                params.irpost += tap.irlen;
-                params.drpost += 1;
-            } else {
-                params.irpre += tap.irlen;
-                params.drpre += 1;
-            }
-        }
-
-        found.then_some(params)
-    }
-}
-
-/// An error that occurred during batched command execution.
-#[derive(thiserror::Error, Debug)]
-pub struct BatchExecutionError {
-    /// The error that occurred during execution.
-    #[source]
-    pub error: crate::Error,
-
-    /// The results of the commands that were executed before the error occurred.
-    pub results: DeferredResultSet,
-}
-
-impl BatchExecutionError {
-    pub(crate) fn new(error: crate::Error, results: DeferredResultSet) -> BatchExecutionError {
-        BatchExecutionError { error, results }
-    }
-}
-
-impl std::fmt::Display for BatchExecutionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Error cause was {}. Successful command count {}",
-            self.error,
-            self.results.len()
-        )
     }
 }
 
@@ -1177,146 +1301,11 @@ impl CommandResult {
     }
 }
 
-/// A set of batched commands that will be executed all at once.
-///
-/// This list maintains which commands' results can be read by the issuing code, which then
-/// can be used to skip capturing or processing certain parts of the response.
-#[derive(Default, Debug)]
-pub struct JtagCommandQueue {
-    commands: Vec<(DeferredResultIndex, JtagCommand)>,
-}
-
-impl JtagCommandQueue {
-    /// Creates a new empty queue.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Schedules a command for later execution.
-    ///
-    /// Returns a token value that can be used to retrieve the result of the command.
-    pub fn schedule(&mut self, command: impl Into<JtagCommand>) -> DeferredResultIndex {
-        let index = DeferredResultIndex::new();
-        self.commands.push((index.clone(), command.into()));
-        index
-    }
-
-    /// Returns the number of commands in the queue.
-    pub fn len(&self) -> usize {
-        self.commands.len()
-    }
-
-    /// Returns whether the queue is empty.
-    pub fn is_empty(&self) -> bool {
-        self.commands.is_empty()
-    }
-
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &(DeferredResultIndex, JtagCommand)> {
-        self.commands.iter()
-    }
-
-    /// Removes the first `len` number of commands from the batch.
-    pub(crate) fn consume(&mut self, len: usize) {
-        self.commands.drain(..len);
-    }
-}
-
-/// The set of results returned by executing a batched command.
-#[derive(Debug, Default)]
-pub struct DeferredResultSet(HashMap<DeferredResultIndex, CommandResult>);
-
-impl DeferredResultSet {
-    /// Creates a new empty result set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Creates a new empty result set with the given capacity.
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self(HashMap::with_capacity(capacity))
-    }
-
-    pub(crate) fn push(&mut self, idx: &DeferredResultIndex, result: CommandResult) {
-        self.0.insert(idx.clone(), result);
-    }
-
-    /// Returns the number of results in the set.
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Returns whether the set is empty.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub(crate) fn merge_from(&mut self, other: DeferredResultSet) {
-        self.0.extend(other.0);
-        self.0.retain(|k, _| k.should_capture());
-    }
-
-    /// Takes a result from the set.
-    pub fn take(
-        &mut self,
-        index: DeferredResultIndex,
-    ) -> Result<CommandResult, DeferredResultIndex> {
-        self.0.remove(&index).ok_or(index)
-    }
-}
-
-/// An index type used to retrieve the result of a deferred command.
-///
-/// This type can detect if the result of a command is not used.
-#[derive(Eq)]
-pub struct DeferredResultIndex(Arc<()>);
-
-impl PartialEq for DeferredResultIndex {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl fmt::Debug for DeferredResultIndex {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("DeferredResultIndex")
-            .field(&self.id())
-            .finish()
-    }
-}
-
-impl DeferredResultIndex {
-    // Intentionally private. User code must not be able to create these.
-    fn new() -> Self {
-        Self(Arc::new(()))
-    }
-
-    fn id(&self) -> usize {
-        Arc::as_ptr(&self.0) as usize
-    }
-
-    pub(crate) fn should_capture(&self) -> bool {
-        // Both the queue and the user code may hold on to at most one of the references. The queue
-        // execution will be able to detect if the user dropped their read reference, meaning
-        // the read data would be inaccessible.
-        Arc::strong_count(&self.0) > 1
-    }
-
-    // Intentionally private. User code must not be able to clone these.
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
-
-impl std::hash::Hash for DeferredResultIndex {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.id().hash(state)
-    }
-}
-
 /// The method that should be used for attaching.
-#[derive(PartialEq, Eq, Debug, Copy, Clone)]
+#[derive(PartialEq, Eq, Debug, Copy, Clone, Default, Serialize, Deserialize)]
 pub enum AttachMethod {
     /// Attach normally with no special behavior.
+    #[default]
     Normal,
     /// Attach to the target while it is in reset.
     ///
@@ -1337,21 +1326,33 @@ mod test {
             Some("mock_serial".to_owned()),
             &ftdi::FtdiProbeFactory,
             None,
+            false,
         );
 
         assert!(probe_info.is_probe_type::<ftdi::FtdiProbeFactory>());
-        assert!(!probe_info.is_probe_type::<espusbjtag::EspUsbJtagFactory>());
+        assert!(!probe_info.is_probe_type::<jlink::JLinkFactory>());
     }
 
     #[test]
-    fn test_parsing_many_colons() {
-        let selector: DebugProbeSelector = "303a:1001:DC:DA:0C:D3:FE:D8".try_into().unwrap();
+    fn reset_line_blocks_only_asserts() {
+        let mut nreset = swd::Pins(0);
+        nreset.set_nreset(true);
+        let low = swd::Pins(0);
+        let mut line = ResetLine::default();
+        line.check_assert().unwrap();
+        line.check_pins(low, nreset).unwrap();
 
-        assert_eq!(selector.vendor_id, 0x303a);
-        assert_eq!(selector.product_id, 0x1001);
-        assert_eq!(
-            selector.serial_number,
-            Some("DC:DA:0C:D3:FE:D8".to_string())
-        );
+        line.set_connected(false);
+        assert!(matches!(
+            line.check_assert(),
+            Err(DebugProbeError::ResetLineNotConnected)
+        ));
+        assert!(matches!(
+            line.check_pins(low, nreset),
+            Err(DebugProbeError::ResetLineNotConnected)
+        ));
+        // Release, and pins without nRESET, stay possible.
+        line.check_pins(nreset, nreset).unwrap();
+        line.check_pins(low, low).unwrap();
     }
 }

@@ -1,9 +1,12 @@
+//! Debug sequences to operate special requirements Xtensa targets.
+
 use std::{fmt::Debug, sync::Arc, time::Duration};
 
-use crate::architecture::xtensa::communication_interface::{
-    ProgramStatus, XtensaCommunicationInterface, XtensaError,
-};
-use crate::Session;
+use crate::architecture::xtensa::Xtensa;
+use crate::architecture::xtensa::communication_interface::XtensaCommunicationInterface;
+use crate::config::MemoryRegion;
+use crate::flashing::{DebugFlashSequence, FlashCompare, FlashError};
+use crate::semihosting::{SemihostingCommand, UnknownCommandDetails};
 
 /// A interface to operate debug sequences for Xtensa targets.
 ///
@@ -17,9 +20,9 @@ pub trait XtensaDebugSequence: Send + Sync + Debug {
         Ok(())
     }
 
-    /// Detects the flash size of the target.
-    fn detect_flash_size(&self, _session: &mut Session) -> Result<Option<usize>, crate::Error> {
-        Ok(None)
+    /// Executed when the target is halted.
+    fn on_halt(&self, _interface: &mut XtensaCommunicationInterface) -> Result<(), crate::Error> {
+        Ok(())
     }
 
     /// Executes a system-wide reset without debug domain (or warm-reset that preserves debug connection) via software mechanisms.
@@ -27,20 +30,69 @@ pub trait XtensaDebugSequence: Send + Sync + Debug {
         &self,
         interface: &mut XtensaCommunicationInterface,
         timeout: Duration,
-    ) -> Result<(), XtensaError> {
+    ) -> Result<(), crate::Error> {
         interface.reset_and_halt(timeout)?;
 
-        // TODO: this is only necessary to run code, so this might not be the best place
-        // Make sure the CPU is in a known state and is able to run code we download.
-        interface.write_register({
-            let mut ps = ProgramStatus(0);
-            ps.set_intlevel(0);
-            ps.set_user_mode(true);
-            ps.set_woe(true);
-            ps
-        })?;
-
         Ok(())
+    }
+
+    /// Attempts to handle target-dependent semihosting commands.
+    ///
+    /// Returns `Ok(Some(command))` if the command was not fully handled, `Ok(None)`
+    /// if the command was fully handled.
+    fn on_unknown_semihosting_command(
+        &self,
+        _interface: &mut Xtensa,
+        details: UnknownCommandDetails,
+    ) -> Result<Option<SemihostingCommand>, crate::Error> {
+        Ok(Some(SemihostingCommand::Unknown(details)))
+    }
+
+    /// This sequence is called if an image was flashed to RAM directly. It should perform the
+    /// necessary preparation to run that image on the core with the ID passed to the function.
+    ///
+    /// The core should already be `reset_and_halt`ed right before this call.
+    fn prepare_running_on_ram(
+        &self,
+        _session: &mut crate::Session,
+        _vector_table_addr: u64,
+        _core_id: usize,
+    ) -> Result<(), crate::Error> {
+        Err(crate::Error::NotImplemented(
+            "RAM running on Xtensa targets",
+        ))
+    }
+
+    /// This sequence is called before an image that boots from RAM is written, after the cores
+    /// that boot from it were reset and halted.
+    fn prepare_loading_to_ram(&self, _session: &mut crate::Session) -> Result<(), crate::Error> {
+        Ok(())
+    }
+
+    /// Called once per session, before the first flash loader is built. Changes to
+    /// `memory_map`, which starts as a copy of the session target's memory map, replace that
+    /// memory map.
+    fn detect_memory_map(
+        &self,
+        _session: &mut crate::Session,
+        _memory_map: &mut Vec<MemoryRegion>,
+    ) -> Result<(), FlashError> {
+        Ok(())
+    }
+
+    /// Return the host-side flash sequence implementation, if any.
+    ///
+    /// Override this to enable host-side flashing for Xtensa targets.
+    /// The default returns `None`.
+    fn debug_flash_sequence(&self) -> Option<Arc<dyn DebugFlashSequence>> {
+        None
+    }
+
+    /// Return the flash compare method of this target, if it has one.
+    ///
+    /// See [`FlashCompare`] for the rules.
+    fn flash_compare(&self) -> Option<Arc<dyn FlashCompare>> {
+        None
     }
 }
 

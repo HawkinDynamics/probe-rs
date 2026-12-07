@@ -4,10 +4,11 @@
 //! on-device SRAM for extraction either via the TPIU or via the debug interface.
 
 use crate::{
+    Error,
     architecture::arm::{
-        component::DebugComponentInterface, memory::CoresightComponent, ArmError, ArmProbeInterface,
+        ArmDebugInterface, ArmError, component::DebugComponentInterface, memory::CoresightComponent,
     },
-    memory_mapped_bitfield_register, Error,
+    memory_mapped_bitfield_register,
 };
 
 const REGISTER_OFFSET_RSZ: u32 = 0x04;
@@ -34,13 +35,13 @@ pub enum Mode {
 /// The embedded trace memory controller.
 pub struct TraceMemoryController<'a> {
     component: &'a CoresightComponent,
-    interface: &'a mut dyn ArmProbeInterface,
+    interface: &'a mut dyn ArmDebugInterface,
 }
 
 impl<'a> TraceMemoryController<'a> {
     /// Construct a new embedded trace fifo controller.
     pub fn new(
-        interface: &'a mut dyn ArmProbeInterface,
+        interface: &'a mut dyn ArmDebugInterface,
         component: &'a CoresightComponent,
     ) -> Self {
         Self {
@@ -156,7 +157,7 @@ impl<'a> TraceMemoryController<'a> {
 }
 
 memory_mapped_bitfield_register! {
-    pub struct FormatFlushControl(u32);
+    pub struct FormatFlushControl(pub u32);
     0x304, "ETF_FFCR",
     impl From;
 
@@ -175,7 +176,7 @@ memory_mapped_bitfield_register! {
 impl DebugComponentInterface for FormatFlushControl {}
 
 memory_mapped_bitfield_register! {
-    pub struct Status(u32);
+    pub struct Status(pub u32);
     0xC, "ETF_STS",
     impl From;
 
@@ -189,7 +190,7 @@ memory_mapped_bitfield_register! {
 impl DebugComponentInterface for Status {}
 
 memory_mapped_bitfield_register! {
-    pub struct EtfMode(u32);
+    pub struct EtfMode(pub u32);
     0x28, "ETF_MODE",
     impl From;
 
@@ -201,7 +202,7 @@ impl DebugComponentInterface for EtfMode {}
 
 /// Trace ID (a.k.a. ATID or trace source ID)
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Id(u8);
+pub struct Id(pub u8);
 impl From<u8> for Id {
     fn from(id: u8) -> Self {
         Self(id)
@@ -238,7 +239,7 @@ impl<'a> Frame<'a> {
     }
 }
 
-impl<'a> Iterator for &mut Frame<'a> {
+impl Iterator for &mut Frame<'_> {
     type Item = (Id, u8);
 
     fn next(&mut self) -> Option<Self::Item> {

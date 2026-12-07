@@ -1,9 +1,10 @@
 use super::FlashError;
-use crate::{architecture::riscv, core::Architecture, Target};
+use crate::{Target, architecture::riscv, core::Architecture};
 use probe_rs_target::{
-    FlashProperties, MemoryRegion, PageInfo, RamRegion, RawFlashAlgorithm, RegionMergeIterator,
-    SectorInfo, TransferEncoding,
+    CoreType, Endian, FlashProperties, MemoryRegion, PageInfo, RamRegion, RawFlashAlgorithm,
+    RegionMergeIterator, SectorInfo, TransferEncoding,
 };
+use std::collections::BTreeMap;
 use std::mem::size_of_val;
 
 /// A flash algorithm, which has been assembled for a specific
@@ -32,6 +33,14 @@ pub struct FlashAlgorithm {
     pub pc_erase_sector: u64,
     /// Address of the `EraseAll()` entry point. Optional.
     pub pc_erase_all: Option<u64>,
+    /// Address of the `Verify()` entry point. Optional.
+    pub pc_verify: Option<u64>,
+    /// Address of the `BlankCheck()` entry point. Optional.
+    pub pc_blank_check: Option<u64>,
+    /// Address of the (non-standard) `ReadFlash()` entry point. Optional.
+    pub pc_read: Option<u64>,
+    /// Names and absolute addresses of optional, vendor-specific entry points.
+    pub vendor_functions: BTreeMap<String, u64>,
     /// Initial value of the R9 register for calling flash algo entry points, which
     /// determines where the position-independent data resides.
     pub static_base: u64,
@@ -51,6 +60,9 @@ pub struct FlashAlgorithm {
     /// If this is present, the flash algorithm supports debug output over RTT.
     pub rtt_control_block: Option<u64>,
 
+    /// Milliseconds between RTT polls.
+    pub rtt_poll_interval: u64,
+
     /// The properties of the flash on the device.
     pub flash_properties: FlashProperties,
 
@@ -65,94 +77,26 @@ impl FlashAlgorithm {
     /// If the `address` is not part of the flash, None will
     /// be returned.
     pub fn sector_info(&self, address: u64) -> Option<SectorInfo> {
-        if !self.flash_properties.address_range.contains(&address) {
-            tracing::trace!("Address {:08x} not contained in this flash device", address);
-            return None;
-        }
-
-        let offset_address = address - self.flash_properties.address_range.start;
-
-        let containing_sector = self
-            .flash_properties
-            .sectors
-            .iter()
-            .rfind(|s| s.address <= offset_address)?;
-
-        let sector_index = (offset_address - containing_sector.address) / containing_sector.size;
-
-        let sector_address = self.flash_properties.address_range.start
-            + containing_sector.address
-            + sector_index * containing_sector.size;
-
-        Some(SectorInfo {
-            base_address: sector_address,
-            size: containing_sector.size,
+        self.flash_properties.sector_info(address).or_else(|| {
+            tracing::debug!("Address {:08x} not contained in this flash device", address);
+            None
         })
     }
 
     /// Returns the necessary information about the page which `address` resides in
     /// if the address is inside the flash region.
     pub fn page_info(&self, address: u64) -> Option<PageInfo> {
-        if !self.flash_properties.address_range.contains(&address) {
-            return None;
-        }
-
-        Some(PageInfo {
-            base_address: address - (address % self.flash_properties.page_size as u64),
-            size: self.flash_properties.page_size,
-        })
+        self.flash_properties.page_info(address)
     }
 
     /// Iterate over all the sectors of the flash.
     pub fn iter_sectors(&self) -> impl Iterator<Item = SectorInfo> + '_ {
-        let props = &self.flash_properties;
-
-        assert!(!props.sectors.is_empty());
-        assert!(props.sectors[0].address == 0);
-
-        let mut addr = props.address_range.start;
-        let mut desc_idx = 0;
-        std::iter::from_fn(move || {
-            if addr >= props.address_range.end {
-                return None;
-            }
-
-            // Advance desc_idx if needed
-            if let Some(next_desc) = props.sectors.get(desc_idx + 1) {
-                if props.address_range.start + next_desc.address <= addr {
-                    desc_idx += 1;
-                }
-            }
-
-            let size = props.sectors[desc_idx].size;
-            let sector = SectorInfo {
-                base_address: addr,
-                size,
-            };
-            addr += size;
-
-            Some(sector)
-        })
+        self.flash_properties.iter_sectors()
     }
 
     /// Iterate over all the pages of the flash.
     pub fn iter_pages(&self) -> impl Iterator<Item = PageInfo> + '_ {
-        let props = &self.flash_properties;
-
-        let mut addr = props.address_range.start;
-        std::iter::from_fn(move || {
-            if addr >= props.address_range.end {
-                return None;
-            }
-
-            let page = PageInfo {
-                base_address: addr,
-                size: props.page_size,
-            };
-            addr += props.page_size as u64;
-
-            Some(page)
-        })
+        self.flash_properties.iter_pages()
     }
 
     /// Returns true if the entire contents of the argument array equal the erased byte value.
@@ -170,16 +114,21 @@ impl FlashAlgorithm {
     // Header for RISC-V Flash Algorithms
     const RISCV_FLASH_BLOB_HEADER: [u32; 2] = [riscv::assembly::EBREAK, riscv::assembly::EBREAK];
 
-    const ARM_FLASH_BLOB_HEADER: [u32; 8] = [
-        0xE00A_BE00,
-        0x062D_780D,
-        0x2408_4068,
-        0xD300_0040,
-        0x1E64_4058,
-        0x1C49_D1FA,
-        0x2A00_1E52,
-        0x0477_0D1F,
-    ];
+    /// ARM breakpoint instruction (x2)
+    const ARM_ASSEMBLY_BKPT_T32: u32 = 0xBE00_BE00;
+    const ARM_ASSEMBLY_BKPT_A32: u32 = 0xE1200070;
+    /// ARM hlt instruction, Thumb2 (x2)
+    const ARM_ASSEMBLY_HLT: u32 = 0xBA80_BA80;
+
+    // On ARMv8-A and -R, `BKPT` does not enter debug state, but the debug exception,
+    // so use `HLT`.
+    // For ARMv7 and ARMv8-M, `HLT` does not exist.
+    const ARM_FLASH_BLOB_HEADER_BKPT_T32_LE: [u32; 1] = [Self::ARM_ASSEMBLY_BKPT_T32];
+    const ARM_FLASH_BLOB_HEADER_BKPT_T32_BE: [u32; 1] = [Self::ARM_ASSEMBLY_BKPT_T32.swap_bytes()];
+    const ARM_FLASH_BLOB_HEADER_BKPT_A32_LE: [u32; 1] = [Self::ARM_ASSEMBLY_BKPT_A32];
+    const ARM_FLASH_BLOB_HEADER_BKPT_A32_BE: [u32; 1] = [Self::ARM_ASSEMBLY_BKPT_A32.swap_bytes()];
+    const ARM_FLASH_BLOB_HEADER_HLT_LE: [u32; 1] = [Self::ARM_ASSEMBLY_HLT];
+    const ARM_FLASH_BLOB_HEADER_HLT_BE: [u32; 1] = [Self::ARM_ASSEMBLY_HLT.swap_bytes()];
 
     const XTENSA_FLASH_BLOB_HEADER: [u32; 0] = [];
 
@@ -187,19 +136,55 @@ impl FlashAlgorithm {
     /// this function returns the maximum size of the header of supported architectures.
     pub fn get_max_algorithm_header_size() -> u64 {
         let algos = [
-            Self::algorithm_header(Architecture::Arm),
-            Self::algorithm_header(Architecture::Riscv),
-            Self::algorithm_header(Architecture::Xtensa),
+            Self::algorithm_header(CoreType::Armv6m, Endian::Big),
+            Self::algorithm_header(CoreType::Armv6m, Endian::Little),
+            Self::algorithm_header(CoreType::Armv7a, Endian::Big),
+            Self::algorithm_header(CoreType::Armv7a, Endian::Little),
+            Self::algorithm_header(CoreType::Armv7m, Endian::Big),
+            Self::algorithm_header(CoreType::Armv7m, Endian::Little),
+            Self::algorithm_header(CoreType::Armv7em, Endian::Big),
+            Self::algorithm_header(CoreType::Armv7em, Endian::Little),
+            Self::algorithm_header(CoreType::Armv8a, Endian::Big),
+            Self::algorithm_header(CoreType::Armv8a, Endian::Little),
+            Self::algorithm_header(CoreType::Armv8a, Endian::Big),
+            Self::algorithm_header(CoreType::Armv8a, Endian::Little),
+            Self::algorithm_header(CoreType::Armv8m, Endian::Big),
+            Self::algorithm_header(CoreType::Armv8m, Endian::Little),
+            Self::algorithm_header(CoreType::Riscv, Endian::Little),
+            Self::algorithm_header(CoreType::Riscv64, Endian::Little),
+            Self::algorithm_header(CoreType::Xtensa, Endian::Big),
+            Self::algorithm_header(CoreType::Xtensa, Endian::Little),
         ];
 
         algos.iter().copied().map(size_of_val).max().unwrap() as u64
     }
 
-    fn algorithm_header(architecture: Architecture) -> &'static [u32] {
+    fn algorithm_header(core_type: CoreType, endian: Endian) -> &'static [u32] {
+        match core_type {
+            CoreType::Armv6m | CoreType::Armv7m | CoreType::Armv7em | CoreType::Armv8m => {
+                match endian {
+                    Endian::Little => &Self::ARM_FLASH_BLOB_HEADER_BKPT_T32_LE,
+                    Endian::Big => &Self::ARM_FLASH_BLOB_HEADER_BKPT_T32_BE,
+                }
+            }
+            CoreType::Armv7a | CoreType::Armv7r => match endian {
+                Endian::Little => &Self::ARM_FLASH_BLOB_HEADER_BKPT_A32_LE,
+                Endian::Big => &Self::ARM_FLASH_BLOB_HEADER_BKPT_A32_BE,
+            },
+            CoreType::Armv8a => match endian {
+                Endian::Little => &Self::ARM_FLASH_BLOB_HEADER_HLT_LE,
+                Endian::Big => &Self::ARM_FLASH_BLOB_HEADER_HLT_BE,
+            },
+            CoreType::Riscv | CoreType::Riscv64 => &Self::RISCV_FLASH_BLOB_HEADER,
+            CoreType::Xtensa => &Self::XTENSA_FLASH_BLOB_HEADER,
+        }
+    }
+
+    fn required_stack_alignment(architecture: Architecture) -> u64 {
         match architecture {
-            Architecture::Arm => &Self::ARM_FLASH_BLOB_HEADER,
-            Architecture::Riscv => &Self::RISCV_FLASH_BLOB_HEADER,
-            Architecture::Xtensa => &Self::XTENSA_FLASH_BLOB_HEADER,
+            Architecture::Arm => 8,
+            Architecture::Riscv => 16,
+            Architecture::Xtensa => 16,
         }
     }
 
@@ -221,16 +206,33 @@ impl FlashAlgorithm {
     ) -> Result<Self, FlashError> {
         use std::mem::size_of;
 
-        if raw.flash_properties.page_size % 4 != 0 {
-            // TODO move to yaml validation
-            return Err(FlashError::InvalidPageSize {
-                size: raw.flash_properties.page_size,
+        // Validate that all fields required by a RAM-based flash algorithm are present.
+        if raw.instructions.is_empty() {
+            return Err(FlashError::MissingRamAlgorithmField {
+                name: raw.name.clone(),
+                field: "instructions",
             });
         }
+        let pc_program_page =
+            raw.pc_program_page
+                .ok_or_else(|| FlashError::MissingRamAlgorithmField {
+                    name: raw.name.clone(),
+                    field: "pc_program_page",
+                })?;
+        let pc_erase_sector =
+            raw.pc_erase_sector
+                .ok_or_else(|| FlashError::MissingRamAlgorithmField {
+                    name: raw.name.clone(),
+                    field: "pc_erase_sector",
+                })?;
+        let data_section_offset =
+            raw.data_section_offset
+                .ok_or_else(|| FlashError::MissingRamAlgorithmField {
+                    name: raw.name.clone(),
+                    field: "data_section_offset",
+                })?;
 
-        let assembled_instructions = raw.instructions.chunks_exact(size_of::<u32>());
-
-        let remainder = assembled_instructions.remainder();
+        let (assembled_instructions, remainder) = raw.instructions.as_chunks::<4>();
         let last_elem = if !remainder.is_empty() {
             let word = u32::from_le_bytes(
                 remainder
@@ -248,12 +250,22 @@ impl FlashAlgorithm {
             None
         };
 
-        let header = Self::algorithm_header(target.architecture());
+        let header = Self::algorithm_header(
+            target.default_core().core_type,
+            if raw.big_endian {
+                Endian::Big
+            } else {
+                Endian::Little
+            },
+        );
+
         let instructions: Vec<u32> = header
             .iter()
             .copied()
             .chain(
-                assembled_instructions.map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap())),
+                assembled_instructions
+                    .iter()
+                    .map(|bytes| u32::from_le_bytes(*bytes)),
             )
             .chain(last_elem)
             .collect();
@@ -290,29 +302,39 @@ impl FlashAlgorithm {
 
         let code_start = addr_load + header_size;
         let code_size_bytes = (instructions.len() * size_of::<u32>()) as u64;
-        let code_end = code_start + code_size_bytes;
+
+        let stack_align = Self::required_stack_alignment(target.architecture());
+        // Round up to align the stack (possibly placed immediately after the code blob).
+        let code_end = (code_start + code_size_bytes).next_multiple_of(stack_align);
 
         let buffer_page_size = raw.flash_properties.page_size as u64;
 
         let stack_size = raw.stack_size.unwrap_or(Self::FLASH_ALGO_STACK_SIZE) as u64;
         tracing::info!("The flash algorithm will be configured with {stack_size} bytes of stack");
 
-        let data_load_addr = if ram_region == data_ram_region {
-            if let Some(data_load_addr) = raw.data_load_address {
-                data_load_addr
-            } else {
-                // The data is not placed explicitly. We can place it after the code.
-                code_end
-            }
+        let data_load_addr = if let Some(data_load_addr) = raw.data_load_address {
+            data_load_addr
+        } else if ram_region == data_ram_region {
+            // The data is not placed explicitly. We can place it after the code.
+            code_end
         } else {
-            // The data is in a different region. We can place it at the start of the region.
+            // The data is not placed explicitly. We can place it to the start of the memory region.
             data_ram_region.range.start
         };
 
         // Available memory for data depends on where the stack needs to be placed.
+        if data_ram_region.range.end < data_load_addr {
+            return Err(FlashError::InvalidDataAddress {
+                data_load_addr,
+                data_ram: data_ram_region.range.clone(),
+            });
+        }
         let mut ram_for_data = data_ram_region.range.end - data_load_addr;
         if code_end + stack_size > data_load_addr && ram_region == data_ram_region {
             // Stack can only go after the data, so let's reduce the available size.
+            if stack_size > ram_for_data {
+                return Err(FlashError::InvalidFlashAlgorithmStackSize { size: stack_size });
+            }
             ram_for_data -= stack_size;
         }
 
@@ -338,12 +360,12 @@ impl FlashAlgorithm {
                 // - The stack fits between the code and the data.
                 // - The data is in a different region, so we can place
                 //   the stack at the end of the code region.
-                code_end
+                code_end // already a multiple of stack_align
             } else {
                 // The data and the stack are in the same region. There is not enough space
                 // for the stack below the data. Place the stack after the data.
                 let page_count = if double_buffering { 2 } else { 1 };
-                data_load_addr + page_count * buffer_page_size
+                (data_load_addr + page_count * buffer_page_size).next_multiple_of(stack_align)
             };
 
         // Now we can place the stack.
@@ -373,14 +395,24 @@ impl FlashAlgorithm {
             instructions,
             pc_init: raw.pc_init.map(|v| code_start + v),
             pc_uninit: raw.pc_uninit.map(|v| code_start + v),
-            pc_program_page: code_start + raw.pc_program_page,
-            pc_erase_sector: code_start + raw.pc_erase_sector,
+            pc_program_page: code_start + pc_program_page,
+            pc_erase_sector: code_start + pc_erase_sector,
             pc_erase_all: raw.pc_erase_all.map(|v| code_start + v),
-            static_base: code_start + raw.data_section_offset,
+            pc_verify: raw.pc_verify.map(|v| code_start + v),
+            pc_blank_check: raw.pc_blank_check.map(|v| code_start + v),
+            pc_read: raw.pc_read.map(|v| code_start + v),
+            vendor_functions: raw
+                .vendor_functions
+                .iter()
+                .map(|(name, addr)| (name.clone(), code_start + addr))
+                .collect(),
+            static_base: code_start + data_section_offset,
+
             stack_top,
             stack_size,
             page_buffers,
             rtt_control_block: raw.rtt_location,
+            rtt_poll_interval: raw.rtt_poll_interval,
             flash_properties: raw.flash_properties.clone(),
             transfer_encoding: raw.transfer_encoding.unwrap_or_default(),
             stack_overflow_check: raw.stack_overflow_check(),
@@ -388,11 +420,22 @@ impl FlashAlgorithm {
     }
 
     /// Constructs a complete flash algorithm, choosing a suitable RAM region to run the algorithm.
-    pub(crate) fn assemble_from_raw_with_core(
+    pub fn assemble_from_raw_with_core(
         algo: &RawFlashAlgorithm,
         core_name: &str,
         target: &Target,
     ) -> Result<FlashAlgorithm, FlashError> {
+        // Algorithms without instructions are host-side and do not load into RAM.
+        // Return a stub so callers iterating all algorithms do not need to handle them specially.
+        if algo.instructions.is_empty() {
+            return Ok(FlashAlgorithm {
+                name: algo.name.clone(),
+                default: algo.default,
+                flash_properties: algo.flash_properties.clone(),
+                ..Default::default()
+            });
+        }
+
         // Find a RAM region from which we can run the algo.
         let mm = &target.memory_map;
 

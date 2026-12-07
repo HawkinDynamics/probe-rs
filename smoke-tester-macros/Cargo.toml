@@ -1,0 +1,21 @@
+[package]
+name = "smoke_tester_macros"
+version.workspace = true
+edition.workspace = true
+documentation.workspace = true
+homepage.workspace = true
+repository.workspace = true
+readme.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+proc-macro2 = "1.0.103"
+quote = "1.0.42"
+syn = { version = "3.0.0", features = ["full"] }
+
+[lib]
+proc-macro = true
+
+[lints]
+workspace = true

@@ -1,22 +1,24 @@
 //! Nordic Semiconductor vendor support.
 
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{HashMap, hash_map::Entry};
 
+use jep106::JEP106Code;
 use probe_rs_target::{
-    chip_detection::{NordicConfigIdDetection, NordicFicrDetection},
     Chip,
+    chip_detection::{NordicConfigIdDetection, NordicFicrDetection},
 };
+use sequences::nrf54l::Nrf54L;
 
 use crate::{
-    architecture::arm::{
-        memory::ArmMemoryInterface, ArmChipInfo, ArmProbeInterface, FullyQualifiedApAddress,
-    },
-    config::{registry, DebugSequence},
-    vendor::{
-        nordicsemi::sequences::{nrf52::Nrf52, nrf53::Nrf5340, nrf91::Nrf9160},
-        Vendor,
-    },
     Error,
+    architecture::arm::{
+        ArmChipInfo, ArmDebugInterface, FullyQualifiedApAddress, memory::ArmMemoryInterface,
+    },
+    config::{DebugSequence, Registry},
+    vendor::{
+        Vendor,
+        nordicsemi::sequences::{nrf52::Nrf52, nrf53::Nrf5340, nrf91::Nrf9120, nrf91::Nrf9160},
+    },
 };
 
 pub mod sequences;
@@ -25,14 +27,20 @@ pub mod sequences;
 #[derive(docsplay::Display)]
 pub struct NordicSemi;
 
+const JEP_NORDICSEMI: JEP106Code = JEP106Code::new(0x2, 0x44);
+
 impl Vendor for NordicSemi {
     fn try_create_debug_sequence(&self, chip: &Chip) -> Option<DebugSequence> {
         let sequence = if chip.name.starts_with("nRF5340") {
-            DebugSequence::Arm(Nrf5340::create())
+            DebugSequence::Arm(Nrf5340::create_for_chip(chip))
         } else if chip.name.starts_with("nRF52") {
             DebugSequence::Arm(Nrf52::create())
         } else if chip.name.starts_with("nRF9160") {
             DebugSequence::Arm(Nrf9160::create())
+        } else if chip.name.starts_with("nRF91") {
+            DebugSequence::Arm(Nrf9120::create())
+        } else if chip.name.starts_with("nRF54L") {
+            DebugSequence::Arm(Nrf54L::create())
         } else {
             return None;
         };
@@ -42,10 +50,11 @@ impl Vendor for NordicSemi {
 
     fn try_detect_arm_chip(
         &self,
-        probe: &mut dyn ArmProbeInterface,
+        registry: &Registry,
+        probe: &mut dyn ArmDebugInterface,
         chip_info: ArmChipInfo,
     ) -> Result<Option<String>, Error> {
-        if chip_info.manufacturer.get() != Some("Nordic VLSI ASA") {
+        if chip_info.manufacturer != JEP_NORDICSEMI {
             return Ok(None);
         }
 
@@ -56,8 +65,7 @@ impl Vendor for NordicSemi {
         // Cache to avoid reading the same register multiple times
         let mut register_values: HashMap<u32, u32> = HashMap::new();
 
-        let families = registry::families_ref();
-        for family in families.iter() {
+        for family in registry.families() {
             for info in family.chip_detection.iter() {
                 let target = if let Some(spec) = info.as_nordic_ficr() {
                     ficr_info_detect(&mut register_values, memory_interface.as_mut(), spec)

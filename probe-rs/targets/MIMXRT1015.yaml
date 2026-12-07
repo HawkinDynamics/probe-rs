@@ -1,4 +1,4 @@
-name: NXP MIMXRT1015 Series
+name: MIMXRT1015 Series
 manufacturer:
   id: 0x15
   cc: 0x0
@@ -8,9 +8,22 @@ variants:
   - name: main
     type: armv7em
     core_access_options: !Arm
-      ap: 0
-      psel: 0x0
+      ap: !v1 0
   memory_map:
+  - !Ram
+    name: ITCM
+    range:
+      start: 0x0
+      end: 0x20000
+    cores:
+    - main
+  - !Ram
+    name: DTCM
+    range:
+      start: 0x20000000
+      end: 0x20020000
+    cores:
+    - main
   - !Ram
     name: OCRAM
     range:

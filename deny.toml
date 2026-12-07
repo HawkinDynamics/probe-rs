@@ -72,13 +72,15 @@ db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 # The lint level for crates that have been yanked from their source registry
 yanked = "warn"
+# Only fail on unmaintained crates that a workspace crate depends on directly
+unmaintained = "workspace"
 # A list of advisory IDs to ignore. Note that ignored advisories will still
 # output a note when they are encountered.
 ignore = [
-    #"RUSTSEC-0000-0000",
-    #"RUSTSEC-2020-0071",
-    #"RUSTSEC-2023-0052",
-    #"RUSTSEC-2023-0053",
+    # dependencies use paste and it's impossible to get rid of it for now
+    "RUSTSEC-2024-0436",
+    # Dependency from heapless 0.7, showing up in Cargo.lock but not used on std platforms.
+    "RUSTSEC-2023-0089",
 ]
 # Threshold for security vulnerabilities, any vulnerability with a CVSS score
 # lower than the range specified will be ignored. Note that ignored advisories
@@ -117,9 +119,10 @@ allow = [
     "MIT",
     "MIT-0",
     "MPL-2.0",
-    "Unicode-DFS-2016",
+    "Zlib",
     "Unicode-3.0",
-    "OpenSSL",
+    "CDLA-Permissive-2.0",
+    "Unlicense"
 ]
 # The confidence threshold for detecting a license from license text.
 # The higher the value, the more closely the license text must be to the
@@ -182,11 +185,11 @@ wildcards = "deny"
 # * all - Both lowest-version and simplest-path are used
 highlight = "all"
 # The default lint level for `default` features for crates that are members of
-# the workspace that is being checked. This can be overriden by allowing/denying
+# the workspace that is being checked. This can be overridden by allowing/denying
 # `default` on a crate-by-crate basis if desired.
 workspace-default-features = "allow"
 # The default lint level for `default` features for external crates that are not
-# members of the workspace. This can be overriden by allowing/denying `default`
+# members of the workspace. This can be overridden by allowing/denying `default`
 # on a crate-by-crate basis if desired.
 external-default-features = "allow"
 # List of crates that are allowed. Use with care!

@@ -1,5 +1,5 @@
 use crate::flash_device::FlashDevice;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use probe_rs_target::{FlashProperties, MemoryRange, RawFlashAlgorithm, SectorDescription};
 
 /// Extract a chunk of data from an ELF binary.
@@ -12,7 +12,7 @@ pub(crate) fn read_elf_bin_data<'a>(
     address: u32,
     size: u32,
 ) -> Option<&'a [u8]> {
-    log::debug!("Trying to read {} bytes from {:#010x}.", size, address);
+    log::debug!("Trying to read {size} bytes from {address:#010x}.");
 
     let start = address as u64;
     let end = (address + size) as u64;
@@ -23,8 +23,8 @@ pub(crate) fn read_elf_bin_data<'a>(
         let segment_address = ph.p_paddr;
         let segment_size = ph.p_memsz.min(ph.p_filesz);
 
-        log::debug!("Segment address: {:#010x}", segment_address);
-        log::debug!("Segment size:    {} bytes", segment_size);
+        log::debug!("Segment address: {segment_address:#010x}");
+        log::debug!("Segment size:    {segment_size} bytes");
 
         let segment = segment_address..segment_address + segment_size;
         // If the requested data is not fully inside of the current segment, skip the segment.
@@ -56,14 +56,30 @@ fn extract_flash_device(elf: &goblin::elf::Elf, buffer: &[u8]) -> Result<FlashDe
     Err(anyhow!("Failed to find 'FlashDevice' symbol in ELF file."))
 }
 
+/// ELF symbol name prefix that marks a vendor-specific entry point.
+///
+/// Any public function symbol whose name starts with this prefix is automatically extracted into
+/// [`RawFlashAlgorithm::vendor_functions`]. The prefix itself is stripped when forming the map
+/// key, so `VendorFunc_read_flash_size` becomes the entry `read_flash_size`.
+pub const VENDOR_FUNCTION_PREFIX: &str = "VendorFunc_";
+
 /// Extracts a position & memory independent flash algorithm blob from the provided ELF file.
+///
+/// ELF symbols whose names start with [`VENDOR_FUNCTION_PREFIX`] are automatically extracted as
+/// vendor-specific entry points. Their code-section-relative offsets are inserted into
+/// [`RawFlashAlgorithm::vendor_functions`] with the prefix stripped from the key.
+///
+/// When `existing_algo` is `Some`, its `vendor_functions` map is used as the starting point;
+/// entries for symbols found in the ELF are overwritten, while any entries that were already in the
+/// map but whose symbols are absent from the ELF are left untouched.
 pub fn extract_flash_algo(
+    existing_algo: Option<RawFlashAlgorithm>,
     buffer: &[u8],
     file_name: &std::path::Path,
     default: bool,
     fixed_load_address: bool,
 ) -> Result<RawFlashAlgorithm> {
-    let mut algo = RawFlashAlgorithm::default();
+    let mut algo = existing_algo.unwrap_or_default();
 
     let elf = goblin::elf::Elf::parse(buffer)?;
 
@@ -79,7 +95,7 @@ pub fn extract_flash_algo(
     let code_section_offset = algorithm_binary.code_section.start;
 
     // Extract the function pointers,
-    // and check if a RTT szmbol is present.
+    // and check if an RTT symbol is present.
     for sym in elf.syms.iter() {
         let name = &elf.strtab[sym.st_name];
 
@@ -87,11 +103,28 @@ pub fn extract_flash_algo(
             "Init" => algo.pc_init = Some(sym.st_value - code_section_offset as u64),
             "UnInit" => algo.pc_uninit = Some(sym.st_value - code_section_offset as u64),
             "EraseChip" => algo.pc_erase_all = Some(sym.st_value - code_section_offset as u64),
-            "EraseSector" => algo.pc_erase_sector = sym.st_value - code_section_offset as u64,
-            "ProgramPage" => algo.pc_program_page = sym.st_value - code_section_offset as u64,
+            "EraseSector" => algo.pc_erase_sector = Some(sym.st_value - code_section_offset as u64),
+            "ProgramPage" => algo.pc_program_page = Some(sym.st_value - code_section_offset as u64),
+            "Verify" => algo.pc_verify = Some(sym.st_value - code_section_offset as u64),
+            "BlankCheck" => algo.pc_blank_check = Some(sym.st_value - code_section_offset as u64),
+            // probe-rs additions
+            "ReadFlash" => algo.pc_read = Some(sym.st_value - code_section_offset as u64),
             "_SEGGER_RTT" => {
                 algo.rtt_location = Some(sym.st_value);
                 log::debug!("Found RTT control block at address {:#010x}", sym.st_value);
+            }
+            "PAGE_BUFFER" => {
+                algo.data_load_address = Some(sym.st_value);
+                log::debug!("Found PAGE_BUFFER at address {:#010x}", sym.st_value);
+            }
+
+            other if other.starts_with(VENDOR_FUNCTION_PREFIX) => {
+                let key = other.trim_start_matches(VENDOR_FUNCTION_PREFIX).to_string();
+                let offset = sym.st_value - code_section_offset as u64;
+                log::debug!(
+                    "Found vendor function '{other}' → key '{key}' at offset {offset:#010x}"
+                );
+                algo.vendor_functions.insert(key, offset);
             }
 
             _ => {}
@@ -111,6 +144,12 @@ pub fn extract_flash_algo(
         );
 
         algo.load_address = Some(algorithm_binary.code_section.load_address as u64);
+        algo.data_section_offset = Some(
+            (algorithm_binary.data_section.start - algorithm_binary.code_section.load_address)
+                as u64,
+        );
+    } else {
+        algo.data_section_offset = Some(algorithm_binary.data_section.start as u64);
     }
 
     algo.description.clone_from(&flash_device.name);
@@ -120,8 +159,8 @@ pub fn extract_flash_algo(
         .unwrap()
         .to_lowercase();
     algo.default = default;
-    algo.data_section_offset = algorithm_binary.data_section.start as u64;
     algo.flash_properties = FlashProperties::from(flash_device);
+    algo.big_endian = !elf.little_endian;
 
     Ok(algo)
 }

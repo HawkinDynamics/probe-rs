@@ -13,7 +13,7 @@
 //! ```no_run
 //! use probe_rs::probe::list::Lister;
 //! use probe_rs::Permissions;
-//! use probe_rs::rtt::Rtt;
+//! use probe_rs::rtt::{Rtt, RttTarget};
 //!
 //! // First obtain a probe-rs session (see probe-rs documentation for details)
 //! let lister = Lister::new();
@@ -26,7 +26,8 @@
 //! let mut core = session.core(0)?;
 //!
 //! // Attach to RTT
-//! let mut rtt = Rtt::attach(&mut core)?;
+//! let target = RttTarget::from(&core);
+//! let mut rtt = Rtt::attach(&mut core, &target)?;
 //!
 //! // Read from a channel
 //! if let Some(input) = rtt.up_channel(0) {
@@ -46,35 +47,62 @@
 
 mod channel;
 pub use channel::*;
+#[cfg(feature = "object")]
+use object::{Object as _, ObjectSymbol as _};
 
 use crate::Session;
-use crate::{config::MemoryRegion, Core, MemoryInterface};
+use crate::{Core, MemoryInterface, Target, config::MemoryRegion};
 use std::ops::Range;
 use std::thread;
+use std::time::Duration;
 use std::time::Instant;
-use std::{borrow::Cow, time::Duration};
-use zerocopy::{FromBytes, FromZeroes};
+use zerocopy::{FromBytes, IntoBytes};
+
+/// Extract the RTT control block from a raw file, usually an ELF file.
+#[cfg(feature = "object")]
+pub fn find_rtt_control_block_in_raw_file(raw_file: &[u8]) -> Result<Option<u64>, object::Error> {
+    let obj = object::File::parse(raw_file)?;
+    Ok(find_rtt_control_block_in_file(&obj))
+}
+
+/// Extract the RTT control block from a parsed [object::File] file, usually a parsed ELF file.
+#[cfg(feature = "object")]
+pub fn find_rtt_control_block_in_file(file: &object::File) -> Option<u64> {
+    for symbol in file.symbols() {
+        // Get the symbol name
+        if let Ok(name) = symbol.name()
+            && name == "_SEGGER_RTT"
+        {
+            // Ensure it is a defined symbol (not undefined). Symbols with a section index are
+            // defined in the binary.
+            if symbol.section_index().is_some() {
+                return Some(symbol.address());
+            }
+        }
+    }
+    None
+}
 
 /// The RTT interface.
 ///
-/// Use [`Rtt::attach`] or [`Rtt::attach_region`] to attach to a probe-rs [`Core`] and detect the
-///     channels, as they were configured on the target. The timing of when this is called is really
-///     important, or else unexpected results can be expected.
+/// Use [`Rtt::attach`] or [`Rtt::attach_region`] to attach to a probe-rs [`crate::Core`] or
+///     [`crate::MemoryAccessPort`] and detect the channels, as they were configured on the target.
+///     The timing of when this is called is really important, or else unexpected results can be expected.
 ///
 /// ## Examples of how timing between host and target effects the results
 ///
 /// 1. **Scenario: Ideal configuration**: The host RTT interface is created **AFTER** the target
-///     program has successfully executing the RTT initialization, by calling an api such as
-///     [`rtt_target::rtt_init_print!()`](https://docs.rs/rtt-target/0.5.0/rtt_target/macro.rtt_init_print.html).
+///    program has successfully executing the RTT initialization, by calling an api such as
+///    [`rtt_target::rtt_init_print!()`](https://docs.rs/rtt-target/0.5.0/rtt_target/macro.rtt_init_print.html).
 ///
-///     At this point, both the RTT Control Block and the RTT Channel configurations are present in
-///     the target memory, and this RTT interface can be expected to work as expected.
+///    At this point, both the RTT Control Block and the RTT Channel configurations are present in
+///    the target memory, and this RTT interface can be expected to work as expected.
 ///
 /// 2. **Scenario: Failure to detect RTT Control Block**: The target has been configured correctly,
-///     **BUT** the host creates this interface **BEFORE** the target program has initialized RTT.
+///    **BUT** the host creates this interface **BEFORE** the target program has initialized RTT.
 ///
-///     This most commonly occurs when the target halts processing before initializing RTT. For
-///     example, this could happen ...
+///    This most commonly occurs when the target halts processing before initializing RTT. For
+///    example, this could happen ...
 ///       * During debugging, if the user sets a breakpoint in the code before the RTT
 ///         initialization.
 ///       * After flashing, if the user has configured `probe-rs` to `reset_after_flashing` AND
@@ -85,23 +113,27 @@ use zerocopy::{FromBytes, FromZeroes};
 ///         initialization code to the very beginning of the target program logic.
 ///
 ///     The result of such a timing issue is that `probe-rs` will fail to initialize RTT with an
-///     [`Error::ControlBlockNotFound`]
+///    [`Error::ControlBlockNotFound`]
 ///
 /// 3. **Scenario: Incorrect Channel names and incorrect Channel buffer sizes**: This scenario
-///     usually occurs when two conditions coincide. Firstly, the same timing mismatch as described
-///     in point #2 above, and secondly, the target memory has NOT been cleared since a previous
-///     version of the binary program has been flashed to the target.
+///    usually occurs when two conditions coincide. Firstly, the same timing mismatch as described
+///    in point #2 above, and secondly, the target memory has NOT been cleared since a previous
+///    version of the binary program has been flashed to the target.
 ///
-///     What happens here is that the RTT Control Block is validated by reading a previously
-///     initialized RTT ID from the target memory. The next step in the logic is then to read the
-///     Channel configuration from the RTT Control block which is usually contains unreliable data
-///     at this point. The symptoms will appear as:
+///    What happens here is that the RTT Control Block is validated by reading a previously
+///    initialized RTT ID from the target memory. The next step in the logic is then to read the
+///    Channel configuration from the RTT Control block which is usually contains unreliable data
+///    at this point. The symptoms will appear as:
 ///       * RTT Channel names are incorrect and/or contain unprintable characters.
 ///       * RTT Channel names are correct, but no data, or corrupted data, will be reported from
 ///         RTT, because the buffer sizes are incorrect.
 #[derive(Debug)]
 pub struct Rtt {
+    /// The location of the control block in target memory.
     ptr: u64,
+
+    /// The size of the control block, with its channel descriptors.
+    size: usize,
 
     /// The detected up (target to host) channels.
     pub up_channels: Vec<UpChannel>,
@@ -111,47 +143,37 @@ pub struct Rtt {
 }
 
 #[repr(C)]
-#[derive(FromZeroes, FromBytes)]
-struct RttControlBlockHeaderInner<T> {
+#[derive(FromBytes)]
+struct RttControlBlockHeaderInner {
     id: [u8; 16],
-    max_up_channels: T,
-    max_down_channels: T,
-}
-
-impl From<RttControlBlockHeaderInner<u32>> for RttControlBlockHeaderInner<u64> {
-    fn from(value: RttControlBlockHeaderInner<u32>) -> Self {
-        Self {
-            id: value.id,
-            max_up_channels: u64::from(value.max_up_channels),
-            max_down_channels: u64::from(value.max_down_channels),
-        }
-    }
+    max_up_channels: u32,
+    max_down_channels: u32,
 }
 
 enum RttControlBlockHeader {
-    Header32(RttControlBlockHeaderInner<u32>),
-    Header64(RttControlBlockHeaderInner<u64>),
+    Header32(RttControlBlockHeaderInner),
+    Header64(RttControlBlockHeaderInner),
 }
 
 impl RttControlBlockHeader {
     pub fn try_from_header(is_64_bit: bool, mem: &[u8]) -> Option<Self> {
         if is_64_bit {
-            RttControlBlockHeaderInner::<u64>::read_from_prefix(mem).map(Self::Header64)
+            RttControlBlockHeaderInner::read_from_prefix(mem)
+                .map(|(header, _)| Self::Header64(header))
+                .ok()
         } else {
-            RttControlBlockHeaderInner::<u32>::read_from_prefix(mem).map(Self::Header32)
+            RttControlBlockHeaderInner::read_from_prefix(mem)
+                .map(|(header, _)| Self::Header32(header))
+                .ok()
         }
     }
 
-    pub fn minimal_header_size(is_64_bit: bool) -> usize {
-        if is_64_bit {
-            std::mem::size_of::<RttControlBlockHeaderInner<u64>>()
-        } else {
-            std::mem::size_of::<RttControlBlockHeaderInner<u32>>()
-        }
+    pub const fn minimal_header_size() -> usize {
+        std::mem::size_of::<RttControlBlockHeaderInner>()
     }
 
-    pub fn header_size(&self) -> usize {
-        Self::minimal_header_size(matches!(self, Self::Header64(_)))
+    pub const fn header_size(&self) -> usize {
+        std::mem::size_of::<RttControlBlockHeaderInner>()
     }
 
     pub fn id(&self) -> [u8; 16] {
@@ -191,21 +213,61 @@ impl RttControlBlockHeader {
 
     pub fn parse_channel_buffers(&self, mem: &[u8]) -> Result<Vec<RttChannelBuffer>, Error> {
         let buffers = match self {
-            RttControlBlockHeader::Header32(_) => RttChannelBufferInner::<u32>::slice_from(mem)
-                .ok_or(Error::ControlBlockNotFound)?
-                .iter()
-                .copied()
-                .map(RttChannelBuffer::from)
-                .collect::<Vec<RttChannelBuffer>>(),
-            RttControlBlockHeader::Header64(_) => RttChannelBufferInner::<u64>::slice_from(mem)
-                .ok_or(Error::ControlBlockNotFound)?
-                .iter()
-                .copied()
-                .map(RttChannelBuffer::from)
-                .collect::<Vec<RttChannelBuffer>>(),
+            RttControlBlockHeader::Header32(_) => {
+                <[RttChannelBufferInner<u32>]>::ref_from_bytes(mem)
+                    .map_err(|_| Error::ControlBlockNotFound)?
+                    .iter()
+                    .cloned()
+                    .map(RttChannelBuffer::from)
+                    .collect::<Vec<RttChannelBuffer>>()
+            }
+            RttControlBlockHeader::Header64(_) => {
+                <[RttChannelBufferInner<u64>]>::ref_from_bytes(mem)
+                    .map_err(|_| Error::ControlBlockNotFound)?
+                    .iter()
+                    .cloned()
+                    .map(RttChannelBuffer::from)
+                    .collect::<Vec<RttChannelBuffer>>()
+            }
         };
 
         Ok(buffers)
+    }
+}
+
+/// What RTT needs to know about the target besides access to its memory.
+#[derive(Debug, Clone)]
+pub struct RttTarget {
+    /// Whether the target uses 64-bit pointers.
+    pub is_64_bit: bool,
+    /// The memory that RTT is scanned for in, and that its buffers have to be in.
+    pub memory_regions: Vec<MemoryRegion>,
+}
+
+impl RttTarget {
+    /// RTT through the memory port with index `port` of `target`, or `None` if there is no such
+    /// port. The memory port does not know the pointer width of the firmware, so `is_64_bit`
+    /// gives it, e.g. from [`Core::is_64_bit`].
+    pub fn for_memory_port(target: &Target, port: usize, is_64_bit: bool) -> Option<Self> {
+        let port = target.memory_ports.get(port)?;
+        Some(Self {
+            is_64_bit,
+            memory_regions: target
+                .memory_map
+                .iter()
+                .filter(|region| region.memory_ports().contains(&port.name))
+                .cloned()
+                .collect(),
+        })
+    }
+}
+
+impl From<&Core<'_>> for RttTarget {
+    fn from(core: &Core<'_>) -> Self {
+        Self {
+            is_64_bit: core.is_64_bit(),
+            memory_regions: core.memory_regions().cloned().collect(),
+        }
     }
 }
 
@@ -222,29 +284,28 @@ impl RttControlBlockHeader {
 //     RttChannel down_channels[max_down_channels]; // array of down (host to target) channels.
 // }
 impl Rtt {
-    const RTT_ID: [u8; 16] = *b"SEGGER RTT\0\0\0\0\0\0";
+    /// The magic string expected to be found at the beginning of the RTT control block.
+    pub const RTT_ID: [u8; 16] = *b"SEGGER RTT\0\0\0\0\0\0";
 
-    fn from(
-        core: &mut Core,
+    /// Tries to attach to an RTT control block at the specified memory address.
+    pub fn attach_at(
+        memory: &mut impl MemoryInterface,
+        target: &RttTarget,
         // Pointer from which to scan
         ptr: u64,
-        // Memory contents read in advance, starting from ptr
-        mem_in: Option<&[u8]>,
-    ) -> Result<Option<Rtt>, Error> {
-        let is_64_bit = core.is_64_bit();
+    ) -> Result<Rtt, Error> {
+        let is_64_bit = target.is_64_bit;
 
-        let mut mem = match mem_in {
-            Some(mem) => Cow::Borrowed(mem),
-            None => {
-                // If memory wasn't passed in, read the minimum header size
-                let new_length = RttControlBlockHeader::minimal_header_size(is_64_bit);
-                let mut mem = vec![0; new_length];
-                core.read(ptr, &mut mem)?;
-                Cow::Owned(mem)
-            }
-        };
+        let mut mem = [0u32; RttControlBlockHeader::minimal_header_size() / 4];
+        // Read the magic value first as unordered data, and read the subsequent pointers
+        // as ordered u32 values.
+        memory.read(ptr, &mut mem.as_mut_bytes()[0..Self::RTT_ID.len()])?;
+        memory.read_32(
+            ptr + Self::RTT_ID.len() as u64,
+            &mut mem[Self::RTT_ID.len() / 4..],
+        )?;
 
-        let rtt_header = RttControlBlockHeader::try_from_header(is_64_bit, &mem)
+        let rtt_header = RttControlBlockHeader::try_from_header(is_64_bit, mem.as_bytes())
             .ok_or(Error::ControlBlockNotFound)?;
 
         // Validate that the control block starts with the ID bytes
@@ -268,94 +329,116 @@ impl Rtt {
             )));
         }
 
-        let cb_len = rtt_header.total_rtt_buffer_size();
-
-        if let Cow::Owned(mem) = &mut mem {
-            // If memory wasn't passed in, read the rest of the control block
-            mem.resize(cb_len, 0);
-            core.read(
-                ptr + rtt_header.header_size() as u64,
-                &mut mem[rtt_header.header_size()..cb_len],
-            )?;
-        }
-
-        // Validate that the entire control block fits within the region
-        if mem.len() < cb_len {
-            tracing::debug!("Control block doesn't fit in scanned memory region.");
-            return Ok(None);
-        }
+        // Read the rest of the control block
+        let channel_buffer_len = rtt_header.total_rtt_buffer_size() - rtt_header.header_size();
+        let mut mem = vec![0; channel_buffer_len / 4];
+        memory.read_32(ptr + rtt_header.header_size() as u64, &mut mem)?;
 
         let mut up_channels = Vec::new();
         let mut down_channels = Vec::new();
 
         let channel_buffer_size = rtt_header.channel_buffer_size();
 
-        let up_channels_start = rtt_header.header_size();
+        let up_channels_start = 0;
         let up_channels_len = max_up_channels * channel_buffer_size;
-        let up_channels_raw_buffer = &mem[up_channels_start..][..up_channels_len];
+        let up_channels_raw_buffer = &mem.as_bytes()[up_channels_start..][..up_channels_len];
         let up_channels_buffer = rtt_header.parse_channel_buffers(up_channels_raw_buffer)?;
 
         let down_channels_start = up_channels_start + up_channels_len;
         let down_channels_len = max_down_channels * channel_buffer_size;
-        let down_channels_raw_buffer = &mem[down_channels_start..][..down_channels_len];
+        let down_channels_raw_buffer = &mem.as_bytes()[down_channels_start..][..down_channels_len];
         let down_channels_buffer = rtt_header.parse_channel_buffers(down_channels_raw_buffer)?;
 
-        let mut offset = up_channels_start as u64;
-        for (i, b) in up_channels_buffer.into_iter().enumerate() {
-            if let Some(chan) = Channel::from(core, i, ptr + offset, b)? {
+        let mut offset = ptr + rtt_header.header_size() as u64 + up_channels_start as u64;
+        for (channel_index, buffer) in up_channels_buffer.into_iter().enumerate() {
+            let buffer_size = buffer.size() as u64;
+
+            if let Some(chan) = Channel::from(
+                memory,
+                &target.memory_regions,
+                channel_index,
+                offset,
+                buffer,
+            )? {
                 up_channels.push(UpChannel(chan));
             } else {
-                tracing::warn!("Buffer for up channel {i} not initialized");
+                tracing::warn!("Buffer for up channel {channel_index} not initialized");
             }
-            offset += b.size() as u64;
+            offset += buffer_size;
         }
 
-        for (i, b) in down_channels_buffer.into_iter().enumerate() {
-            if let Some(chan) = Channel::from(core, i, ptr + offset, b)? {
+        let mut offset = ptr + rtt_header.header_size() as u64 + down_channels_start as u64;
+        for (channel_index, buffer) in down_channels_buffer.into_iter().enumerate() {
+            let buffer_size = buffer.size() as u64;
+
+            if let Some(chan) = Channel::from(
+                memory,
+                &target.memory_regions,
+                channel_index,
+                offset,
+                buffer,
+            )? {
                 down_channels.push(DownChannel(chan));
             } else {
-                tracing::warn!("Buffer for down channel {i} not initialized");
+                tracing::warn!("Buffer for down channel {channel_index} not initialized");
             }
-            offset += b.size() as u64;
+            offset += buffer_size;
         }
 
-        Ok(Some(Rtt {
+        Ok(Rtt {
             ptr,
+            size: rtt_header.total_rtt_buffer_size(),
             up_channels,
             down_channels,
-        }))
-    }
-
-    /// Attempts to detect an RTT control block anywhere in the target RAM and returns an instance
-    /// if a valid control block was found.
-    ///
-    /// `core` can be e.g. an owned `Core` or a shared `Rc<Core>`.
-    pub fn attach(core: &mut Core) -> Result<Rtt, Error> {
-        Self::attach_region(core, &ScanRegion::default())
+        })
     }
 
     /// Attempts to detect an RTT control block in the specified RAM region(s) and returns an
     /// instance if a valid control block was found.
-    ///
-    /// `core` can be e.g. an owned `Core` or a shared `Rc<Core>`.
-    pub fn attach_region(core: &mut Core, region: &ScanRegion) -> Result<Rtt, Error> {
+    pub fn attach_region(
+        memory: &mut impl MemoryInterface,
+        target: &RttTarget,
+        region: &ScanRegion,
+    ) -> Result<Rtt, Error> {
+        let ptr = Self::find_control_block(memory, target, region)?;
+        Self::attach_at(memory, target, ptr)
+    }
+
+    /// Attempts to detect an RTT control block anywhere in the target RAM and returns an instance
+    /// if a valid control block was found.
+    pub fn attach(memory: &mut impl MemoryInterface, target: &RttTarget) -> Result<Rtt, Error> {
+        Self::attach_region(memory, target, &ScanRegion::default())
+    }
+
+    /// Attempts to detect an RTT control block in the specified RAM region(s) and returns an
+    /// address if a valid control block location was found.
+    pub fn find_control_block(
+        memory: &mut impl MemoryInterface,
+        target: &RttTarget,
+        region: &ScanRegion,
+    ) -> Result<u64, Error> {
         let ranges = match region.clone() {
             ScanRegion::Exact(addr) => {
                 tracing::debug!("Scanning at exact address: {:#010x}", addr);
 
-                return Rtt::from(core, addr, None)?.ok_or(Error::ControlBlockNotFound);
+                return Ok(addr);
             }
             ScanRegion::Ram => {
                 tracing::debug!("Scanning whole RAM");
 
-                core.memory_regions()
+                target
+                    .memory_regions
+                    .iter()
                     .filter_map(MemoryRegion::as_ram_region)
+                    .filter(|r| !r.is_alias)
                     .map(|r| r.range.clone())
                     .collect()
             }
             ScanRegion::Ranges(regions) if regions.is_empty() => {
                 // We have no regions to scan so we cannot initialize RTT.
-                tracing::debug!("ELF file has no RTT block symbol, and this target does not support automatic scanning");
+                tracing::debug!(
+                    "ELF file has no RTT block symbol, and this target does not support automatic scanning"
+                );
                 return Err(Error::NoControlBlockLocation);
             }
             ScanRegion::Ranges(regions) => {
@@ -378,7 +461,7 @@ impl Rtt {
                 };
 
                 let mut mem = vec![0; range_len];
-                core.read(range.start, &mut mem).ok()?;
+                memory.read(range.start, &mut mem).ok()?;
 
                 let offset = mem
                     .windows(Self::RTT_ID.len())
@@ -386,9 +469,9 @@ impl Rtt {
 
                 let target_ptr = range.start + offset as u64;
 
-                Rtt::from(core, target_ptr, Some(&mem[offset..])).transpose()
+                Some(target_ptr)
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Vec<_>>();
 
         match instances.len() {
             0 => Err(Error::ControlBlockNotFound),
@@ -397,29 +480,78 @@ impl Rtt {
         }
     }
 
+    /// Clear a potentially stale RTT control block at the given scan region.
+    ///
+    /// For `Exact` addresses, zeros the header directly. For `Ranges` / `Ram`,
+    /// scans for the magic bytes and clears if found. Does nothing if no control
+    /// block is found.
+    ///
+    /// This should be called while the core is halted, before a reset, to prevent
+    /// attaching to stale data from a previous session.
+    pub fn clear_control_block(
+        memory: &mut impl MemoryInterface,
+        target: &RttTarget,
+        region: &ScanRegion,
+    ) -> Result<(), Error> {
+        match Self::find_control_block(memory, target, region) {
+            Ok(address) => {
+                tracing::debug!("Clearing RTT control block at {:#010x}", address);
+                let clear_size = if matches!(region, ScanRegion::Exact(_)) {
+                    // Full header: 16 bytes magic + channel count fields
+                    if target.is_64_bit {
+                        16 + 2 * 8
+                    } else {
+                        16 + 2 * 4
+                    }
+                } else {
+                    // Just the magic identifier (we haven't validated the full block)
+                    Self::RTT_ID.len()
+                };
+                let zeros = vec![0u8; clear_size];
+                memory.write_8(address, &zeros)?;
+                Ok(())
+            }
+            Err(Error::ControlBlockNotFound | Error::NoControlBlockLocation) => {
+                tracing::debug!("No RTT control block found to clear");
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Returns the memory address of the control block in target memory.
     pub fn ptr(&self) -> u64 {
         self.ptr
     }
 
+    /// Returns the size of the control block, with its channel descriptors.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
     /// Returns a reference to the detected up channels.
-    pub fn up_channels(&mut self) -> &[UpChannel] {
+    pub fn up_channels(&mut self) -> &mut [UpChannel] {
         &mut self.up_channels
     }
 
     /// Returns a reference to the detected down channels.
-    pub fn down_channels(&mut self) -> &[DownChannel] {
+    pub fn down_channels(&mut self) -> &mut [DownChannel] {
         &mut self.down_channels
     }
 
     /// Returns a particular up channel.
-    pub fn up_channel(&self, channel: usize) -> Option<&UpChannel> {
-        self.up_channels.get(channel)
+    pub fn up_channel(&mut self, channel: usize) -> Option<&mut UpChannel> {
+        self.up_channels.get_mut(channel)
     }
 
     /// Returns a particular down channel.
-    pub fn down_channel(&self, channel: usize) -> Option<&DownChannel> {
-        self.down_channels.get(channel)
+    pub fn down_channel(&mut self, channel: usize) -> Option<&mut DownChannel> {
+        self.down_channels.get_mut(channel)
+    }
+
+    /// Returns the size of the RTT control block.
+    pub fn control_block_size() -> usize {
+        RttControlBlockHeader::minimal_header_size()
     }
 }
 
@@ -465,24 +597,43 @@ pub enum Error {
     ControlBlockNotFound,
 
     /// Multiple control blocks found in target memory: {display_list(_0)}.
-    MultipleControlBlocksFound(Vec<Rtt>),
+    MultipleControlBlocksFound(Vec<u64>),
 
-    /// The control block has been corrupted. {0}
+    /// The control block has been corrupted: {0}
     ControlBlockCorrupted(String),
+
+    /// The buffer of channel {channel} at {address:#010x} ({size} bytes) is not reachable through this memory interface.
+    BufferNotReachable {
+        /// The channel number.
+        channel: usize,
+        /// The start address of the buffer.
+        address: u64,
+        /// The size of the buffer in bytes.
+        size: u64,
+    },
 
     /// Attempted an RTT operation against a Core number that is different from the Core number against which RTT was initialized. Expected {0}, found {1}
     IncorrectCoreSpecified(usize, usize),
 
-    /// Error communicating with probe: {0}
+    /// Error communicating with the probe.
     Probe(#[from] crate::Error),
 
     /// Unexpected error while reading {0} from target memory. Please report this as a bug.
     MemoryRead(String),
+
+    /// Some uncategorized error occurred.
+    Other(#[from] anyhow::Error),
+
+    /// The read pointer changed unexpectedly.
+    ReadPointerChanged,
+
+    /// Channel {0} does not exist.
+    MissingChannel(usize),
 }
 
-fn display_list(list: &[Rtt]) -> String {
+fn display_list(list: &[u64]) -> String {
     list.iter()
-        .map(|rtt| format!("{:#010x}", rtt.ptr))
+        .map(|ptr| format!("{ptr:#010x}"))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -510,11 +661,12 @@ fn try_attach_to_rtt_inner(
 
 /// Try to attach to RTT, with the given timeout.
 pub fn try_attach_to_rtt(
-    core: &mut Core<'_>,
+    memory: &mut impl MemoryInterface,
+    target: &RttTarget,
     timeout: Duration,
     rtt_region: &ScanRegion,
 ) -> Result<Rtt, Error> {
-    try_attach_to_rtt_inner(|| Rtt::attach_region(core, rtt_region), timeout)
+    try_attach_to_rtt_inner(|| Rtt::attach_region(memory, target, rtt_region), timeout)
 }
 
 /// Try to attach to RTT, with the given timeout.
@@ -528,7 +680,8 @@ pub fn try_attach_to_rtt_shared(
         || {
             let mut session_handle = session.lock();
             let mut core = session_handle.core(core_id)?;
-            Rtt::attach_region(&mut core, rtt_region)
+            let target = RttTarget::from(&core);
+            Rtt::attach_region(&mut core, &target, rtt_region)
         },
         timeout,
     )
@@ -538,17 +691,40 @@ pub fn try_attach_to_rtt_shared(
 mod test {
     use super::*;
 
+    #[cfg(feature = "builtin-targets")]
+    #[test]
+    fn rtt_target_for_memory_port_has_the_regions_the_port_reaches() {
+        let target = crate::config::Registry::from_builtin_families()
+            .get_target_by_name("X7Z")
+            .unwrap();
+
+        let rtt_target = RttTarget::for_memory_port(&target, 0, false).unwrap();
+        let names = rtt_target
+            .memory_regions
+            .iter()
+            .map(|region| region.as_ram_region().and_then(|ram| ram.name.as_deref()))
+            .collect::<Vec<_>>();
+        assert_eq!(names, [Some("OCM"), Some("DDR")]);
+
+        assert!(RttTarget::for_memory_port(&target, 1, false).is_none());
+    }
+
+    #[test]
+    fn buffer_not_reachable_message() {
+        let error = Error::BufferNotReachable {
+            channel: 1,
+            address: 0x2000_0000,
+            size: 1024,
+        };
+        assert_eq!(
+            error.to_string(),
+            "The buffer of channel 1 at 0x20000000 (1024 bytes) is not reachable through this memory interface."
+        );
+    }
+
     #[test]
     fn test_how_control_block_list_looks() {
-        fn rtt(ptr: u32) -> Rtt {
-            Rtt {
-                ptr: ptr.into(),
-                up_channels: Vec::new(),
-                down_channels: Vec::new(),
-            }
-        }
-
-        let error = Error::MultipleControlBlocksFound(vec![rtt(0x2000), rtt(0x3000)]);
+        let error = Error::MultipleControlBlocksFound(vec![0x2000, 0x3000]);
         assert_eq!(
             error.to_string(),
             "Multiple control blocks found in target memory: 0x00002000, 0x00003000."

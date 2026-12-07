@@ -37,9 +37,10 @@
 //!
 //! ```no_run
 //! # use probe_rs::Error;
-//! use probe_rs::{Session, Permissions, MemoryInterface};
+//! use probe_rs::{Session, SessionConfig, MemoryInterface};
 //!
-//! let mut session = Session::auto_attach("nrf52", Permissions::default())?;
+//! let session_config = SessionConfig::default();
+//! let mut session = Session::auto_attach("nrf52", session_config)?;
 //! let mut core = session.core(0)?;
 //!
 //! // Read a block of 50 32 bit words.
@@ -73,42 +74,39 @@ pub mod config;
 pub mod vendor;
 
 mod core;
-#[cfg(feature = "debug")]
-#[cfg_attr(probers_docsrs, doc(cfg(feature = "debug")))]
-pub mod debug;
 mod error;
 pub mod flashing;
-#[cfg(feature = "gdb-server")]
-#[cfg_attr(probers_docsrs, doc(cfg(feature = "gdb-server")))]
-pub mod gdb_server;
 pub mod integration;
 mod memory;
+mod memory_port;
+#[cfg(feature = "object")]
+pub mod meta;
 pub mod probe;
 pub mod rtt;
-mod semihosting;
+pub mod semihosting;
 mod session;
-#[cfg(test)]
-mod test;
 
-pub use crate::config::{CoreType, InstructionSet, Target};
+// TODO: Should this be public?
+#[cfg(any(test, feature = "test"))]
+pub mod test;
+
+pub use crate::config::{CoreType, Endian, InstructionSet, Target, Xlen};
+#[cfg(feature = "coredump")]
+pub use crate::core::dump::{CoreDump, CoreDumpError};
+pub use crate::core::registers::RegisterDataType;
+pub use crate::core::registers::UnwindRule;
 pub use crate::core::{
     Architecture, BreakpointCause, Core, CoreInformation, CoreInterface, CoreRegister,
     CoreRegisters, CoreState, CoreStatus, HaltReason, MemoryMappedRegister, RegisterId,
     RegisterRole, RegisterValue, SpecificCoreState, VectorCatchCondition,
 };
-pub use crate::error::Error;
-pub use crate::memory::MemoryInterface;
-pub use crate::semihosting::{
-    ExitErrorDetails, GetCommandLineRequest, SemihostingCommand, UnknownCommandDetails,
-};
-pub use crate::session::{Permissions, Session};
-
-#[cfg(feature = "debug")]
-pub use crate::core::dump::{CoreDump, CoreDumpError};
-
-#[cfg(feature = "debug")]
-pub use crate::debug::exception_handling::exception_handler_for_core;
+pub use crate::error::{BreakpointError, Error};
+pub use crate::memory::{MemoryInterface, Operation, OperationKind};
+pub use crate::memory_port::MemoryAccessPort;
+pub use crate::session::{Permissions, Session, SessionConfig};
 
 #[doc = include_str!("../../README.md")]
 #[cfg(doctest)]
 pub struct ReadmeDoctests;
+
+pub mod plugin;

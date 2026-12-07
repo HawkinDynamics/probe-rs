@@ -2,15 +2,20 @@
 //!
 //! This module implements communication with a
 //! Debug Module, as described in the RISC-V debug
-//! specification v0.13.2 .
+//! specification v0.13 and v1.0.
 
-use crate::architecture::riscv::dtm::dtm_access::DtmAccess;
+use crate::architecture::riscv::dtm::DtmAccess;
+use crate::memory::{MemoryNotAlignedError, valid_32bit_address};
+use crate::probe::{CommandResult, queue::Handle};
 use crate::{
-    architecture::riscv::*, memory_mapped_bitfield_register, probe::DeferredResultIndex,
-    Error as ProbeRsError,
+    Error as ProbeRsError, architecture::riscv::*, config::Target, memory_mapped_bitfield_register,
 };
+use probe_rs_target::{RiscvMemoryAccessMethod, RiscvMemoryAccessOverride};
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Debug;
+use std::ops::Range;
+use std::sync::Arc;
 
 /// Some error occurred when working with the RISC-V core.
 #[derive(thiserror::Error, Debug)]
@@ -30,6 +35,9 @@ pub enum RiscvError {
     /// An error occurred during the execution of an abstract command.
     #[error("Error occurred during execution of an abstract command: {0:?}")]
     AbstractCommand(AbstractCommandErrorKind),
+    /// Value does not fit into the abstract command argument width
+    #[error("Abstract command argument value {0:#x} does not fit in 32 bits")]
+    AbstractArgumentOutOfRange(u64),
     /// The request for reset, resume or halt was not acknowledged.
     #[error("The core did not acknowledge a request for reset, resume or halt")]
     RequestNotAcknowledged,
@@ -46,8 +54,15 @@ pub enum RiscvError {
     #[error("Program buffer register '{0}' is currently not supported.")]
     UnsupportedProgramBufferRegister(usize),
     /// The program buffer is too small for the supplied program.
-    #[error("Program buffer is too small for supplied program.")]
-    ProgramBufferTooSmall,
+    #[error(
+        "Program buffer is too small for supplied program. Required: {required}, Actual: {actual}"
+    )]
+    ProgramBufferTooSmall {
+        /// The required size of the program buffer.
+        required: usize,
+        /// The actual size of the program buffer.
+        actual: usize,
+    },
     /// Memory width larger than 32 bits is not supported yet.
     #[error("Memory width larger than 32 bits is not supported yet.")]
     UnsupportedBusAccessWidth(RiscvBusAccess),
@@ -83,8 +98,6 @@ impl From<RiscvError> for ProbeRsError {
 /// Errors which can occur while executing an abstract command.
 #[derive(Debug)]
 pub enum AbstractCommandErrorKind {
-    /// No error happened.
-    None = 0,
     /// An abstract command was executing
     /// while command, `abstractcs`, or `abstractauto`
     /// was written, or when one of the `data` or `progbuf`
@@ -108,10 +121,16 @@ pub enum AbstractCommandErrorKind {
     Other = 7,
 }
 
+impl From<AbstractCommandErrorKind> for RiscvError {
+    fn from(err: AbstractCommandErrorKind) -> Self {
+        RiscvError::AbstractCommand(err)
+    }
+}
+
 impl AbstractCommandErrorKind {
-    fn parse(value: u8) -> Self {
-        match value {
-            0 => Self::None,
+    fn parse(status: Abstractcs) -> Result<(), Self> {
+        let err = match status.cmderr() {
+            0 => return Ok(()),
             1 => Self::Busy,
             2 => Self::NotSupported,
             3 => Self::Exception,
@@ -120,7 +139,9 @@ impl AbstractCommandErrorKind {
             6 => Self::_Reserved,
             7 => Self::Other,
             _ => unreachable!("cmderr is a 3 bit value, values higher than 7 should not occur."),
-        }
+        };
+
+        Err(err)
     }
 }
 
@@ -136,10 +157,21 @@ pub enum DebugModuleVersion {
     Version0_11,
     /// The debug module conforms to the version 0.13 of the RISC-V Debug Specification.
     Version0_13,
+    /// The debug module conforms to the version 1.0 of the RISC-V Debug Specification.
+    Version1_0,
     /// The debug module is present, but does not conform to any available version of the RISC-V Debug Specification.
     NonConforming,
     /// Unknown debug module version.
     Unknown(u8),
+}
+
+impl DebugModuleVersion {
+    fn is_implemented(self) -> bool {
+        matches!(
+            self,
+            DebugModuleVersion::Version0_13 | DebugModuleVersion::Version1_0
+        )
+    }
 }
 
 impl From<u8> for DebugModuleVersion {
@@ -148,16 +180,79 @@ impl From<u8> for DebugModuleVersion {
             0 => Self::NoModule,
             1 => Self::Version0_11,
             2 => Self::Version0_13,
+            3 => Self::Version1_0,
             15 => Self::NonConforming,
             other => Self::Unknown(other),
         }
     }
 }
 
+/// The ISA of a hart, as the `misa` CSR reports it.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct HartIsa {
+    /// The width of the base integer ISA in bits: 32, 64 or 128. `None` when `misa.MXL` is not
+    /// known.
+    pub xlen: Option<u32>,
+    /// The `Extensions` field of `misa`. Bit 0 is extension `A`, bit 25 is extension `Z`.
+    pub extensions: u32,
+}
+
+impl HartIsa {
+    /// Decodes a `misa` value that was read with a 32-bit or a 64-bit access.
+    ///
+    /// Returns `None` for the value 0, which tells that the hart does not implement `misa`.
+    pub fn from_misa(misa: u64) -> Option<Self> {
+        if misa == 0 {
+            return None;
+        }
+
+        // On RV64 and RV128, bits 31:30 are in the reserved zero field. A 32-bit access on such a
+        // hart returns only these bits, so MXL is not known then.
+        let mxl = match (misa >> 30) & 0b11 {
+            0 => (misa >> 62) & 0b11,
+            mxl => mxl,
+        };
+        let xlen = match mxl {
+            1 => Some(32),
+            2 => Some(64),
+            3 => Some(128),
+            _ => None,
+        };
+
+        Some(Self {
+            xlen,
+            extensions: (misa & 0x3ff_ffff) as u32,
+        })
+    }
+
+    /// Returns `true` when the hart implements the extension with the letter `extension`.
+    pub fn has_extension(&self, extension: char) -> bool {
+        let extension = extension.to_ascii_uppercase();
+        extension.is_ascii_uppercase() && self.extensions & (1 << (extension as u8 - b'A')) != 0
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
-struct CoreRegisterAbstractCmdSupport(u8);
+struct CoreRegisterAbstractCmdSupport(pub u8);
 
 impl CoreRegisterAbstractCmdSupport {
+    const READ: Self = Self(1 << 0);
+    const WRITE: Self = Self(1 << 1);
+    const BOTH: Self = Self(Self::READ.0 | Self::WRITE.0);
+
+    fn supports(&self, o: Self) -> bool {
+        self.0 & o.0 == o.0
+    }
+
+    fn unset(&mut self, o: Self) {
+        self.0 &= !(o.0);
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct MemoryAbstractCmdSupport(pub u8);
+
+impl MemoryAbstractCmdSupport {
     const READ: Self = Self(1 << 0);
     const WRITE: Self = Self(1 << 1);
     const BOTH: Self = Self(Self::READ.0 | Self::WRITE.0);
@@ -175,16 +270,178 @@ impl CoreRegisterAbstractCmdSupport {
 // TODO: we probably only need an Option, we don't seem to use scratch registers in nested situations.
 #[derive(Debug, Default)]
 struct ScratchState {
-    stack: Vec<u32>,
+    stack: Vec<u64>,
 }
 
 impl ScratchState {
-    fn push(&mut self, value: u32) {
+    fn push(&mut self, value: u64) {
         self.stack.push(value);
     }
 
-    fn pop(&mut self) -> Option<u32> {
+    fn pop(&mut self) -> Option<u64> {
         self.stack.pop()
+    }
+}
+
+/// Synchronises the caches that the debug module cannot see.
+///
+/// The system bus master of a debug module is not always coherent with the
+/// caches of the core. Memory that the core caches then needs a write back
+/// before a system bus access reads it, and an invalidation after a system bus
+/// access writes it.
+pub trait CacheSync: Debug + Send + Sync {
+    /// Writes the caches that hold `range` back to memory.
+    fn writeback(
+        &self,
+        interface: &mut RiscvCommunicationInterface<'_>,
+        range: Range<u64>,
+    ) -> Result<(), crate::Error>;
+
+    /// Invalidates the caches that hold `range`.
+    fn invalidate(
+        &self,
+        interface: &mut RiscvCommunicationInterface<'_>,
+        range: Range<u64>,
+    ) -> Result<(), crate::Error>;
+}
+
+/// Describes the method which should be used to access memory.
+#[derive(Default, Debug)]
+pub struct MemoryAccessConfig {
+    has_program_buffer: bool,
+
+    cache_sync: Option<Arc<dyn CacheSync>>,
+
+    /// Describes, which memory access method should be used for a given access width
+    default_method: HashMap<RiscvBusAccess, MemoryAccessMethod>,
+
+    region_override: HashMap<(Range<u64>, RiscvBusAccess), MemoryAccessMethod>,
+
+    /// Describes if the abstract command supports read or write access
+    /// at the given `aamsize`.
+    aamsize_info: HashMap<RiscvBusAccess, MemoryAbstractCmdSupport>,
+
+    /// Overrides from the target description, kept across [`Self::reset`].
+    target_overrides: Vec<RiscvMemoryAccessOverride>,
+}
+
+impl MemoryAccessConfig {
+    /// Sets the default memory access method for the given access width.
+    pub fn set_default_method(&mut self, access: RiscvBusAccess, method: MemoryAccessMethod) {
+        self.default_method.insert(access, method);
+    }
+
+    /// Sets a memory access method override for the given access size and address range.
+    pub fn set_region_override(
+        &mut self,
+        access: RiscvBusAccess,
+        range: Range<u64>,
+        method: MemoryAccessMethod,
+    ) {
+        self.region_override.insert((range, access), method);
+    }
+
+    /// Applies the memory access overrides of a target description to all access widths.
+    ///
+    /// They describe the chip rather than the debug module's state, so they survive
+    /// [`Self::reset`].
+    pub(crate) fn set_target_overrides(&mut self, overrides: &[RiscvMemoryAccessOverride]) {
+        self.target_overrides = overrides.to_vec();
+        for o in overrides {
+            for access in [
+                RiscvBusAccess::A8,
+                RiscvBusAccess::A16,
+                RiscvBusAccess::A32,
+                RiscvBusAccess::A64,
+                RiscvBusAccess::A128,
+            ] {
+                self.set_region_override(access, o.range.clone(), o.method.into());
+            }
+        }
+    }
+
+    /// Forgets everything learned from the debug module, keeping the target's overrides.
+    pub(crate) fn reset(&mut self) {
+        let overrides = std::mem::take(&mut self.target_overrides);
+        *self = Self::default();
+        self.set_target_overrides(&overrides);
+    }
+
+    /// Installs the cache maintenance implementation of the target.
+    pub fn set_cache_sync(&mut self, cache_sync: Arc<dyn CacheSync>) {
+        self.cache_sync = Some(cache_sync);
+    }
+
+    /// Returns the default memory access method for the given access width.
+    pub fn default_method(&self, access: RiscvBusAccess) -> MemoryAccessMethod {
+        self.default_method
+            .get(&access)
+            .copied()
+            .unwrap_or(if self.has_program_buffer {
+                MemoryAccessMethod::ProgramBuffer
+            } else {
+                MemoryAccessMethod::AbstractCommand
+            })
+    }
+
+    /// Returns the memory access method for the given address and access width.
+    pub fn method(&self, address: u64, access: RiscvBusAccess) -> MemoryAccessMethod {
+        for ((range, method_access), method) in &self.region_override {
+            if range.contains(&address) && method_access == &access {
+                return *method;
+            }
+        }
+
+        self.default_method(access)
+    }
+
+    /// Returns the memory access method for the given address range and access width.
+    pub fn range_method(
+        &self,
+        address_range: Range<u64>,
+        access: RiscvBusAccess,
+    ) -> MemoryAccessMethod {
+        fn range_overlaps(range: &Range<u64>, address_range: &Range<u64>) -> bool {
+            range.start < address_range.end && address_range.start < range.end
+        }
+
+        let mut max = self.default_method(access);
+
+        for ((range, method_access), method) in &self.region_override {
+            if range_overlaps(range, &address_range) && method_access == &access {
+                max = std::cmp::min(*method, max);
+            }
+        }
+
+        max
+    }
+
+    /// Check if an `aamsize` is supported
+    fn check_abstract_cmd_aamsize_support(
+        &self,
+        aamsize: RiscvBusAccess,
+        rw: MemoryAbstractCmdSupport,
+    ) -> bool {
+        if let Some(status) = self.aamsize_info.get(&aamsize) {
+            status.supports(rw)
+        } else {
+            // If not cached yet, assume the aamsize supported
+            true
+        }
+    }
+
+    /// Remember that the given `aamsize` is not supported.
+    fn set_abstract_cmd_aamsize_unsupported(
+        &mut self,
+        aamsize: RiscvBusAccess,
+        rw: MemoryAbstractCmdSupport,
+    ) {
+        let entry = self
+            .aamsize_info
+            .entry(aamsize)
+            .or_insert(MemoryAbstractCmdSupport::BOTH);
+
+        entry.unset(rw);
     }
 }
 
@@ -200,6 +457,9 @@ pub struct RiscvCommunicationInterfaceState {
     /// Cache for the program buffer.
     progbuf_cache: [u32; 16],
 
+    /// Number of valid words in the program buffer cache.
+    progbuf_cache_len: usize,
+
     /// Implicit `ebreak` instruction is present after the
     /// the program buffer.
     implicit_ebreak: bool,
@@ -213,21 +473,23 @@ pub struct RiscvCommunicationInterfaceState {
     /// Whether the target supports autoexecuting the program buffer
     supports_autoexec: bool,
 
+    /// Whether a program was still running when the next access of a batch came in. A batch
+    /// then waits for each program.
+    progbuf_needs_wait: bool,
+
     /// Pointer to the configuration string
     confstrptr: Option<u128>,
 
-    /// Width of the hartsel register
+    /// Width of the `hartsel` register
     hartsellen: u8,
 
     /// Number of harts
     num_harts: u32,
 
-    /// Describes, which memory access method should be used for a given access width
-    memory_access_info: HashMap<RiscvBusAccess, MemoryAccessMethod>,
-
     /// describes, if the given register can be read / written with an
-    /// abstract command
-    abstract_cmd_register_info: HashMap<RegisterId, CoreRegisterAbstractCmdSupport>,
+    /// abstract command at the given access width
+    abstract_cmd_register_info:
+        HashMap<(RegisterId, RiscvBusAccess), CoreRegisterAbstractCmdSupport>,
 
     /// First scratch register's state
     s0: ScratchState,
@@ -235,14 +497,47 @@ pub struct RiscvCommunicationInterfaceState {
     /// Second scratch register's state
     s1: ScratchState,
 
-    /// Bitfield of enabled harts
-    enabled_harts: u32,
+    /// The harts that are enabled
+    enabled_harts: HashSet<u32>,
+
+    /// When 1, `allunavail` / `anyunavail` stay set until `ackunavail` is written.
+    sticky_unavail: bool,
 
     /// The index of the last selected hart
     last_selected_hart: u32,
 
-    /// Store the value of the `hasresethaltreq` bit of the `dmcstatus` register.
+    /// Store the value of the `hasresethaltreq` bit of the `dmstatus` register.
     hasresethaltreq: Option<bool>,
+
+    /// Whether the core is currently halted.
+    is_halted: bool,
+
+    /// Whether an abstract command is retried after halting the core.
+    retrying_abstract_command: bool,
+
+    /// Whether a cache maintenance operation is in progress. The memory access
+    /// that carries the operation must not start another one.
+    syncing_caches: bool,
+
+    /// The current value of the `dmcontrol` register.
+    current_dmcontrol: Dmcontrol,
+
+    memory_access_config: MemoryAccessConfig,
+
+    /// The harts that have `dcsr.ebreak*` set to enter debug mode.
+    sw_breakpoint_debug_enabled: HashSet<u32>,
+
+    /// Whether the connected core is 64-bit (RV64). When true, memory access
+    /// methods will accept 64-bit addresses and CSR access uses 64-bit data registers.
+    pub(super) xlen_64: bool,
+
+    /// When true, `halted_access` will set `dcsr.prv = M` (machine mode) after
+    /// every internal halt and restore the original `prv` before resuming.
+    ///
+    /// Use this on targets (e.g. Nuclei UX600 running Linux) whose ILM/DLM are
+    /// not mapped in the supervisor page table: the program buffer must execute
+    /// at M-privilege so that physical addresses are used directly.
+    pub(crate) force_machine_mode_progbuf: bool,
 }
 
 /// Timeout for RISC-V operations.
@@ -259,6 +554,7 @@ impl RiscvCommunicationInterfaceState {
             // Set to the minimum here, will be set to the correct value below
             progbuf_size: 0,
             progbuf_cache: [0u32; 16],
+            progbuf_cache_len: 0,
 
             debug_version: DebugModuleVersion::NonConforming,
 
@@ -272,33 +568,60 @@ impl RiscvCommunicationInterfaceState {
 
             supports_autoexec: false,
 
+            progbuf_needs_wait: false,
+
             confstrptr: None,
 
             // Assume maximum value, will be determined exactly alter.
             hartsellen: 20,
 
-            // We assume only a singe hart exisits initially
+            // We assume only a singe hart exists initially
             num_harts: 1,
-
-            memory_access_info: HashMap::new(),
 
             abstract_cmd_register_info: HashMap::new(),
 
             s0: ScratchState::default(),
             s1: ScratchState::default(),
-            enabled_harts: 0,
+            enabled_harts: HashSet::new(),
+            sticky_unavail: false,
             last_selected_hart: 0,
             hasresethaltreq: None,
+            is_halted: false,
+            retrying_abstract_command: false,
+            syncing_caches: false,
+
+            current_dmcontrol: Dmcontrol(0),
+
+            memory_access_config: MemoryAccessConfig::default(),
+
+            sw_breakpoint_debug_enabled: HashSet::new(),
+
+            xlen_64: false,
+            force_machine_mode_progbuf: false,
         }
+    }
+
+    /// Forget the contents of the program buffer, so that the next program is written again.
+    fn invalidate_progbuf_cache(&mut self) {
+        self.progbuf_cache_len = 0;
     }
 
     /// Get the memory access method which should be used for an
     /// access with the specified width.
-    fn memory_access_method(&mut self, access_width: RiscvBusAccess) -> MemoryAccessMethod {
-        *self
-            .memory_access_info
-            .entry(access_width)
-            .or_insert(MemoryAccessMethod::ProgramBuffer)
+    fn memory_access_method(
+        &mut self,
+        access_width: RiscvBusAccess,
+        address: u64,
+    ) -> MemoryAccessMethod {
+        self.memory_access_config.method(address, access_width)
+    }
+
+    fn memory_range_access_method(
+        &self,
+        width: RiscvBusAccess,
+        address_range: Range<u64>,
+    ) -> MemoryAccessMethod {
+        self.memory_access_config.range_method(address_range, width)
     }
 }
 
@@ -310,12 +633,12 @@ impl Default for RiscvCommunicationInterfaceState {
 
 /// The combined state of a RISC-V debug module and its transport interface.
 pub struct RiscvDebugInterfaceState {
-    pub(super) interface_state: RiscvCommunicationInterfaceState,
+    pub(crate) interface_state: RiscvCommunicationInterfaceState,
     pub(super) dtm_state: Box<dyn Any + Send>,
 }
 
 impl RiscvDebugInterfaceState {
-    pub(super) fn new(dtm_state: Box<dyn Any + Send>) -> Self {
+    pub(crate) fn new(dtm_state: Box<dyn Any + Send>) -> Self {
         Self {
             interface_state: RiscvCommunicationInterfaceState::new(),
             dtm_state,
@@ -339,6 +662,42 @@ pub trait RiscvInterfaceBuilder<'probe> {
     ) -> Result<RiscvCommunicationInterface<'state>, DebugProbeError>
     where
         'probe: 'state;
+
+    /// Consumes the factory and creates a communication interface
+    /// object using a JTAG tunnel initialised with the given state.
+    fn attach_tunneled<'state>(
+        self: Box<Self>,
+        _tunnel_ir_id: u32,
+        _tunnel_ir_width: u32,
+        _state: &'state mut RiscvDebugInterfaceState,
+    ) -> Result<RiscvCommunicationInterface<'state>, DebugProbeError>
+    where
+        'probe: 'state,
+    {
+        Err(DebugProbeError::InterfaceNotAvailable {
+            interface_name: "Tunneled RISC-V",
+        })
+    }
+
+    /// Consumes the factory and creates a communication interface
+    /// object initialised with the given state.
+    ///
+    /// Automatically determines whether to use JTAG tunneling or not from the target.
+    fn attach_auto<'state>(
+        self: Box<Self>,
+        target: &Target,
+        state: &'state mut RiscvDebugInterfaceState,
+    ) -> Result<RiscvCommunicationInterface<'state>, DebugProbeError>
+    where
+        'probe: 'state,
+    {
+        let maybe_tunnel = target.jtag.as_ref().and_then(|j| j.riscv_tunnel.as_ref());
+        if let Some(tunnel) = maybe_tunnel {
+            self.attach_tunneled(tunnel.ir_id, tunnel.ir_width, state)
+        } else {
+            self.attach(state)
+        }
+    }
 }
 
 /// A interface that implements controls for RISC-V cores.
@@ -361,25 +720,154 @@ impl<'state> RiscvCommunicationInterface<'state> {
 
     /// Select current hart
     pub fn select_hart(&mut self, hart: u32) -> Result<(), RiscvError> {
-        if self.state.enabled_harts & (1 << hart) == 0 {
-            return Err(RiscvError::HartUnavailable);
-        }
-
-        if self.state.last_selected_hart == hart {
+        if self.hart_enabled(hart) && self.state.last_selected_hart == hart {
             return Ok(());
         }
 
-        let mut control: Dmcontrol = self.read_dm_register()?;
+        // Since we changed harts, we don't know the state of the Dmcontrol register anymore.
+        let mut control = self.read_dm_register::<Dmcontrol>()?;
         control.set_dmactive(true);
         control.set_hartsel(hart);
+        // A hart that was unavailable at attach (for example held in reset) may now
+        // be running. `ackunavail` clears sticky unavail so we can observe that.
+        if self.state.sticky_unavail {
+            control.set_ackunavail(true);
+        }
         self.write_dm_register(control)?;
         self.state.last_selected_hart = hart;
+        self.state.is_halted = false;
+
+        // The currently-selected hart is reflected in `dmstatus`. We selected a new hart above,
+        // but if the hart isn't active then the value won't actually change. Read the value
+        // back to make sure the hart is active.
+        let selected: Dmcontrol = self.read_dm_register()?;
+        if selected.hartsello() != control.hartsello()
+            || selected.hartselhi() != control.hartselhi()
+        {
+            tracing::debug!(
+                "hartsel did not take: asked for hart {hart}, DM reports {}:{}",
+                selected.hartsello(),
+                selected.hartselhi()
+            );
+            self.state.enabled_harts.remove(&hart);
+            return Err(RiscvError::HartUnavailable);
+        }
+
+        let status: Dmstatus = self.read_dm_register()?;
+        if status.anynonexistent() || status.allunavail() {
+            self.state.enabled_harts.remove(&hart);
+            return Err(RiscvError::HartUnavailable);
+        }
+
+        self.state.enabled_harts.insert(hart);
+
+        if status.anyhavereset() {
+            self.acknowledge_reset(hart)?;
+        }
+
+        Ok(())
+    }
+
+    /// Acknowledge that `hart` was reset, and forget the debug configuration that the reset
+    /// cleared.
+    ///
+    /// A reset clears `dcsr`, so halt-on-`ebreak` must be enabled again. This happens when
+    /// firmware starts a secondary core: without it, an `ebreak` on that hart traps into the
+    /// firmware exception handler instead of entering debug mode.
+    fn acknowledge_reset(&mut self, hart: u32) -> Result<(), RiscvError> {
+        tracing::debug!("Hart {hart} was reset, re-applying the debug configuration");
+        self.state.sw_breakpoint_debug_enabled.remove(&hart);
+
+        let mut control = self.read_dm_register::<Dmcontrol>()?;
+        control.set_dmactive(true);
+        control.set_ackhavereset(true);
+        self.write_dm_register(control)?;
+
         Ok(())
     }
 
     /// Check if the given hart is enabled
     pub fn hart_enabled(&self, hart: u32) -> bool {
-        self.state.enabled_harts & (1 << hart) != 0
+        self.state.enabled_harts.contains(&hart)
+    }
+
+    /// Returns the number of harts that the debug module reports.
+    ///
+    /// The value is valid after [`Self::enter_debug_mode`].
+    pub fn num_harts(&self) -> u32 {
+        self.state.num_harts
+    }
+
+    /// Returns the version of the debug module.
+    ///
+    /// The value is valid after [`Self::enter_debug_mode`].
+    pub fn debug_module_version(&self) -> DebugModuleVersion {
+        self.state.debug_version
+    }
+
+    /// Reads the ISA of the selected hart from the `misa` CSR.
+    ///
+    /// A running hart is halted for the read, and resumed after it. Returns `None` when the hart
+    /// does not implement `misa`.
+    pub fn read_hart_isa(&mut self) -> Result<Option<HartIsa>, RiscvError> {
+        let status: Dmstatus = self.read_dm_register()?;
+        if status.anynonexistent() || status.allunavail() {
+            return Err(RiscvError::HartUnavailable);
+        }
+
+        self.state.is_halted = status.allhalted();
+        let was_running = !self.state.is_halted;
+        if was_running {
+            self.halt_selected_hart(Duration::from_millis(100))?;
+        }
+
+        let misa = self.read_misa();
+
+        if was_running {
+            self.resume_core()?;
+        }
+
+        Ok(HartIsa::from_misa(misa?))
+    }
+
+    /// Halts the selected hart.
+    ///
+    /// Unlike [`Self::halt`], this does not change the debug configuration of the hart.
+    fn halt_selected_hart(&mut self, timeout: Duration) -> Result<(), RiscvError> {
+        let mut dmcontrol = self.state.current_dmcontrol;
+        dmcontrol.set_dmactive(true);
+        dmcontrol.set_haltreq(true);
+        self.write_dm_register(dmcontrol)?;
+
+        let halted = self.wait_for_core_halted(timeout);
+
+        // A halt request that stays set halts the hart again when it comes out of reset.
+        dmcontrol.set_haltreq(false);
+        self.write_dm_register(dmcontrol)?;
+
+        if halted.is_err() && self.core_halted()? {
+            self.resume_core()?;
+        }
+
+        halted
+    }
+
+    /// Reads `misa` of the halted hart at the width of the hart.
+    fn read_misa(&mut self) -> Result<u64, RiscvError> {
+        // The debug specification requires abstract access to the GPRs at XLEN, and an RV32 hart
+        // rejects a 64-bit access. A program buffer access saves and restores `s0` at the XLEN
+        // that is set, so a wrong XLEN corrupts `s0` of an RV64 hart.
+        let xlen_64 = match self.abstract_cmd_register_read_64(registers::S0) {
+            Ok(_) => true,
+            Err(RiscvError::AbstractCommand(_)) => false,
+            Err(error) => return Err(error),
+        };
+
+        let saved_xlen_64 = std::mem::replace(&mut self.state.xlen_64, xlen_64);
+        let misa = self.read_csr(Misa::ADDRESS_OFFSET as u16);
+        self.state.xlen_64 = saved_xlen_64;
+
+        misa
     }
 
     /// Assert the target reset
@@ -398,7 +886,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
     }
 
     fn save_s0(&mut self) -> Result<bool, RiscvError> {
-        let s0 = self.abstract_cmd_register_read(&registers::S0)?;
+        let s0 = self.read_register_xlen(registers::S0)?;
 
         self.state.s0.push(s0);
 
@@ -409,14 +897,14 @@ impl<'state> RiscvCommunicationInterface<'state> {
         if saved {
             let s0 = self.state.s0.pop().unwrap();
 
-            self.abstract_cmd_register_write(&registers::S0, s0)?;
+            self.restore_scratch(registers::S0, s0)?;
         }
 
         Ok(())
     }
 
     fn save_s1(&mut self) -> Result<bool, RiscvError> {
-        let s1 = self.abstract_cmd_register_read(&registers::S1)?;
+        let s1 = self.read_register_xlen(registers::S1)?;
 
         self.state.s1.push(s1);
 
@@ -427,13 +915,38 @@ impl<'state> RiscvCommunicationInterface<'state> {
         if saved {
             let s1 = self.state.s1.pop().unwrap();
 
-            self.abstract_cmd_register_write(&registers::S1, s1)?;
+            self.restore_scratch(registers::S1, s1)?;
         }
 
         Ok(())
     }
 
-    pub(crate) fn enter_debug_mode(&mut self) -> Result<(), RiscvError> {
+    /// Give a scratch register its old value back.
+    ///
+    /// The program buffer may still run, and the debug module rejects an abstract
+    /// command while it runs. Wait for the program buffer and write again in that
+    /// case, so that a memory access does not need a round trip of its own to see
+    /// the program buffer finish.
+    fn restore_scratch(
+        &mut self,
+        regno: impl Into<RegisterId>,
+        value: u64,
+    ) -> Result<(), RiscvError> {
+        let regno = regno.into();
+
+        match self.write_register_xlen(regno, value) {
+            Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy)) => {
+                self.clear_abstract_command_error()?;
+                self.wait_for_abstract_idle(PROGBUF_TIMEOUT)?;
+                self.write_register_xlen(regno, value)
+            }
+            other => other,
+        }
+    }
+
+    /// Enable the debug module on the target and detect which features
+    /// are supported.
+    pub fn enter_debug_mode(&mut self) -> Result<(), RiscvError> {
         tracing::debug!("Building RISC-V interface");
         self.dtm.init()?;
 
@@ -443,16 +956,17 @@ impl<'state> RiscvCommunicationInterface<'state> {
         // enable the debug module
         let mut control = Dmcontrol(0);
         control.set_dmactive(true);
-        self.write_dm_register(control)?;
+        self.schedule_write_dm_register(control)?;
 
         // read the  version of the debug module
         let status: Dmstatus = self.read_dm_register()?;
 
-        self.state.progbuf_cache.fill(0);
+        self.state.invalidate_progbuf_cache();
+        self.state.memory_access_config.reset();
         self.state.debug_version = DebugModuleVersion::from(status.version() as u8);
+        self.state.is_halted = status.allhalted();
 
-        // Only version of 0.13 of the debug specification is currently supported.
-        if self.state.debug_version != DebugModuleVersion::Version0_13 {
+        if !self.state.debug_version.is_implemented() {
             return Err(RiscvError::UnsupportedDebugModuleVersion(
                 self.state.debug_version,
             ));
@@ -467,9 +981,9 @@ impl<'state> RiscvCommunicationInterface<'state> {
             let confstrptr_2: Confstrptr2 = self.read_dm_register()?;
             let confstrptr_3: Confstrptr3 = self.read_dm_register()?;
             let confstrptr = (u32::from(confstrptr_0) as u128)
-                | (u32::from(confstrptr_1) as u128) << 8
-                | (u32::from(confstrptr_2) as u128) << 16
-                | (u32::from(confstrptr_3) as u128) << 32;
+                | ((u32::from(confstrptr_1) as u128) << 32)
+                | ((u32::from(confstrptr_2) as u128) << 64)
+                | ((u32::from(confstrptr_3) as u128) << 96);
             Some(confstrptr)
         } else {
             None
@@ -483,9 +997,9 @@ impl<'state> RiscvCommunicationInterface<'state> {
         control.set_dmactive(true);
         control.set_hartsel(0xffff_ffff);
 
-        self.write_dm_register(control)?;
+        self.schedule_write_dm_register(control)?;
 
-        let control: Dmcontrol = self.read_dm_register()?;
+        let control = self.read_dm_register::<Dmcontrol>()?;
 
         self.state.hartsellen = control.hartsel().count_ones() as u8;
 
@@ -497,27 +1011,36 @@ impl<'state> RiscvCommunicationInterface<'state> {
 
         // Hart 0 exists on every chip
         let mut num_harts = 1;
-        self.state.enabled_harts = 1;
+        self.state.enabled_harts.clear();
+        self.state.enabled_harts.insert(0);
 
-        // Check if anynonexistent is avaliable.
+        // Check if anynonexistent is available.
         // Some chips that have only one hart do not implement anynonexistent and allnonexistent.
         // So let's check max hart index to see if we can use it reliably,
         // or else we will assume only one hart exists.
         let mut control = Dmcontrol(0);
         control.set_dmactive(true);
         control.set_hartsel(max_hart_index - 1);
-        self.write_dm_register(control)?;
+        self.schedule_write_dm_register(control)?;
 
         // Check if the anynonexistent works
         let status: Dmstatus = self.read_dm_register()?;
+
+        // Spec 1.0: stickyunavail means allunavail/anyunavail stay set until
+        // the debugger writes ackunavail=1. Check once and apply throughout.
+        self.state.sticky_unavail = status.stickyunavail();
 
         if status.anynonexistent() {
             for hart_index in 1..max_hart_index {
                 let mut control = Dmcontrol(0);
                 control.set_dmactive(true);
                 control.set_hartsel(hart_index);
+                // Clear any sticky unavail state so we read fresh availability.
+                if self.state.sticky_unavail {
+                    control.set_ackunavail(true);
+                }
 
-                self.write_dm_register(control)?;
+                self.schedule_write_dm_register(control)?;
 
                 // Check if the current hart exists
                 let status: Dmstatus = self.read_dm_register()?;
@@ -527,7 +1050,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
                 }
 
                 if !status.allunavail() {
-                    self.state.enabled_harts |= 1 << num_harts;
+                    self.state.enabled_harts.insert(num_harts);
                 }
 
                 num_harts += 1;
@@ -540,18 +1063,25 @@ impl<'state> RiscvCommunicationInterface<'state> {
 
         self.state.num_harts = num_harts;
 
-        // Select hart 0 again - assuming all harts are same in regards of discovered features
+        // Select hart 0 again - assuming all harts are same in regards of discovered features.
+        // For spec 1.0 DMs, set the keepalive hint to discourage the hart from
+        // entering a low-power state while we are attached.
         let mut control = Dmcontrol(0);
         control.set_dmactive(true);
         control.set_hartsel(0);
+        if self.state.debug_version == DebugModuleVersion::Version1_0 {
+            control.set_setkeepalive(true);
+        }
 
-        self.write_dm_register(control)?;
+        self.schedule_write_dm_register(control)?;
+        self.state.last_selected_hart = 0;
 
         // determine size of the program buffer, and number of data
         // registers for abstract commands
         let abstractcs: Abstractcs = self.read_dm_register()?;
 
         self.state.progbuf_size = abstractcs.progbufsize() as u8;
+        self.state.memory_access_config.has_program_buffer = self.state.progbuf_size != 0;
         tracing::debug!("Program buffer size: {}", self.state.progbuf_size);
 
         self.state.data_register_count = abstractcs.datacount() as u8;
@@ -571,7 +1101,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
         abstractauto.set_autoexecprogbuf(2u32.pow(self.state.progbuf_size as u32) - 1);
         abstractauto.set_autoexecdata(2u32.pow(self.state.data_register_count as u32) - 1);
 
-        self.write_dm_register(abstractauto)?;
+        self.schedule_write_dm_register(abstractauto)?;
 
         let abstractauto_readback: Abstractauto = self.read_dm_register()?;
 
@@ -580,7 +1110,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
 
         // clear abstractauto
         abstractauto = Abstractauto(0);
-        self.write_dm_register(abstractauto)?;
+        self.schedule_write_dm_register(abstractauto)?;
 
         // determine support system bus access
         let sbcs = self.read_dm_register::<Sbcs>()?;
@@ -593,32 +1123,32 @@ impl<'state> RiscvCommunicationInterface<'state> {
 
             if sbcs.sbaccess8() {
                 self.state
-                    .memory_access_info
-                    .insert(RiscvBusAccess::A8, MemoryAccessMethod::SystemBus);
+                    .memory_access_config
+                    .set_default_method(RiscvBusAccess::A8, MemoryAccessMethod::SystemBus);
             }
 
             if sbcs.sbaccess16() {
                 self.state
-                    .memory_access_info
-                    .insert(RiscvBusAccess::A16, MemoryAccessMethod::SystemBus);
+                    .memory_access_config
+                    .set_default_method(RiscvBusAccess::A16, MemoryAccessMethod::SystemBus);
             }
 
             if sbcs.sbaccess32() {
                 self.state
-                    .memory_access_info
-                    .insert(RiscvBusAccess::A32, MemoryAccessMethod::SystemBus);
+                    .memory_access_config
+                    .set_default_method(RiscvBusAccess::A32, MemoryAccessMethod::SystemBus);
             }
 
             if sbcs.sbaccess64() {
                 self.state
-                    .memory_access_info
-                    .insert(RiscvBusAccess::A64, MemoryAccessMethod::SystemBus);
+                    .memory_access_config
+                    .set_default_method(RiscvBusAccess::A64, MemoryAccessMethod::SystemBus);
             }
 
             if sbcs.sbaccess128() {
                 self.state
-                    .memory_access_info
-                    .insert(RiscvBusAccess::A128, MemoryAccessMethod::SystemBus);
+                    .memory_access_config
+                    .set_default_method(RiscvBusAccess::A128, MemoryAccessMethod::SystemBus);
             }
         } else {
             tracing::debug!(
@@ -630,11 +1160,45 @@ impl<'state> RiscvCommunicationInterface<'state> {
         Ok(())
     }
 
-    pub(crate) fn halt(&mut self, timeout: Duration) -> Result<CoreInformation, RiscvError> {
-        // write 1 to the haltreq register, which is part
-        // of the dmcontrol register
+    /// Disable debugging on the target.
+    ///
+    /// Always attempts to deassert `dmcontrol.dmactive` even when earlier
+    /// cleanup steps (e.g. clearing software-breakpoint enable in DCSR)
+    /// fail.  Without this, a stuck DM (dmistat=3) caused by an abrupt
+    /// disconnect leaves the debug module active with no way to recover
+    /// short of a full power cycle.
+    pub fn disable_debug_module(&mut self) -> Result<(), RiscvError> {
+        // Best-effort: try to clear ebreak bits in DCSR, but do not let
+        // failure prevent us from deactivating the debug module below.
+        if let Err(e) = self.debug_on_sw_breakpoint(false) {
+            tracing::warn!(
+                "disable_debug_module: could not clear sw-breakpoint state: {:?}",
+                e
+            );
+        }
 
-        let mut dmcontrol: Dmcontrol = self.read_dm_register()?;
+        // Clear any sticky DMI errors (dmistat=3) that may have accumulated
+        // from timed-out operations, so the final dmactive=0 write can
+        // actually reach the debug module.
+        if let Err(e) = self.dtm.clear_error_state() {
+            tracing::warn!(
+                "disable_debug_module: could not clear DMI error state: {:?}",
+                e
+            );
+        }
+
+        let mut control = Dmcontrol(0);
+        control.set_dmactive(false);
+        self.write_dm_register(control)?;
+
+        Ok(())
+    }
+
+    /// Halt all harts on the target.
+    pub fn halt(&mut self, timeout: Duration) -> Result<(), RiscvError> {
+        // Fast path.
+        // Try to do the halt, in a single step.
+        let mut dmcontrol = self.state.current_dmcontrol;
         tracing::debug!(
             "Before requesting halt, the Dmcontrol register value was: {:?}",
             dmcontrol
@@ -643,28 +1207,80 @@ impl<'state> RiscvCommunicationInterface<'state> {
         dmcontrol.set_dmactive(true);
         dmcontrol.set_haltreq(true);
 
-        self.write_dm_register(dmcontrol)?;
+        self.schedule_write_dm_register(dmcontrol)?;
 
-        self.wait_for_core_halted(timeout)?;
+        let result_status_idx = self.schedule_read_dm_register::<Dmstatus>()?;
 
         // clear the halt request
         dmcontrol.set_haltreq(false);
-
         self.write_dm_register(dmcontrol)?;
 
-        let pc: u64 = self
-            .read_csr(super::registers::PC.id().0)
-            .map(|v| v.into())?;
+        let result_status = Dmstatus(self.dtm.read_deferred_result(result_status_idx)?.into_u32());
 
-        Ok(CoreInformation { pc })
+        if !result_status.allhalted() {
+            // Not every core has halted in time. Let's do things slowly.
+
+            // set the halt request again
+            dmcontrol.set_haltreq(true);
+            self.write_dm_register(dmcontrol)?;
+
+            // Wait until halted state is active again.
+            self.wait_for_core_halted(timeout)?;
+
+            // clear the halt request
+            dmcontrol.set_haltreq(false);
+            self.write_dm_register(dmcontrol)?;
+        }
+
+        // Both paths above guarantee the core is halted here.
+        self.state.is_halted = true;
+
+        if !self
+            .state
+            .sw_breakpoint_debug_enabled
+            .contains(&self.state.last_selected_hart)
+        {
+            self.debug_on_sw_breakpoint(true)?;
+        }
+
+        Ok(())
     }
 
-    pub(crate) fn core_halted(&mut self) -> Result<bool, RiscvError> {
-        let dmstatus: Dmstatus = self.read_dm_register()?;
+    /// Halts the core and returns `true` if the core was running before the halt.
+    pub(crate) fn halt_with_previous(&mut self, timeout: Duration) -> Result<bool, RiscvError> {
+        let was_running = if self.state.is_halted {
+            // Core is already halted, we don't need to do anything.
+            false
+        } else {
+            // If we have not halted the core, it may still be halted on a breakpoint, for example.
+            // Let's check status.
+            let status_idx = self.schedule_read_dm_register::<Dmstatus>()?;
+            self.halt(timeout)?;
+            let before_status = Dmstatus(self.dtm.read_deferred_result(status_idx)?.into_u32());
 
-        tracing::trace!("{:?}", dmstatus);
+            !before_status.allhalted()
+        };
 
-        Ok(dmstatus.allhalted())
+        Ok(was_running)
+    }
+
+    pub(crate) fn core_info(&mut self) -> Result<CoreInformation, RiscvError> {
+        Ok(CoreInformation {
+            pc: self.read_csr(super::registers::PC.id().0)?,
+        })
+    }
+
+    /// Return whether or not the core is halted.
+    pub fn core_halted(&mut self) -> Result<bool, RiscvError> {
+        if !self.state.is_halted {
+            let dmstatus: Dmstatus = self.read_dm_register()?;
+
+            tracing::trace!("{:?}", dmstatus);
+
+            self.state.is_halted = dmstatus.allhalted();
+        }
+
+        Ok(self.state.is_halted)
     }
 
     pub(crate) fn wait_for_core_halted(&mut self, timeout: Duration) -> Result<(), RiscvError> {
@@ -682,16 +1298,97 @@ impl<'state> RiscvCommunicationInterface<'state> {
         Ok(())
     }
 
-    fn halted_access<R>(
+    // DCSR register number and privilege-level constants, shared across
+    // halted_access setup and restore paths.
+    const DCSR_REGNO: u16 = 0x7b0;
+    const PRV_MASK: u32 = 0x3;
+    const PRV_M: u32 = 0x3;
+    /// Bit 15: ebreakm -- when set, `ebreak` in M-mode enters debug mode
+    /// rather than taking a normal M-mode exception.  Without this bit the
+    /// implicit `ebreak` at the end of the program buffer would exit debug
+    /// mode and set cmderr=4 (halt/resume).
+    const EBREAKM: u32 = 1 << 15;
+
+    /// Executes an operation while the core is halted.
+    pub fn halted_access<R>(
         &mut self,
         op: impl FnOnce(&mut Self) -> Result<R, RiscvError>,
     ) -> Result<R, RiscvError> {
-        let was_running = !self.core_halted()?;
-        if was_running {
-            self.halt(Duration::from_millis(100))?;
-        }
+        let was_running = self.halt_with_previous(Duration::from_millis(100))?;
+
+        // If requested, force the program buffer privilege level to machine mode
+        // so that memory accesses bypass the MMU and use physical addresses.
+        //
+        // `dcsr.prv` is a hardware-written field: the CPU sets it to the
+        // privilege level at which it halted.  When Linux halts in supervisor
+        // mode (dcsr.prv = S), virtual memory is active in the program buffer,
+        // and on-chip SRAMs at their physical addresses (ILM 0x80000000, DLM
+        // 0x90000000) may not be mapped or may be write-protected in the
+        // supervisor page table.  Forcing prv = M gives direct physical access.
+        //
+        // IMPORTANT: we first try abstract register commands.  If they return
+        // NotSupported (e.g. FU740 DM has no abstract CSR support), fall back
+        // to an *inline* program-buffer CSR read that does NOT call
+        // halted_access (avoiding infinite recursion).  The inline approach
+        // saves/restores s0 via abstract GPR commands (which the DM does
+        // support) and uses csrr/csrw instructions in the program buffer.
+        let saved_prv: Option<u32> = if self.state.force_machine_mode_progbuf {
+            // Try abstract command first, then progbuf fallback.
+            match self.read_dcsr_inline() {
+                Ok(dcsr) => {
+                    let prv = dcsr & Self::PRV_MASK;
+                    let need_prv = prv != Self::PRV_M;
+                    let need_ebreakm = (dcsr & Self::EBREAKM) == 0;
+                    if need_prv || need_ebreakm {
+                        let dcsr_new =
+                            (dcsr & !Self::PRV_MASK & !Self::EBREAKM) | Self::PRV_M | Self::EBREAKM;
+                        tracing::trace!(
+                            "halted_access: updating DCSR {:#010x} -> {:#010x}",
+                            dcsr,
+                            dcsr_new,
+                        );
+                        if let Err(e) = self.write_dcsr_inline(dcsr_new) {
+                            tracing::warn!("halted_access: could not update DCSR: {:?}", e);
+                            // Write failed -- do not record prv so the restore
+                            // path is skipped and op() errors are not masked.
+                            None
+                        } else {
+                            Some(prv)
+                        }
+                    } else {
+                        Some(prv)
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("halted_access: could not read DCSR: {:?}", e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         let result = op(self);
+
+        // Restore the original dcsr.prv when it was not already M-mode.
+        // Note: ebreakm is intentionally left set -- it must remain enabled
+        // for progbuf-based debug access to work on targets like FU740.
+        if let Some(prv) = saved_prv
+            && prv != Self::PRV_M
+        {
+            match self.read_dcsr_inline() {
+                Ok(dcsr) => {
+                    let new_dcsr = (dcsr & !Self::PRV_MASK) | prv;
+                    let _ = self.write_dcsr_inline(new_dcsr);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to restore dcsr.prv after halted_access: {e}. \
+                         Core may resume with incorrect privilege level."
+                    );
+                }
+            }
+        }
 
         if was_running {
             self.resume_core()?;
@@ -700,30 +1397,304 @@ impl<'state> RiscvCommunicationInterface<'state> {
         result
     }
 
-    pub(super) fn read_csr(&mut self, address: u16) -> Result<u32, RiscvError> {
-        // We need to use the "Access Register Command",
-        // which has cmdtype 0
+    /// Read DCSR without recursing into `halted_access`.
+    ///
+    /// Tries abstract CSR command first.  If that returns `NotSupported`
+    /// (e.g. FU740 DM), falls back to an inline program-buffer `csrr`
+    /// that saves/restores s0 via abstract GPR commands.
+    ///
+    /// Uses the correct aarsize for the target's XLEN so that strict DM
+    /// implementations do not reject the access.
+    fn read_dcsr_inline(&mut self) -> Result<u32, RiscvError> {
+        match self.abstract_cmd_csr_read(Self::DCSR_REGNO) {
+            Ok(v) => return Ok(v),
+            Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::NotSupported)) => {}
+            Err(e) => return Err(e),
+        }
 
-        // write needs to be clear
-        // transfer has to be set
+        let csrr_cmd = assembly::csrr(8, Self::DCSR_REGNO);
+        self.schedule_setup_program_buffer(&[csrr_cmd])?;
 
+        let postexec_cmd = self.postexec_command();
+
+        self.run_with_s0_saved(|core| {
+            core.execute_abstract_command(postexec_cmd.0)?;
+            core.read_register_xlen(registers::S0).map(|v| v as u32)
+        })
+    }
+
+    /// Write DCSR without recursing into `halted_access`.
+    ///
+    /// Same strategy as [`Self::read_dcsr_inline`]: abstract first, then
+    /// inline progbuf.
+    fn write_dcsr_inline(&mut self, value: u32) -> Result<(), RiscvError> {
+        match self.abstract_cmd_csr_write(Self::DCSR_REGNO, value) {
+            Ok(()) => return Ok(()),
+            Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::NotSupported)) => {}
+            Err(e) => return Err(e),
+        }
+
+        let csrw_cmd = assembly::csrw(Self::DCSR_REGNO, 8);
+        self.schedule_setup_program_buffer(&[csrw_cmd])?;
+
+        let postexec_cmd = self.postexec_command();
+
+        self.run_with_s0_saved(|core| {
+            core.write_register_xlen(registers::S0, value as u64)?;
+            core.execute_abstract_command(postexec_cmd.0)
+        })
+    }
+
+    /// Read a CSR register, returning its value as a `u64`.
+    ///
+    /// Dispatches to a 32- or 64-bit abstract command based on the XLEN mode.  Falls back to the
+    /// program buffer if abstract commands are not supported.  On RV32 the result is zero-extended
+    /// to `u64`; callers that need a `u32` should truncate with `as u32`.
+    pub(super) fn read_csr(&mut self, address: u16) -> Result<u64, RiscvError> {
+        // We need to use the "Access Register Command", which has cmdtype 0
+        // write needs to be clear, transfer has to be set
         tracing::debug!("Reading CSR {:#x}", address);
+        // Always try to read register with abstract command, fallback to
+        // program buffer if not supported.
+        let result = if self.state.xlen_64 {
+            self.abstract_cmd_register_read_64(address)
+        } else {
+            self.abstract_cmd_register_read(address).map(u64::from)
+        };
 
-        // always try to read register with abstract command, fallback to program buffer,
-        // if not supported
-        match self.abstract_cmd_register_read(address) {
+        match result {
             Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::NotSupported)) => {
-                tracing::debug!("Could not read core register {:#x} with abstract command, falling back to program buffer", address);
+                tracing::debug!(
+                    "Could not read CSR {:#x} with abstract command, falling back to program buffer",
+                    address
+                );
                 self.read_csr_progbuf(address)
             }
             other => other,
         }
     }
 
-    /// Schedules a DM register read, flushes the queue and returns the result.
-    pub(crate) fn read_dm_register<R: MemoryMappedRegister<u32>>(
+    /// Write a CSR register.
+    ///
+    /// Dispatches to a 32- or 64-bit abstract command based on the XLEN mode.  Falls back to the
+    /// program buffer if abstract commands are not supported.
+    pub fn write_csr(&mut self, address: u16, value: u64) -> Result<(), RiscvError> {
+        tracing::debug!("Writing CSR {:#x}", address);
+        let result = if self.state.xlen_64 {
+            self.abstract_cmd_register_write_64(address, value)
+        } else {
+            self.abstract_cmd_register_write(address, value as u32)
+        };
+        match result {
+            Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::NotSupported)) => {
+                tracing::debug!(
+                    "Could not write CSR {:#x} with abstract command, falling back to program buffer",
+                    address
+                );
+                self.write_csr_progbuf(address, value)
+            }
+            other => other,
+        }
+    }
+
+    /// Read a 64-bit general-purpose or CSR register using an abstract command with aarsize=A64.
+    ///
+    /// On success, returns the 64-bit value assembled from `data1` (high) and `data0` (low).
+    pub(super) fn abstract_cmd_register_read_64(
         &mut self,
+        regno: impl Into<RegisterId>,
+    ) -> Result<u64, RiscvError> {
+        let regno = regno.into();
+
+        if !self.check_abstract_cmd_register_support(
+            regno,
+            RiscvBusAccess::A64,
+            CoreRegisterAbstractCmdSupport::READ,
+        ) {
+            return Err(RiscvError::AbstractCommand(
+                AbstractCommandErrorKind::NotSupported,
+            ));
+        }
+
+        let mut command = AccessRegisterCommand(0);
+        command.set_cmd_type(0);
+        command.set_transfer(true);
+        command.set_aarsize(RiscvBusAccess::A64);
+        command.set_regno(regno.0 as u32);
+
+        match self.execute_abstract_command(command.0) {
+            Ok(_) => (),
+            err @ Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::NotSupported)) => {
+                self.set_abstract_cmd_register_unsupported(
+                    regno,
+                    RiscvBusAccess::A64,
+                    CoreRegisterAbstractCmdSupport::READ,
+                );
+                err?;
+            }
+            Err(e) => return Err(e),
+        }
+
+        let data0: Data0 = self.read_dm_register()?;
+        let data1: Data1 = self.read_dm_register()?;
+        let low: u32 = data0.into();
+        let high: u32 = data1.into();
+
+        Ok(((high as u64) << 32) | (low as u64))
+    }
+
+    /// Write a 64-bit general-purpose or CSR register using an abstract command with aarsize=A64.
+    pub(super) fn abstract_cmd_register_write_64(
+        &mut self,
+        regno: impl Into<RegisterId>,
+        value: u64,
+    ) -> Result<(), RiscvError> {
+        let regno = regno.into();
+
+        if !self.check_abstract_cmd_register_support(
+            regno,
+            RiscvBusAccess::A64,
+            CoreRegisterAbstractCmdSupport::WRITE,
+        ) {
+            return Err(RiscvError::AbstractCommand(
+                AbstractCommandErrorKind::NotSupported,
+            ));
+        }
+
+        let low = (value & 0xffff_ffff) as u32;
+        let high = (value >> 32) as u32;
+
+        // Write data1 (high) then data0 (low); side-effects triggered by data0 write.
+        self.schedule_write_dm_register(Data1(high))?;
+        self.schedule_write_dm_register(Data0(low))?;
+
+        let mut command = AccessRegisterCommand(0);
+        command.set_cmd_type(0);
+        command.set_transfer(true);
+        command.set_write(true);
+        command.set_aarsize(RiscvBusAccess::A64);
+        command.set_regno(regno.0 as u32);
+
+        match self.execute_abstract_command(command.0) {
+            Ok(()) => Ok(()),
+            err @ Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::NotSupported)) => {
+                self.set_abstract_cmd_register_unsupported(
+                    regno,
+                    RiscvBusAccess::A64,
+                    CoreRegisterAbstractCmdSupport::WRITE,
+                );
+                err
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn abstract_cmd_csr_read(&mut self, csr: u16) -> Result<u32, RiscvError> {
+        if self.state.xlen_64 {
+            self.abstract_cmd_register_read_64(csr).map(|v| v as u32)
+        } else {
+            self.abstract_cmd_register_read(csr)
+        }
+    }
+
+    fn abstract_cmd_csr_write(&mut self, csr: u16, value: u32) -> Result<(), RiscvError> {
+        if self.state.xlen_64 {
+            self.abstract_cmd_register_write_64(csr, value as u64)
+        } else {
+            self.abstract_cmd_register_write(csr, value)
+        }
+    }
+
+    /// Read a register with an abstract command of the target's XLEN width.
+    fn read_register_xlen(&mut self, regno: impl Into<RegisterId>) -> Result<u64, RiscvError> {
+        let regno = regno.into();
+
+        if self.state.xlen_64 {
+            self.abstract_cmd_register_read_64(regno)
+        } else {
+            self.abstract_cmd_register_read(regno).map(u64::from)
+        }
+    }
+
+    /// Write a register with an abstract command of the target's XLEN width.
+    ///
+    /// On RV64 a narrow (A32) abstract write sign-extends the value, turning an address
+    /// with bit 31 set (e.g. 0x8000_0000) into a large negative 64-bit value.
+    fn write_register_xlen(
+        &mut self,
+        regno: impl Into<RegisterId>,
+        value: u64,
+    ) -> Result<(), RiscvError> {
+        let regno = regno.into();
+
+        if self.state.xlen_64 {
+            self.abstract_cmd_register_write_64(regno, value)
+        } else {
+            self.abstract_cmd_register_write(regno, value as u32)
+        }
+    }
+
+    /// Save S0, run `op`, restore S0 unconditionally, then return the result.
+    fn run_with_s0_saved<R>(
+        &mut self,
+        op: impl FnOnce(&mut Self) -> Result<R, RiscvError>,
     ) -> Result<R, RiscvError> {
+        let saved = self.read_register_xlen(registers::S0)?;
+        let result = op(self);
+        let _ = self.write_register_xlen(registers::S0, saved);
+        result
+    }
+
+    /// Write an address into S0 and schedule a progbuf execution.
+    ///
+    /// On RV64 the abstract command used for the write cannot set `postexec` at
+    /// the same time as a 64-bit register transfer (the DM would interpret it as
+    /// two separate operations).  Instead we write S0 via a plain register write
+    /// first, then issue a separate execute-only abstract command.
+    ///
+    /// On RV32 the write and execute are combined in a single `transfer=true,
+    /// postexec=true` A32 command, matching the existing behaviour.
+    fn schedule_write_address_to_s0_and_exec(&mut self, address: u64) -> Result<(), RiscvError> {
+        if self.state.xlen_64 {
+            self.abstract_cmd_register_write_64(registers::S0, address)?;
+            let mut command = AccessRegisterCommand(0);
+            command.set_cmd_type(0);
+            command.set_transfer(false);
+            command.set_postexec(true);
+            command.set_regno(registers::S0.id.0 as u32);
+            self.schedule_write_dm_register(command)
+        } else {
+            self.schedule_write_dm_register(Data0(address as u32))?;
+            let mut command = AccessRegisterCommand(0);
+            command.set_cmd_type(0);
+            command.set_transfer(true);
+            command.set_write(true);
+            command.set_aarsize(RiscvBusAccess::A32);
+            command.set_postexec(true);
+            command.set_regno(registers::S0.id.0 as u32);
+            self.schedule_write_dm_register(command)
+        }
+    }
+
+    /// Mark this interface as operating in RV64 mode.
+    ///
+    /// In RV64 mode, memory access methods accept 64-bit addresses without
+    /// the `valid_32bit_address` restriction.
+    pub(crate) fn set_xlen_64(&mut self, is_64: bool) {
+        self.state.xlen_64 = is_64;
+    }
+
+    /// Enable machine-mode execution inside `halted_access`.
+    ///
+    /// When set, `halted_access` writes `dcsr.prv = M` after every internal
+    /// halt so that program-buffer instructions use physical addresses
+    /// regardless of the privilege level at which the hart was interrupted.
+    pub(crate) fn set_force_machine_mode_progbuf(&mut self, force: bool) {
+        self.state.force_machine_mode_progbuf = force;
+    }
+
+    /// Schedules a DM register read, flushes the queue and returns the result.
+    pub fn read_dm_register<R: MemoryMappedRegister<u32>>(&mut self) -> Result<R, RiscvError> {
         tracing::debug!(
             "Reading DM register '{}' at {:#010x}",
             R::NAME,
@@ -752,7 +1723,8 @@ impl<'state> RiscvCommunicationInterface<'state> {
         Ok(register_value)
     }
 
-    pub(crate) fn write_dm_register<R: MemoryMappedRegister<u32>>(
+    /// Schedules a DM register write and flushes the queue.
+    pub fn write_dm_register<R: MemoryMappedRegister<u32>>(
         &mut self,
         register: R,
     ) -> Result<(), RiscvError> {
@@ -772,9 +1744,16 @@ impl<'state> RiscvCommunicationInterface<'state> {
     ///
     /// Use the [`Self::write_dm_register()`] function if possible.
     fn write_dm_register_untyped(&mut self, address: u64, value: u32) -> Result<(), RiscvError> {
+        self.cache_write(address, value);
         self.dtm.write_with_timeout(address, value, RISCV_TIMEOUT)?;
 
         Ok(())
+    }
+
+    fn cache_write(&mut self, address: u64, value: u32) {
+        if address == Dmcontrol::ADDRESS_OFFSET {
+            self.state.current_dmcontrol = Dmcontrol(value);
+        }
     }
 
     fn schedule_write_progbuf(&mut self, index: usize, value: u32) -> Result<(), RiscvError> {
@@ -807,11 +1786,17 @@ impl<'state> RiscvCommunicationInterface<'state> {
         };
 
         if required_len > self.state.progbuf_size as usize {
-            return Err(RiscvError::ProgramBufferTooSmall);
+            return Err(RiscvError::ProgramBufferTooSmall {
+                required: required_len,
+                actual: self.state.progbuf_size as usize,
+            });
         }
 
-        if data == &self.state.progbuf_cache[..data.len()] {
-            // Check if we actually have to write the program buffer
+        // The length is part of the comparison. A shorter program that is a prefix of the
+        // cached one needs a new `ebreak`, or the target executes the remaining words.
+        if self.state.progbuf_cache_len == data.len()
+            && data == &self.state.progbuf_cache[..data.len()]
+        {
             tracing::debug!("Program buffer is up-to-date, skipping write.");
             return Ok(());
         }
@@ -823,13 +1808,14 @@ impl<'state> RiscvCommunicationInterface<'state> {
         // Add manual ebreak if necessary.
         //
         // This is necessary when we either don't need the full program buffer,
-        // or if there is no implict ebreak after the last program buffer word.
+        // or if there is no implicit ebreak after the last program buffer word.
         if !self.state.implicit_ebreak || data.len() < self.state.progbuf_size as usize {
             self.schedule_write_progbuf(data.len(), assembly::EBREAK)?;
         }
 
         // Update the cache
         self.state.progbuf_cache[..data.len()].copy_from_slice(data);
+        self.state.progbuf_cache_len = data.len();
 
         Ok(())
     }
@@ -837,27 +1823,40 @@ impl<'state> RiscvCommunicationInterface<'state> {
     /// Perform a single read from a memory location, using system bus access.
     fn perform_memory_read_sysbus<V: RiscvValue32>(
         &mut self,
-        address: u32,
+        address: u64,
     ) -> Result<V, RiscvError> {
-        let mut sbcs = Sbcs(0);
+        let start = Instant::now();
+        loop {
+            let mut sbcs = Sbcs(0);
 
-        sbcs.set_sbaccess(V::WIDTH as u32);
-        sbcs.set_sbreadonaddr(true);
+            // Reset the systembus busy error flag.
+            sbcs.set_sbbusyerror(true);
+            // `sberror` is sticky and blocks all accesses until it is cleared.
+            sbcs.set_sberror(0b111);
 
-        self.schedule_write_dm_register(sbcs)?;
-        self.schedule_write_dm_register(Sbaddress0(address))?;
+            sbcs.set_sbaccess(V::WIDTH as u32);
 
-        let data_idx = self.schedule_read_large_dtm_register::<V, Sbdata>()?;
+            sbcs.set_sbreadonaddr(true);
 
-        // Check that the read was succesful
-        let sbcs = self.read_dm_register::<Sbcs>()?;
+            self.schedule_write_dm_register(sbcs)?;
+            if self.state.xlen_64 {
+                self.schedule_write_dm_register(Sbaddress1((address >> 32) as u32))?;
+            }
+            self.schedule_write_dm_register(Sbaddress0(address as u32))?;
 
-        if sbcs.sberror() != 0 {
-            Err(RiscvError::SystemBusAccess)
-        } else {
-            let data = V::from_register_value(self.dtm.read_deferred_result(data_idx)?.into_u32());
+            let mut results = vec![];
+            self.schedule_read_large_dtm_register::<V, Sbdata>(&mut results)?;
 
-            Ok(data)
+            // Check that the read was successful
+            let sbcs = self.read_dm_register::<Sbcs>()?;
+            if sbcs.sberror() != 0 {
+                break Err(RiscvError::SystemBusAccess);
+            }
+            if !sbcs.sbbusyerror() {
+                break V::read_scheduled_result(self, &mut results.into_iter());
+            }
+            tracing::debug!("System bus was busy while reading, repeating operation");
+            self.wait_for_sysbus_idle(sbcs, start)?;
         }
     }
 
@@ -866,48 +1865,175 @@ impl<'state> RiscvCommunicationInterface<'state> {
     /// Only reads up to a width of 32 bits are currently supported.
     fn perform_memory_read_multiple_sysbus<V: RiscvValue32>(
         &mut self,
-        address: u32,
+        address: u64,
         data: &mut [V],
     ) -> Result<(), RiscvError> {
-        let mut sbcs = Sbcs(0);
+        let width = V::WIDTH.byte_width() as u64;
 
-        sbcs.set_sbaccess(V::WIDTH as u32);
+        // The number of words at the start of `data` that are correct.
+        let mut done = 0;
+        // The largest number of words in one access. A read that comes in while the bus is busy
+        // makes the rest of the access fail, and the debug module does not tell which word
+        // that was. A smaller access fails less often, and it repeats fewer words.
+        let mut limit = data.len();
+        let mut start = Instant::now();
+        while done < data.len() {
+            let end = data.len().min(done + limit);
+            let remaining = &mut data[done..end];
+            let address = address + done as u64 * width;
 
-        sbcs.set_sbreadonaddr(true);
+            let mut sbcs = Sbcs(0);
 
-        sbcs.set_sbreadondata(true);
-        sbcs.set_sbautoincrement(true);
+            // Reset the systembus busy error flag.
+            sbcs.set_sbbusyerror(true);
+            // `sberror` is sticky and blocks all accesses until it is cleared.
+            sbcs.set_sberror(0b111);
 
-        self.schedule_write_dm_register(sbcs)?;
+            sbcs.set_sbaccess(V::WIDTH as u32);
 
-        self.schedule_write_dm_register(Sbaddress0(address))?;
+            sbcs.set_sbreadonaddr(true);
 
-        let data_len = data.len();
+            sbcs.set_sbreadondata(true);
+            sbcs.set_sbautoincrement(true);
 
-        let mut read_results: Vec<DeferredResultIndex> = vec![];
-        for _ in data[..data_len - 1].iter() {
-            let idx = self.schedule_read_large_dtm_register::<V, Sbdata>()?;
-            read_results.push(idx);
+            self.schedule_write_dm_register(sbcs)?;
+
+            if self.state.xlen_64 {
+                self.schedule_write_dm_register(Sbaddress1((address >> 32) as u32))?;
+            }
+            self.schedule_write_dm_register(Sbaddress0(address as u32))?;
+
+            let data_len = remaining.len();
+
+            let mut read_results = Vec::with_capacity(data_len);
+            for _ in remaining[..data_len - 1].iter() {
+                self.schedule_read_large_dtm_register::<V, Sbdata>(&mut read_results)?;
+            }
+
+            self.schedule_write_dm_register(Sbcs(0))?;
+
+            // Read last value
+            self.schedule_read_large_dtm_register::<V, Sbdata>(&mut read_results)?;
+
+            let sbcs = self.read_dm_register::<Sbcs>()?;
+
+            let mut read_results_iter = read_results.into_iter();
+
+            for out in remaining.iter_mut() {
+                *out = V::read_scheduled_result(self, &mut read_results_iter)?;
+            }
+
+            // Check that the read was successful
+            if sbcs.sberror() != 0 {
+                return Err(RiscvError::SystemBusAccess);
+            }
+            if sbcs.sbbusyerror() {
+                tracing::debug!("System bus was busy while reading {data_len} words, repeating");
+                self.wait_for_sysbus_idle(sbcs, start)?;
+                limit = (data_len / 2).max(1);
+            } else {
+                done = end;
+                limit = limit.saturating_mul(2);
+                start = Instant::now();
+            }
         }
 
-        sbcs.set_sbautoincrement(false);
-        self.schedule_write_dm_register(sbcs)?;
+        Ok(())
+    }
 
-        // Read last value
-        read_results.push(self.schedule_read_large_dtm_register::<V, Sbdata>()?);
-
-        let sbcs = self.read_dm_register::<Sbcs>()?;
-
-        for (out_index, idx) in read_results.into_iter().enumerate() {
-            data[out_index] =
-                V::from_register_value(self.dtm.read_deferred_result(idx)?.into_u32());
+    /// Wait for the abstract command to complete, then report the error of the
+    /// command.
+    ///
+    /// `cmderr` is sticky, so the report covers every command since the last time
+    /// that `cmderr` got cleared.
+    // TODO: this would be best executed on the probe. RiscvCommunicationInterface should be refactored to allow that.
+    fn wait_for_abstract_idle(&mut self, timeout: Duration) -> Result<(), RiscvError> {
+        let start = Instant::now();
+        loop {
+            let status: Abstractcs = self.read_dm_register()?;
+            if !status.busy() {
+                AbstractCommandErrorKind::parse(status)?;
+                return Ok(());
+            }
+            if start.elapsed() > timeout {
+                return Err(RiscvError::Timeout);
+            }
         }
+    }
 
-        // Check that the read was succesful
-        if sbcs.sberror() != 0 {
-            Err(RiscvError::SystemBusAccess)
+    /// Clear the sticky `cmderr` field.
+    fn clear_abstract_command_error(&mut self) -> Result<(), RiscvError> {
+        let mut clear = Abstractcs(0);
+        clear.set_cmderr(0x7);
+        self.write_dm_register(clear)
+    }
+
+    /// Wait until the program that the debug module started has finished.
+    ///
+    /// A debug module accepts the command that starts the program buffer before the
+    /// program has run, and it does not always report `cmderr` for an access that
+    /// arrives while the program still runs. Such an access reads the value that a
+    /// register held before the program wrote it. Every access that depends on a
+    /// program therefore waits for the program buffer.
+    fn wait_for_progbuf(&mut self) -> Result<(), RiscvError> {
+        self.wait_for_abstract_idle(PROGBUF_TIMEOUT)
+    }
+
+    /// Wait for the program buffer between two accesses of a batch.
+    ///
+    /// The wait is a read of `abstractcs` in the batch. The debug module needs time for it,
+    /// and the result tells if the program was still running. [`Self::check_progbuf_waits`]
+    /// tests the results. If a program was too slow before, this function waits for the
+    /// program immediately.
+    fn schedule_progbuf_wait(
+        &mut self,
+        waits: &mut Vec<Handle<CommandResult>>,
+    ) -> Result<(), RiscvError> {
+        if self.state.progbuf_needs_wait {
+            self.wait_for_progbuf()
         } else {
+            waits.push(self.schedule_read_dm_register::<Abstractcs>()?);
             Ok(())
+        }
+    }
+
+    /// Report `Busy` if a program was still running at a wait of the batch. The access that
+    /// came after that wait is then not reliable.
+    fn check_progbuf_waits(&mut self, waits: Vec<Handle<CommandResult>>) -> Result<(), RiscvError> {
+        let mut busy = false;
+        for wait in waits {
+            busy |= Abstractcs(self.dtm.read_deferred_result(wait)?.into_u32()).busy();
+        }
+        if busy {
+            self.state.progbuf_needs_wait = true;
+            return Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy));
+        }
+
+        Ok(())
+    }
+
+    /// Run an access that uses [`Self::schedule_progbuf_wait`]. Repeat the access with a
+    /// wait for each program when the target is too slow for the batch.
+    ///
+    /// The access must be safe to repeat.
+    fn batched_progbuf_access<T>(
+        &mut self,
+        mut access: impl FnMut(&mut Self) -> Result<T, RiscvError>,
+    ) -> Result<T, RiscvError> {
+        let waited = self.state.progbuf_needs_wait;
+        match access(self) {
+            Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy))
+                if !waited && self.state.progbuf_needs_wait =>
+            {
+                tracing::debug!("The program buffer was busy, waiting for each word");
+                // The error of the last program has no meaning, because the access runs again.
+                let _ = self.wait_for_abstract_idle(PROGBUF_TIMEOUT);
+                self.write_dm_register(Abstractauto(0))?;
+                self.clear_abstract_command_error()?;
+
+                access(self)
+            }
+            result => result,
         }
     }
 
@@ -915,7 +2041,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
     /// Only reads up to a width of 32 bits are currently supported.
     fn perform_memory_read_progbuf<V: RiscvValue32>(
         &mut self,
-        address: u32,
+        address: u64,
     ) -> Result<V, RiscvError> {
         self.halted_access(|core| {
             // assemble
@@ -927,53 +2053,221 @@ impl<'state> RiscvCommunicationInterface<'state> {
 
             core.schedule_setup_program_buffer(&[lw_command])?;
 
-            core.schedule_write_dm_register(Data0(address))?;
-
-            // Write s0, then execute program buffer
-            let mut command = AccessRegisterCommand(0);
-            command.set_cmd_type(0);
-            command.set_transfer(true);
-            command.set_write(true);
-
-            // registers are 32 bit, so we have size 2 here
-            command.set_aarsize(RiscvBusAccess::A32);
-            command.set_postexec(true);
-
-            // register s0, ie. 0x1008
-            command.set_regno((registers::S0).id.0 as u32);
-
-            core.schedule_write_dm_register(command)?;
-
-            let abstractcs_idx = core.schedule_read_dm_register::<Abstractcs>()?;
-
-            // Read back s0
-            let value = core.abstract_cmd_register_read(&registers::S0)?;
-
-            let abstractcs = Abstractcs(core.dtm.read_deferred_result(abstractcs_idx)?.into_u32());
-            if abstractcs.cmderr() != 0 {
-                return Err(RiscvError::AbstractCommand(
-                    AbstractCommandErrorKind::parse(abstractcs.cmderr() as u8),
-                ));
-            }
+            let value = core
+                .schedule_write_address_to_s0_and_exec(address)
+                .and_then(|()| core.wait_for_progbuf())
+                .and_then(|()| core.abstract_cmd_register_read(registers::S0));
 
             // Restore s0 register
             core.restore_s0(s0)?;
 
-            Ok(V::from_register_value(value))
+            Ok(V::from_register_value(value?))
         })
+    }
+
+    /// Prime the autoexec pipeline for a batch memory read.
+    ///
+    /// The program buffer must already contain:
+    ///   `lw/ld s1, 0(s0); addi s0, s0, width`
+    ///
+    /// After this returns successfully:
+    /// - DATA0 contains the value at `address` (data\[0\])
+    /// - S1 contains the value at `address + width` (data\[1\])
+    /// - S0 = `address + 2 * width`
+    /// - `abstractauto` is enabled (DATA0 reads trigger the command)
+    ///
+    /// Follows OpenOCD's `read_memory_progbuf_inner_startup` pattern.
+    fn autoexec_prime_pipeline(&mut self, address: u64) -> Result<(), RiscvError> {
+        // Step 1: Write starting address into S0.
+        self.write_register_xlen(registers::S0, address)?;
+
+        // Step 2: "Read S1 + postexec" — the command autoexec will repeat.
+        // Transfers S1 -> DATA0 (garbage, old value) then executes progbuf:
+        //   s1 = M[s0], s0 += width
+        let aarsize = if self.state.xlen_64 {
+            RiscvBusAccess::A64
+        } else {
+            RiscvBusAccess::A32
+        };
+        let mut cmd = AccessRegisterCommand(0);
+        cmd.set_cmd_type(0);
+        cmd.set_transfer(true);
+        cmd.set_write(false);
+        cmd.set_aarsize(aarsize);
+        cmd.set_postexec(true);
+        cmd.set_regno((registers::S1).id.0 as u32);
+        self.execute_abstract_command(cmd.0)?;
+
+        // Step 3: Enable autoexec on DATA0 reads.
+        let mut abstractauto = Abstractauto(0);
+        abstractauto.set_autoexecdata(1);
+        self.write_dm_register(abstractauto)?;
+
+        // Step 4: Read DATA0 (discard garbage from old S1).
+        // This triggers autoexec: transfer S1->DATA0 = M[addr], then progbuf:
+        //   s1 = M[addr+width], s0 = addr+2*width
+        let _: Data0 = self.read_dm_register()?;
+
+        // Step 5: Wait for the autoexec-triggered command to complete.
+        self.wait_for_abstract_idle(Duration::from_millis(100))?;
+
+        Ok(())
+    }
+
+    fn read_multiple_autoexec<V: RiscvValue32>(
+        &mut self,
+        address: u64,
+        data: &mut [V],
+    ) -> Result<(), RiscvError> {
+        let data_len = data.len();
+
+        // Follows OpenOCD's read_memory_progbuf_inner pattern.
+        //
+        // Prime the pipeline.  After this returns:
+        //   DATA0 = data[0], s1 = data[1], s0 = addr + 2*width
+        //   abstractauto enabled (DATA0 reads fire the command)
+        self.autoexec_prime_pipeline(address)?;
+
+        // Pipeline accounting (N = data_len):
+        //   After priming: DATA0 = data[0], s1 = data[1]
+        //   Bulk loop: N-2 DATA0 reads yield data[0..N-2]
+        //     Each read returns data[i] and triggers autoexec
+        //     which advances the pipeline by one position.
+        //   Teardown: read DATA0 -> data[N-2], read S1 -> data[N-1]
+        let loop_count = data_len.saturating_sub(2);
+        let chunk_size: usize = 256;
+        let mut out_idx = 0;
+
+        while out_idx < loop_count {
+            let batch_end = core::cmp::min(out_idx + chunk_size, loop_count);
+            let batch_len = batch_end - out_idx;
+
+            let mut result_idxs = Vec::with_capacity(batch_len);
+            let mut waits = Vec::with_capacity(batch_len);
+            for _ in 0..batch_len {
+                let idx = self.schedule_read_dm_register::<Data0>()?;
+                result_idxs.push(idx);
+                self.schedule_progbuf_wait(&mut waits)?;
+            }
+            self.check_progbuf_waits(waits)?;
+
+            for (i, idx) in result_idxs.into_iter().enumerate() {
+                let value = self.dtm.read_deferred_result(idx)?.into_u32();
+                data[out_idx + i] = V::from_register_value(value);
+            }
+
+            match self.wait_for_abstract_idle(PROGBUF_TIMEOUT) {
+                Ok(()) => {
+                    out_idx = batch_end;
+                }
+                Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy)) => {
+                    self.clear_abstract_command_error()?;
+                    self.write_dm_register(Abstractauto(0))?;
+
+                    let current_addr = self.read_register_xlen(registers::S0)?;
+                    let width = V::WIDTH.byte_width() as u64;
+                    let progress = ((current_addr - address) / width) as usize;
+                    let reliable = progress.saturating_sub(2);
+
+                    tracing::warn!(
+                        "Autoexec Busy during chunk [{}, {}). \
+                         S0={:#x}, progress={}, reliable={}",
+                        out_idx,
+                        batch_end,
+                        current_addr,
+                        progress,
+                        reliable,
+                    );
+
+                    if reliable <= out_idx {
+                        return Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy));
+                    }
+
+                    let new_addr = address + reliable as u64 * width;
+                    self.autoexec_prime_pipeline(new_addr)?;
+                    out_idx = reliable;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        // Teardown: disable autoexec, read final two values.
+        self.write_dm_register(Abstractauto(0))?;
+
+        let penult: Data0 = self.read_dm_register()?;
+        data[data_len - 2] = V::from_register_value(penult.0);
+
+        let last_val = self.read_register_xlen(registers::S1)? as u32;
+        data[data_len - 1] = V::from_register_value(last_val);
+
+        Ok(())
+    }
+
+    fn read_multiple_no_autoexec<V: RiscvValue32>(
+        &mut self,
+        address: u64,
+        data: &mut [V],
+    ) -> Result<(), RiscvError> {
+        let data_len = data.len();
+
+        self.schedule_write_address_to_s0_and_exec(address)?;
+        self.wait_for_progbuf()?;
+
+        let aarsize = if self.state.xlen_64 {
+            RiscvBusAccess::A64
+        } else {
+            RiscvBusAccess::A32
+        };
+        let mut result_idxs = Vec::with_capacity(data_len - 1);
+        let mut waits = Vec::with_capacity(data_len - 1);
+        for out_idx in 0..data_len - 1 {
+            let mut command = AccessRegisterCommand(0);
+            command.set_cmd_type(0);
+            command.set_transfer(true);
+            command.set_write(false);
+            command.set_aarsize(aarsize);
+            command.set_postexec(true);
+            command.set_regno((registers::S1).id.0 as u32);
+
+            self.schedule_write_dm_register(command)?;
+
+            // The command writes DATA0 at its start, but it can start late.
+            self.schedule_progbuf_wait(&mut waits)?;
+
+            let value_idx = self.schedule_read_dm_register::<Data0>()?;
+            result_idxs.push((out_idx, value_idx));
+        }
+        self.check_progbuf_waits(waits)?;
+
+        let last_value = self.read_register_xlen(registers::S1)? as u32;
+        data[data_len - 1] = V::from_register_value(last_value);
+
+        for (out_idx, value_idx) in result_idxs {
+            let value = self.dtm.read_deferred_result(value_idx)?.into_u32();
+            data[out_idx] = V::from_register_value(value);
+        }
+
+        Ok(())
     }
 
     fn perform_memory_read_multiple_progbuf<V: RiscvValue32>(
         &mut self,
-        address: u32,
+        address: u64,
         data: &mut [V],
     ) -> Result<(), RiscvError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+
+        if data.len() == 1 {
+            data[0] = self.perform_memory_read_progbuf(address)?;
+            return Ok(());
+        }
+
         self.halted_access(|core| {
-            // Backup registers s0 and s1
             let s0 = core.save_s0()?;
             let s1 = core.save_s1()?;
 
-            // Load a word from address in register 8 (S0), with offset 0, into register 9 (S9)
             let lw_command: u32 = assembly::lw(0, 8, V::WIDTH as u8, 9);
 
             core.schedule_setup_program_buffer(&[
@@ -981,99 +2275,231 @@ impl<'state> RiscvCommunicationInterface<'state> {
                 assembly::addi(8, 8, V::WIDTH.byte_width() as i16),
             ])?;
 
-            core.schedule_write_dm_register(Data0(address))?;
+            let use_autoexec = core.state.supports_autoexec && data.len() >= 16;
 
-            // Write s0, then execute program buffer
-            let mut command = AccessRegisterCommand(0);
-            command.set_cmd_type(0);
-            command.set_transfer(true);
-            command.set_write(true);
+            let read_result = core.batched_progbuf_access(|core| {
+                if use_autoexec {
+                    core.read_multiple_autoexec(address, data)
+                } else {
+                    core.read_multiple_no_autoexec(address, data)
+                }
+            });
 
-            // registers are 32 bit, so we have size 2 here
-            command.set_aarsize(RiscvBusAccess::A32);
-            command.set_postexec(true);
+            let _ = core.write_dm_register(Abstractauto(0));
+            let _ = core.clear_abstract_command_error();
+            core.state.invalidate_progbuf_cache();
+            let _ = core.restore_s0(s0);
+            let _ = core.restore_s1(s1);
 
-            // register s0, ie. 0x1008
-            command.set_regno((registers::S0).id.0 as u32);
-
-            core.schedule_write_dm_register(command)?;
-
-            let data_len = data.len();
-
-            let mut result_idxs = Vec::with_capacity(data_len - 1);
-            for out_idx in 0..data_len - 1 {
-                let mut command = AccessRegisterCommand(0);
-                command.set_cmd_type(0);
-                command.set_transfer(true);
-                command.set_write(false);
-
-                // registers are 32 bit, so we have size 2 here
-                command.set_aarsize(RiscvBusAccess::A32);
-                command.set_postexec(true);
-
-                command.set_regno((registers::S1).id.0 as u32);
-
-                core.schedule_write_dm_register(command)?;
-
-                // Read back s1
-                let value_idx = core.schedule_read_dm_register::<Data0>()?;
-
-                result_idxs.push((out_idx, value_idx));
-            }
-
-            // Specifically read the last value first. The result is that this last read is still
-            // part of the command queue we just assembled.
-            let last_value = core.abstract_cmd_register_read(&registers::S1)?;
-            data[data.len() - 1] = V::from_register_value(last_value);
-
-            for (out_idx, value_idx) in result_idxs {
-                let value = Data0::from(core.dtm.read_deferred_result(value_idx)?.into_u32());
-
-                data[out_idx] = V::from_register_value(value.0);
-            }
-
-            let status: Abstractcs = core.read_dm_register()?;
-
-            if status.cmderr() != 0 {
-                return Err(RiscvError::AbstractCommand(
-                    AbstractCommandErrorKind::parse(status.cmderr() as u8),
-                ));
-            }
-
-            core.restore_s0(s0)?;
-            core.restore_s1(s1)?;
-
-            Ok(())
+            read_result
         })
+    }
+
+    /// [About DXLEN, aamsize, and Argument Width](https://github.com/riscv/riscv-debug-spec/issues/1148)
+    fn check_abstract_cmd_memory_support<V: RiscvValue>(
+        &self,
+        rw: MemoryAbstractCmdSupport,
+    ) -> Result<(), RiscvError> {
+        let maximum_aamsize = if self.state.xlen_64 {
+            RiscvBusAccess::A64
+        } else {
+            RiscvBusAccess::A32
+        };
+
+        if V::WIDTH > maximum_aamsize {
+            return Err(RiscvError::AbstractCommand(
+                AbstractCommandErrorKind::NotSupported,
+            ));
+        }
+
+        // Using arg0 and arg1 consumes twice as much Abstract Data.
+        if self.state.data_register_count < if self.state.xlen_64 { 4 } else { 2 } {
+            return Err(RiscvError::AbstractCommand(
+                AbstractCommandErrorKind::NotSupported,
+            ));
+        }
+
+        if !self
+            .state
+            .memory_access_config
+            .check_abstract_cmd_aamsize_support(V::WIDTH, rw)
+        {
+            return Err(RiscvError::AbstractCommand(
+                AbstractCommandErrorKind::NotSupported,
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn schedule_write_abstract_cmd_arg1(&mut self, arg1: u64) -> Result<(), RiscvError> {
+        if self.state.xlen_64 {
+            self.schedule_write_dm_register(Data3((arg1 >> 32) as u32))?;
+            self.schedule_write_dm_register(Data2(arg1 as u32))?;
+        } else {
+            if arg1 > u32::MAX as u64 {
+                return Err(RiscvError::AbstractArgumentOutOfRange(arg1));
+            }
+
+            self.schedule_write_dm_register(Data1(arg1 as u32))?;
+        }
+
+        Ok(())
+    }
+
+    /// Perform a single read from a memory location, using abstract commands.
+    fn perform_memory_read_abstract_cmd<V: RiscvValue>(
+        &mut self,
+        address: u64,
+        aamvirtual: bool,
+    ) -> Result<V, RiscvError> {
+        self.check_abstract_cmd_memory_support::<V>(MemoryAbstractCmdSupport::READ)?;
+
+        let mut command = AccessMemoryCommand(0);
+        command.set_cmd_type(2);
+        command.set_aamvirtual(aamvirtual);
+        command.set_aamsize(V::WIDTH);
+
+        if self.state.xlen_64 {
+            self.schedule_write_abstract_cmd_arg1(address)?;
+        } else {
+            self.schedule_write_abstract_cmd_arg1((address as u32) as u64)?;
+        }
+
+        match self.execute_abstract_command(command.0) {
+            Ok(_) => (),
+            err @ Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::NotSupported)) => {
+                // Remember, that this aamsize is unsupported
+                self.state
+                    .memory_access_config
+                    .set_abstract_cmd_aamsize_unsupported(V::WIDTH, MemoryAbstractCmdSupport::READ);
+                err?;
+            }
+            Err(e) => return Err(e),
+        }
+
+        let mut results = vec![];
+        self.schedule_read_large_dtm_register::<V, Arg0>(&mut results)?;
+
+        V::read_scheduled_result(self, &mut results.into_iter())
+    }
+
+    /// Perform multiple reads from consecutive memory locations
+    /// using abstract commands.
+    ///
+    /// `aampostincrement` is not currently supported.
+    fn perform_memory_read_multiple_abstract_cmd<V: RiscvValue>(
+        &mut self,
+        address: u64,
+        data: &mut [V],
+        aamvirtual: bool,
+    ) -> Result<(), RiscvError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+
+        self.check_abstract_cmd_memory_support::<V>(MemoryAbstractCmdSupport::READ)?;
+
+        let mut command = AccessMemoryCommand(0);
+        command.set_cmd_type(2);
+        command.set_aamvirtual(aamvirtual);
+        command.set_aamsize(V::WIDTH);
+
+        let mut address = address;
+        for out in data {
+            if self.state.xlen_64 {
+                self.schedule_write_abstract_cmd_arg1(address)?;
+            } else {
+                self.schedule_write_abstract_cmd_arg1((address as u32) as u64)?;
+            }
+
+            match self.execute_abstract_command(command.0) {
+                Ok(_) => (),
+                err @ Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::NotSupported)) => {
+                    // Remember, that this aamsize is unsupported
+                    self.state
+                        .memory_access_config
+                        .set_abstract_cmd_aamsize_unsupported(
+                            V::WIDTH,
+                            MemoryAbstractCmdSupport::READ,
+                        );
+                    err?;
+                }
+                Err(e) => return Err(e),
+            }
+
+            let mut results = vec![];
+            self.schedule_read_large_dtm_register::<V, Arg0>(&mut results)?;
+
+            *out = V::read_scheduled_result(self, &mut results.into_iter())?;
+
+            address = address.wrapping_add(V::WIDTH.byte_width() as u64);
+        }
+
+        Ok(())
     }
 
     /// Memory write using system bus
     fn perform_memory_write_sysbus<V: RiscvValue>(
         &mut self,
-        address: u32,
+        address: u64,
         data: &[V],
     ) -> Result<(), RiscvError> {
-        let mut sbcs = Sbcs(0);
-
-        // Set correct access width
-        sbcs.set_sbaccess(V::WIDTH as u32);
-        sbcs.set_sbautoincrement(true);
-
-        self.schedule_write_dm_register(sbcs)?;
-
-        self.schedule_write_dm_register(Sbaddress0(address))?;
-
-        for value in data {
-            self.schedule_write_large_dtm_register::<V, Sbdata>(*value)?;
+        if data.is_empty() {
+            return Ok(());
         }
 
-        // Check that the write was succesful
-        let sbcs = self.read_dm_register::<Sbcs>()?;
+        let start = Instant::now();
+        loop {
+            let mut sbcs = Sbcs(0);
+            // Reset busy error flag;
+            sbcs.set_sbbusyerror(true);
+            // `sberror` is sticky and blocks all accesses until it is cleared.
+            sbcs.set_sberror(0b111);
+            // Set correct access width
+            sbcs.set_sbaccess(V::WIDTH as u32);
+            sbcs.set_sbautoincrement(true);
 
-        if sbcs.sberror() != 0 {
-            Err(RiscvError::SystemBusAccess)
-        } else {
-            Ok(())
+            self.schedule_write_dm_register(sbcs)?;
+
+            if self.state.xlen_64 {
+                self.schedule_write_dm_register(Sbaddress1((address >> 32) as u32))?;
+            }
+            self.schedule_write_dm_register(Sbaddress0(address as u32))?;
+            for value in data {
+                self.schedule_write_large_dtm_register::<V, Sbdata>(*value)?;
+            }
+
+            // Check that the write was successful. The last write can still be in progress, and
+            // the next access clears the error that it reports.
+            let sbcs = self.read_dm_register::<Sbcs>()?;
+            let sbcs = self.wait_for_sysbus_idle(sbcs, Instant::now())?;
+            if sbcs.sberror() != 0 {
+                break Err(RiscvError::SystemBusAccess);
+            }
+            if !sbcs.sbbusyerror() {
+                break Ok(());
+            }
+            tracing::debug!("System bus was busy while writing, repeating write");
+            self.wait_for_sysbus_idle(sbcs, start)?;
+        }
+    }
+
+    /// Wait until `sbbusy` is clear, so that a system bus access can start again.
+    /// Returns the last value of `sbcs`.
+    ///
+    /// Fails if the access that started at `start` takes longer than `RISCV_TIMEOUT`.
+    fn wait_for_sysbus_idle(&mut self, mut sbcs: Sbcs, start: Instant) -> Result<Sbcs, RiscvError> {
+        loop {
+            if start.elapsed() > RISCV_TIMEOUT {
+                tracing::warn!("System bus access timed out, sbcs: {:?}", sbcs);
+                return Err(RiscvError::Timeout);
+            }
+            if !sbcs.sbbusy() {
+                return Ok(sbcs);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            sbcs = self.read_dm_register::<Sbcs>()?;
         }
     }
 
@@ -1081,7 +2507,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
     /// Only writes up to a width of 32 bits are currently supported.
     fn perform_memory_write_progbuf<V: RiscvValue32>(
         &mut self,
-        address: u32,
+        address: u64,
         data: V,
     ) -> Result<(), RiscvError> {
         self.halted_access(|core| {
@@ -1099,8 +2525,8 @@ impl<'state> RiscvCommunicationInterface<'state> {
 
             core.schedule_setup_program_buffer(&[sw_command])?;
 
-            // write address into s0
-            core.abstract_cmd_register_write(&registers::S0, address)?;
+            // Write the target address into S0 with XLEN-correct width.
+            core.write_register_xlen(registers::S0, address)?;
 
             // write data into data 0
             core.schedule_write_dm_register(Data0(data.into()))?;
@@ -1120,35 +2546,222 @@ impl<'state> RiscvCommunicationInterface<'state> {
 
             core.schedule_write_dm_register(command)?;
 
-            let status = core.read_dm_register::<Abstractcs>()?;
-
-            if status.cmderr() != 0 {
-                let error = AbstractCommandErrorKind::parse(status.cmderr() as u8);
-
-                tracing::error!(
-                    "Executing the abstract command for write_{} failed: {:?} ({:x?})",
-                    V::WIDTH.byte_width() * 8,
-                    error,
-                    status,
-                );
-
-                return Err(RiscvError::AbstractCommand(error));
-            }
+            // The restore of s0 and s1 would change the address and the value of a
+            // store that still runs.
+            let write_result = core.wait_for_progbuf();
 
             core.restore_s0(s0)?;
             core.restore_s1(s1)?;
 
-            Ok(())
+            write_result
         })
+    }
+
+    /// Memory write using abstract commands.
+    ///
+    /// `aampostincrement` is not currently supported.
+    fn perform_memory_write_abstract_cmd<V: RiscvValue>(
+        &mut self,
+        address: u64,
+        data: &[V],
+        aamvirtual: bool,
+    ) -> Result<(), RiscvError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+
+        self.check_abstract_cmd_memory_support::<V>(MemoryAbstractCmdSupport::WRITE)?;
+
+        let mut command = AccessMemoryCommand(0);
+        command.set_cmd_type(2);
+        command.set_aamvirtual(aamvirtual);
+        command.set_aamsize(V::WIDTH);
+
+        command.set_write(true);
+
+        let mut address = address;
+        for value in data {
+            self.schedule_write_large_dtm_register::<V, Arg0>(*value)?;
+            if self.state.xlen_64 {
+                self.schedule_write_abstract_cmd_arg1(address)?;
+            } else {
+                self.schedule_write_abstract_cmd_arg1((address as u32) as u64)?;
+            }
+
+            match self.execute_abstract_command(command.0) {
+                Ok(_) => (),
+                err @ Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::NotSupported)) => {
+                    // Remember, that this aamsize is unsupported
+                    self.state
+                        .memory_access_config
+                        .set_abstract_cmd_aamsize_unsupported(
+                            V::WIDTH,
+                            MemoryAbstractCmdSupport::WRITE,
+                        );
+                    err?;
+                }
+                Err(e) => return Err(e),
+            }
+
+            address = address.wrapping_add(V::WIDTH.byte_width() as u64);
+        }
+
+        Ok(())
+    }
+
+    /// The abstract command that transfers DATA0 into S1 and then executes the program buffer.
+    ///
+    /// `abstractauto` repeats the last command, so a write of DATA0 stores one more word.
+    fn write_transfer_command() -> AccessRegisterCommand {
+        let mut command = AccessRegisterCommand(0);
+        command.set_cmd_type(0);
+        command.set_transfer(true);
+        command.set_write(true);
+
+        // registers are 32 bit, so we have size 2 here
+        command.set_aarsize(RiscvBusAccess::A32);
+        command.set_postexec(true);
+
+        command.set_regno((registers::S1).id.0 as u32);
+
+        command
+    }
+
+    /// Prime the autoexec pipeline for a batch memory write.
+    ///
+    /// The program buffer must already contain:
+    ///   `sw/sd s1, 0(s0); addi s0, s0, width`
+    ///
+    /// This function writes `first` to `address`. After this returns successfully:
+    /// - S0 = `address + width`
+    /// - `abstractauto` is enabled, thus a write of DATA0 stores one more word
+    fn autoexec_prime_write_pipeline(
+        &mut self,
+        address: u64,
+        first: u32,
+    ) -> Result<(), RiscvError> {
+        self.write_register_xlen(registers::S0, address)?;
+
+        // Store the first word with an explicit command. `abstractauto` repeats this command.
+        // `execute_abstract_command` waits for the command and it tests the result.
+        self.schedule_write_dm_register(Data0(first))?;
+        self.execute_abstract_command(Self::write_transfer_command().0)?;
+
+        let mut abstractauto = Abstractauto(0);
+        abstractauto.set_autoexecdata(1);
+        self.write_dm_register(abstractauto)?;
+
+        Ok(())
+    }
+
+    /// Write multiple words with one DM transaction for each word.
+    fn write_multiple_autoexec<V: RiscvValue32>(
+        &mut self,
+        address: u64,
+        data: &[V],
+    ) -> Result<(), RiscvError> {
+        let width = V::WIDTH.byte_width() as u64;
+
+        self.autoexec_prime_write_pipeline(address, data[0].into())?;
+
+        // A write of DATA0 that arrives while the debug module is busy makes a `Busy` error
+        // and it does not store the word. The status of the command therefore gets a test
+        // after each group of words, and the group that lost a word runs again.
+        let chunk_size: usize = 256;
+        let mut index = 1;
+
+        while index < data.len() {
+            let chunk_end = core::cmp::min(index + chunk_size, data.len());
+
+            let mut waits = Vec::with_capacity(chunk_end - index);
+            for value in &data[index..chunk_end] {
+                self.schedule_write_dm_register(Data0((*value).into()))?;
+                self.schedule_progbuf_wait(&mut waits)?;
+            }
+            self.check_progbuf_waits(waits)?;
+
+            match self.wait_for_abstract_idle(PROGBUF_TIMEOUT) {
+                Ok(()) => index = chunk_end,
+                Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy)) => {
+                    self.clear_abstract_command_error()?;
+                    self.write_dm_register(Abstractauto(0))?;
+
+                    // S0 shows the number of words that the target stored.
+                    let current_addr = self.read_register_xlen(registers::S0)?;
+                    let written = ((current_addr - address) / width) as usize;
+
+                    tracing::warn!(
+                        "Autoexec Busy during chunk [{}, {}). S0={:#x}, written={}",
+                        index,
+                        chunk_end,
+                        current_addr,
+                        written,
+                    );
+
+                    if written == 0 || written >= data.len() {
+                        return Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy));
+                    }
+
+                    self.autoexec_prime_write_pipeline(
+                        address + written as u64 * width,
+                        data[written].into(),
+                    )?;
+                    index = written + 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        self.write_dm_register(Abstractauto(0))?;
+
+        Ok(())
+    }
+
+    fn write_multiple_no_autoexec<V: RiscvValue32>(
+        &mut self,
+        data: &[V],
+    ) -> Result<(), RiscvError> {
+        let mut waits = Vec::with_capacity(data.len());
+        for value in data {
+            // write data into data 0
+            self.schedule_write_dm_register(Data0((*value).into()))?;
+
+            // Write s0, then execute program buffer
+            self.schedule_write_dm_register(Self::write_transfer_command())?;
+
+            self.schedule_progbuf_wait(&mut waits)?;
+        }
+        self.check_progbuf_waits(waits)?;
+
+        if let Err(error) = self.wait_for_abstract_idle(PROGBUF_TIMEOUT) {
+            tracing::error!(
+                "Executing the abstract command for write_multiple_{} failed: {:?}",
+                V::WIDTH.byte_width() * 8,
+                error,
+            );
+
+            return Err(error);
+        }
+
+        Ok(())
     }
 
     /// Perform multiple memory writes to consecutive locations using the program buffer.
     /// Only writes up to a width of 32 bits are currently supported.
     fn perform_memory_write_multiple_progbuf<V: RiscvValue32>(
         &mut self,
-        address: u32,
+        address: u64,
         data: &[V],
     ) -> Result<(), RiscvError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+
+        if data.len() == 1 {
+            self.perform_memory_write_progbuf(address, data[0])?;
+            return Ok(());
+        }
+
         self.halted_access(|core| {
             let s0 = core.save_s0()?;
             let s1 = core.save_s1()?;
@@ -1161,109 +2774,134 @@ impl<'state> RiscvCommunicationInterface<'state> {
                 assembly::addi(8, 8, V::WIDTH.byte_width() as i16),
             ])?;
 
-            // write address into s0
-            core.abstract_cmd_register_write(&registers::S0, address)?;
+            let use_autoexec = core.state.supports_autoexec && data.len() >= 16;
 
-            for value in data {
-                // write address into data 0
-                core.schedule_write_dm_register(Data0((*value).into()))?;
+            let write_result = core.batched_progbuf_access(|core| {
+                if use_autoexec {
+                    core.write_multiple_autoexec(address, data)
+                } else {
+                    core.write_register_xlen(registers::S0, address)
+                        .and_then(|()| core.write_multiple_no_autoexec(data))
+                }
+            });
 
-                // Write s0, then execute program buffer
-                let mut command = AccessRegisterCommand(0);
-                command.set_cmd_type(0);
-                command.set_transfer(true);
-                command.set_write(true);
-
-                // registers are 32 bit, so we have size 2 here
-                command.set_aarsize(RiscvBusAccess::A32);
-                command.set_postexec(true);
-
-                // register s1
-                command.set_regno((registers::S1).id.0 as u32);
-
-                core.schedule_write_dm_register(command)?;
+            if use_autoexec {
+                let _ = core.write_dm_register(Abstractauto(0));
+                let _ = core.clear_abstract_command_error();
+                core.state.invalidate_progbuf_cache();
             }
 
-            // Errors are sticky, so we can just check at the end if everything worked.
-            let status = core.read_dm_register::<Abstractcs>()?;
+            let _ = core.restore_s0(s0);
+            let _ = core.restore_s1(s1);
 
-            if status.cmderr() != 0 {
-                let error = AbstractCommandErrorKind::parse(status.cmderr() as u8);
-
-                tracing::error!(
-                    "Executing the abstract command for write_multiple_{} failed: {:?} ({:x?})",
-                    V::WIDTH.byte_width() * 8,
-                    error,
-                    status,
-                );
-
-                return Err(RiscvError::AbstractCommand(error));
-            }
-
-            // Restore register s0 and s1
-
-            core.restore_s0(s0)?;
-            core.restore_s1(s1)?;
-
-            Ok(())
+            write_result
         })
     }
 
+    /// Build a postexec-only abstract command (run the program buffer without a
+    /// register transfer) that strict DM implementations accept.
+    ///
+    /// A `postexec=1, transfer=0` command with `aarsize=0` is rejected as
+    /// `NotSupported` (abstractcs.cmderr=2) by some DMs — notably the HiSilicon
+    /// WS63. Set a valid `aarsize` and `regno=x0` explicitly so the program
+    /// buffer can be executed on those implementations.
+    fn postexec_command(&self) -> AccessRegisterCommand {
+        let mut cmd = AccessRegisterCommand(0);
+        cmd.set_cmd_type(0);
+        cmd.set_postexec(true);
+        cmd.set_transfer(false);
+        cmd.set_aarsize(if self.state.xlen_64 {
+            RiscvBusAccess::A64
+        } else {
+            RiscvBusAccess::A32
+        });
+        cmd.set_regno(0x1000); // x0
+        cmd
+    }
+
     pub(crate) fn execute_abstract_command(&mut self, command: u32) -> Result<(), RiscvError> {
-        // ensure that preconditions are fullfileld
+        // ensure that preconditions are fulfilled
         // haltreq      = 0
         // resumereq    = 0
         // ackhavereset = 0
 
-        let mut dmcontrol: Dmcontrol = self.read_dm_register()?;
+        let mut dmcontrol = self.state.current_dmcontrol;
         dmcontrol.set_dmactive(true);
         dmcontrol.set_haltreq(false);
         dmcontrol.set_resumereq(false);
         dmcontrol.set_ackhavereset(false);
         self.schedule_write_dm_register(dmcontrol)?;
 
-        // Clear any previous command errors.
-        let mut abstractcs_clear = Abstractcs(0);
-        abstractcs_clear.set_cmderr(0x7);
+        fn do_execute_abstract_command(
+            core: &mut RiscvCommunicationInterface,
+            command: Command,
+        ) -> Result<(), RiscvError> {
+            // Clear any previous command errors.
+            let mut abstractcs_clear = Abstractcs(0);
+            abstractcs_clear.set_cmderr(0x7);
 
-        self.schedule_write_dm_register(abstractcs_clear)?;
-        self.schedule_write_dm_register(Command(command))?;
+            core.schedule_write_dm_register(abstractcs_clear)?;
+            core.schedule_write_dm_register(command)?;
 
-        let start_time = Instant::now();
+            let start_time = Instant::now();
 
-        // Poll busy flag in abstractcs.
-        let mut abstractcs;
-        loop {
-            abstractcs = self.read_dm_register::<Abstractcs>()?;
+            // Poll busy flag in abstractcs.
+            let mut abstractcs;
+            loop {
+                abstractcs = core.read_dm_register::<Abstractcs>()?;
 
-            if !abstractcs.busy() {
-                break;
+                if !abstractcs.busy() {
+                    break;
+                }
+
+                if start_time.elapsed() > RISCV_TIMEOUT {
+                    return Err(RiscvError::Timeout);
+                }
             }
 
-            if start_time.elapsed() > RISCV_TIMEOUT {
-                return Err(RiscvError::Timeout);
+            tracing::debug!("abstracts: {:?}", abstractcs);
+
+            // Check command result for error.
+            AbstractCommandErrorKind::parse(abstractcs)?;
+
+            Ok(())
+        }
+
+        match do_execute_abstract_command(self, Command(command)) {
+            err @ Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::HaltResume)) => {
+                // Re-query the hardware; cached `is_halted` may be stale after
+                // a self-reboot (e.g. watchdog reset).
+                self.state.is_halted = false;
+                // A debug module that reports the hart as running while it rejects the
+                // command would recurse through `halted_access` without an end, so retry
+                // only once.
+                if !self.state.retrying_abstract_command && !self.core_halted()? {
+                    // This command requires the core to be halted.
+                    // We can do that, so let's try again.
+                    self.state.retrying_abstract_command = true;
+                    let result = self
+                        .halted_access(|core| do_execute_abstract_command(core, Command(command)));
+                    self.state.retrying_abstract_command = false;
+
+                    result
+                } else {
+                    // This command requires the core to be resumed. This is a bit more drastic than
+                    // what we want to do here, so we bubble up the error.
+                    err
+                }
             }
+            other => other,
         }
-
-        tracing::debug!("abstracts: {:?}", abstractcs);
-
-        // Check command result for error.
-        if abstractcs.cmderr() != 0 {
-            return Err(RiscvError::AbstractCommand(
-                AbstractCommandErrorKind::parse(abstractcs.cmderr() as u8),
-            ));
-        }
-
-        Ok(())
     }
 
-    /// Check if a register can be accessed via abstract commands
+    /// Check if a register can be accessed via abstract commands at the given access width
     fn check_abstract_cmd_register_support(
         &self,
         regno: RegisterId,
+        width: RiscvBusAccess,
         rw: CoreRegisterAbstractCmdSupport,
     ) -> bool {
-        if let Some(status) = self.state.abstract_cmd_register_info.get(&regno) {
+        if let Some(status) = self.state.abstract_cmd_register_info.get(&(regno, width)) {
             status.supports(rw)
         } else {
             // If not cached yet, assume the register is accessible
@@ -1272,15 +2910,20 @@ impl<'state> RiscvCommunicationInterface<'state> {
     }
 
     /// Remember, that the given register can not be accessed via abstract commands
+    /// at the given access width.
+    ///
+    /// A debug module may implement one `aarsize` but not another for the same register,
+    /// so a rejected access must not disable the widths that were not tried.
     fn set_abstract_cmd_register_unsupported(
         &mut self,
         regno: RegisterId,
+        width: RiscvBusAccess,
         rw: CoreRegisterAbstractCmdSupport,
     ) {
         let entry = self
             .state
             .abstract_cmd_register_info
-            .entry(regno)
+            .entry((regno, width))
             .or_insert(CoreRegisterAbstractCmdSupport::BOTH);
 
         entry.unset(rw);
@@ -1294,7 +2937,11 @@ impl<'state> RiscvCommunicationInterface<'state> {
         let regno = regno.into();
 
         // Check if the register was already tried via abstract cmd
-        if !self.check_abstract_cmd_register_support(regno, CoreRegisterAbstractCmdSupport::READ) {
+        if !self.check_abstract_cmd_register_support(
+            regno,
+            RiscvBusAccess::A32,
+            CoreRegisterAbstractCmdSupport::READ,
+        ) {
             return Err(RiscvError::AbstractCommand(
                 AbstractCommandErrorKind::NotSupported,
             ));
@@ -1314,6 +2961,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
                 // Remember, that this register is unsupported
                 self.set_abstract_cmd_register_unsupported(
                     regno,
+                    RiscvBusAccess::A32,
                     CoreRegisterAbstractCmdSupport::READ,
                 );
                 err?;
@@ -1334,7 +2982,11 @@ impl<'state> RiscvCommunicationInterface<'state> {
         let regno = regno.into();
 
         // Check if the register was already tried via abstract cmd
-        if !self.check_abstract_cmd_register_support(regno, CoreRegisterAbstractCmdSupport::WRITE) {
+        if !self.check_abstract_cmd_register_support(
+            regno,
+            V::WIDTH,
+            CoreRegisterAbstractCmdSupport::WRITE,
+        ) {
             return Err(RiscvError::AbstractCommand(
                 AbstractCommandErrorKind::NotSupported,
             ));
@@ -1357,6 +3009,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
                 // Remember, that this register is unsupported
                 self.set_abstract_cmd_register_unsupported(
                     regno,
+                    V::WIDTH,
                     CoreRegisterAbstractCmdSupport::WRITE,
                 );
                 err
@@ -1365,79 +3018,111 @@ impl<'state> RiscvCommunicationInterface<'state> {
         }
     }
 
-    /// Read the CSR `progbuf` register.
-    pub fn read_csr_progbuf(&mut self, address: u16) -> Result<u32, RiscvError> {
+    /// Read a CSR value via the program buffer (fallback when abstract commands are unsupported).
+    ///
+    /// Executes `csrr s0, addr` in the program buffer, then reads back S0. Width is selected
+    /// automatically based on the XLEN mode of the interface.
+    pub fn read_csr_progbuf(&mut self, address: u16) -> Result<u64, RiscvError> {
         self.halted_access(|core| {
-            tracing::debug!("Reading CSR {:#04x}", address);
-
             // Validate that the CSR address is valid
             if address > RISCV_MAX_CSR_ADDR {
                 return Err(RiscvError::UnsupportedCsrAddress(address));
             }
-
-            let s0 = core.save_s0()?;
-
-            // Read csr value into register 8 (s0)
+            // Read CSR value into register 8 (s0)
             let csrr_cmd = assembly::csrr(8, address);
-
             core.schedule_setup_program_buffer(&[csrr_cmd])?;
-
-            // command: postexec
-            let mut postexec_cmd = AccessRegisterCommand(0);
-            postexec_cmd.set_postexec(true);
-
-            core.execute_abstract_command(postexec_cmd.0)?;
-
-            // read the s0 value
-            let reg_value = core.abstract_cmd_register_read(&registers::S0)?;
-
-            // restore original value in s0
-            core.restore_s0(s0)?;
-
-            Ok(reg_value)
+            let postexec_cmd = core.postexec_command();
+            core.run_with_s0_saved(|c| {
+                c.execute_abstract_command(postexec_cmd.0)?;
+                c.read_register_xlen(registers::S0)
+            })
         })
     }
 
-    /// Write the CSR `progbuf` register.
-    pub fn write_csr_progbuf(&mut self, address: u16, value: u32) -> Result<(), RiscvError> {
-        self.halted_access(|core| {
-            tracing::debug!("Writing CSR {:#04x}={}", address, value);
+    /// Read a CSR via the program buffer, forcing 64-bit abstract-command width.
+    ///
+    /// Unlike [`Self::read_csr_progbuf`], which uses the XLEN mode that has already been
+    /// detected, this method temporarily sets `xlen_64 = true` so that S0 is saved and
+    /// read back with 64-bit abstract commands.  This is necessary when reading CSRs
+    /// (such as MISA) before XLEN has been determined, e.g. in a vendor `on_connect`
+    /// sequence.
+    ///
+    /// On RV32 targets the underlying 64-bit abstract command will fail with
+    /// [`AbstractCommandErrorKind::NotSupported`], which is propagated as an error so that
+    /// callers can handle RV32/RV64 detection gracefully.
+    pub(crate) fn read_csr_progbuf_64(&mut self, address: u16) -> Result<u64, RiscvError> {
+        let saved_xlen = self.state.xlen_64;
+        self.state.xlen_64 = true;
+        let result = self.read_csr_progbuf(address);
+        self.state.xlen_64 = saved_xlen;
+        result
+    }
 
-            // Validate that the CSR address is valid
+    /// Write a CSR value via the program buffer (fallback when abstract commands are unsupported).
+    ///
+    /// Writes `value` into S0 then executes `csrw addr, s0` in the program buffer. Width is
+    /// selected automatically based on the XLEN mode of the interface.
+    pub fn write_csr_progbuf(&mut self, address: u16, value: u64) -> Result<(), RiscvError> {
+        self.halted_access(|core| {
             if address > RISCV_MAX_CSR_ADDR {
                 return Err(RiscvError::UnsupportedCsrAddress(address));
             }
-
-            // Backup register s0
-            let s0 = core.save_s0()?;
-
-            // Write value into s0
-            core.abstract_cmd_register_write(&registers::S0, value)?;
-
-            // Built the CSRW command to write into the program buffer
             let csrw_cmd = assembly::csrw(address, 8);
             core.schedule_setup_program_buffer(&[csrw_cmd])?;
-
-            // command: postexec
-            let mut postexec_cmd = AccessRegisterCommand(0);
-            postexec_cmd.set_postexec(true);
-
-            core.execute_abstract_command(postexec_cmd.0)?;
-
-            // command: transfer, regno = 0x1008
-            // restore original value in s0
-            core.restore_s0(s0)?;
-
-            Ok(())
+            let postexec_cmd = core.postexec_command();
+            core.run_with_s0_saved(|c| {
+                c.write_register_xlen(registers::S0, value)?;
+                c.execute_abstract_command(postexec_cmd.0)
+            })
         })
     }
 
-    fn read_word<V: RiscvValue32>(&mut self, address: u32) -> Result<V, crate::Error> {
-        let result = match self.state.memory_access_method(V::WIDTH) {
+    /// Runs a cache maintenance operation of the target, if it has one.
+    fn sync_caches(
+        &mut self,
+        range: Range<u64>,
+        operation: impl FnOnce(&Arc<dyn CacheSync>, &mut Self, Range<u64>) -> Result<(), crate::Error>,
+    ) -> Result<(), crate::Error> {
+        if self.state.syncing_caches {
+            return Ok(());
+        }
+        let Some(cache_sync) = self.state.memory_access_config.cache_sync.clone() else {
+            return Ok(());
+        };
+
+        self.state.syncing_caches = true;
+        let result = operation(&cache_sync, self, range);
+        self.state.syncing_caches = false;
+
+        result
+    }
+
+    fn writeback_caches(&mut self, range: Range<u64>) -> Result<(), crate::Error> {
+        self.sync_caches(range, |cache_sync, interface, range| {
+            cache_sync.writeback(interface, range)
+        })
+    }
+
+    fn invalidate_caches(&mut self, range: Range<u64>) -> Result<(), crate::Error> {
+        self.sync_caches(range, |cache_sync, interface, range| {
+            cache_sync.invalidate(interface, range)
+        })
+    }
+
+    fn read_word<V: RiscvValue32>(&mut self, address: u64) -> Result<V, crate::Error> {
+        check_alignment::<V>(address)?;
+        if !self.state.xlen_64 {
+            valid_32bit_address(address)?;
+        }
+        let result = match self.state.memory_access_method(V::WIDTH, address) {
             MemoryAccessMethod::ProgramBuffer => self.perform_memory_read_progbuf(address)?,
-            MemoryAccessMethod::SystemBus => self.perform_memory_read_sysbus(address)?,
+            MemoryAccessMethod::SystemBus => {
+                self.writeback_caches(address..address + V::WIDTH.byte_width() as u64)?;
+
+                self.perform_memory_read_sysbus(address)?
+            }
             MemoryAccessMethod::AbstractCommand => {
-                unimplemented!("Memory access using abstract commands is not implemted")
+                self.perform_memory_read_abstract_cmd(address, false)?
             }
         };
 
@@ -1446,34 +3131,59 @@ impl<'state> RiscvCommunicationInterface<'state> {
 
     fn read_multiple<V: RiscvValue32>(
         &mut self,
-        address: u32,
+        address: u64,
         data: &mut [V],
     ) -> Result<(), crate::Error> {
-        tracing::debug!("read_32 from {:#08x}", address);
+        check_alignment::<V>(address)?;
+        if !self.state.xlen_64 {
+            valid_32bit_address(address)?;
+        }
+        let address_range = address..(address + (data.len() * V::WIDTH.byte_width()) as u64);
+        let access_method = self
+            .state
+            .memory_range_access_method(V::WIDTH, address_range.clone());
+        tracing::debug!(
+            "read_multiple({:?}) from {:#08x} using {:?}",
+            V::WIDTH,
+            address,
+            access_method
+        );
 
-        match self.state.memory_access_method(RiscvBusAccess::A32) {
+        match access_method {
             MemoryAccessMethod::ProgramBuffer => {
                 self.perform_memory_read_multiple_progbuf(address, data)?;
             }
             MemoryAccessMethod::SystemBus => {
+                self.writeback_caches(address_range)?;
+
                 self.perform_memory_read_multiple_sysbus(address, data)?;
             }
             MemoryAccessMethod::AbstractCommand => {
-                unimplemented!("Memory access using abstract commands is not implemted")
+                self.perform_memory_read_multiple_abstract_cmd(address, data, false)?;
             }
         };
 
         Ok(())
     }
 
-    fn write_word<V: RiscvValue32>(&mut self, address: u32, data: V) -> Result<(), crate::Error> {
-        match self.state.memory_access_method(V::WIDTH) {
+    fn write_word<V: RiscvValue32>(&mut self, address: u64, data: V) -> Result<(), crate::Error> {
+        check_alignment::<V>(address)?;
+        if !self.state.xlen_64 {
+            valid_32bit_address(address)?;
+        }
+        match self.state.memory_access_method(V::WIDTH, address) {
             MemoryAccessMethod::ProgramBuffer => {
                 self.perform_memory_write_progbuf(address, data)?
             }
-            MemoryAccessMethod::SystemBus => self.perform_memory_write_sysbus(address, &[data])?,
+            MemoryAccessMethod::SystemBus => {
+                let range = address..address + V::WIDTH.byte_width() as u64;
+
+                self.writeback_caches(range.clone())?;
+                self.perform_memory_write_sysbus(address, &[data])?;
+                self.invalidate_caches(range)?;
+            }
             MemoryAccessMethod::AbstractCommand => {
-                unimplemented!("Memory access using abstract commands is not implemted")
+                self.perform_memory_write_abstract_cmd(address, &[data], false)?
             }
         };
 
@@ -1482,24 +3192,32 @@ impl<'state> RiscvCommunicationInterface<'state> {
 
     fn write_multiple<V: RiscvValue32>(
         &mut self,
-        address: u32,
+        address: u64,
         data: &[V],
     ) -> Result<(), crate::Error> {
-        match self.state.memory_access_method(V::WIDTH) {
-            MemoryAccessMethod::SystemBus => self.perform_memory_write_sysbus(address, data)?,
+        check_alignment::<V>(address)?;
+        if !self.state.xlen_64 {
+            valid_32bit_address(address)?;
+        }
+        let address_range = address..(address + (data.len() * V::WIDTH.byte_width()) as u64);
+        let access_method = self
+            .state
+            .memory_range_access_method(V::WIDTH, address_range.clone());
+        match access_method {
+            MemoryAccessMethod::SystemBus => {
+                self.writeback_caches(address_range.clone())?;
+                self.perform_memory_write_sysbus(address, data)?;
+                self.invalidate_caches(address_range)?;
+            }
             MemoryAccessMethod::ProgramBuffer => {
                 self.perform_memory_write_multiple_progbuf(address, data)?
             }
             MemoryAccessMethod::AbstractCommand => {
-                unimplemented!("Memory access using abstract commands is not implemted")
+                self.perform_memory_write_abstract_cmd(address, data, false)?
             }
         }
 
         Ok(())
-    }
-
-    pub(crate) fn execute(&mut self) -> Result<(), RiscvError> {
-        self.dtm.execute()
     }
 
     pub(crate) fn schedule_write_dm_register<R: MemoryMappedRegister<u32>>(
@@ -1526,13 +3244,14 @@ impl<'state> RiscvCommunicationInterface<'state> {
         &mut self,
         address: u64,
         value: u32,
-    ) -> Result<Option<DeferredResultIndex>, RiscvError> {
+    ) -> Result<Option<Handle<CommandResult>>, RiscvError> {
+        self.cache_write(address, value);
         self.dtm.schedule_write(address, value)
     }
 
     pub(super) fn schedule_read_dm_register<R: MemoryMappedRegister<u32>>(
         &mut self,
-    ) -> Result<DeferredResultIndex, RiscvError> {
+    ) -> Result<Handle<CommandResult>, RiscvError> {
         tracing::debug!(
             "Reading DM register '{}' at {:#010x}",
             R::NAME,
@@ -1548,23 +3267,26 @@ impl<'state> RiscvCommunicationInterface<'state> {
     fn schedule_read_dm_register_untyped(
         &mut self,
         address: u64,
-    ) -> Result<DeferredResultIndex, RiscvError> {
+    ) -> Result<Handle<CommandResult>, RiscvError> {
         // Prepare the read by sending a read request with the register address
         self.dtm.schedule_read(address)
     }
 
-    fn schedule_read_large_dtm_register<V, R>(&mut self) -> Result<DeferredResultIndex, RiscvError>
+    fn schedule_read_large_dtm_register<V, R>(
+        &mut self,
+        results: &mut Vec<Handle<CommandResult>>,
+    ) -> Result<(), RiscvError>
     where
         V: RiscvValue,
         R: LargeRegister,
     {
-        V::schedule_read_from_register::<R>(self)
+        V::schedule_read_from_register::<R>(self, results)
     }
 
     fn schedule_write_large_dtm_register<V, R>(
         &mut self,
         value: V,
-    ) -> Result<Option<DeferredResultIndex>, RiscvError>
+    ) -> Result<Option<Handle<CommandResult>>, RiscvError>
     where
         V: RiscvValue,
         R: LargeRegister,
@@ -1588,31 +3310,51 @@ impl<'state> RiscvCommunicationInterface<'state> {
         }
     }
 
-    // Resume the core.
-    pub(crate) fn resume_core(&mut self) -> Result<(), RiscvError> {
+    /// Resume the core.
+    pub fn resume_core(&mut self) -> Result<(), RiscvError> {
+        self.state.is_halted = false; // `false` will re-query the DM, so it's safe to write
+
         // set resume request.
-        let mut dmcontrol: Dmcontrol = self.read_dm_register()?;
+        let mut dmcontrol = self.state.current_dmcontrol;
         dmcontrol.set_dmactive(true);
         dmcontrol.set_resumereq(true);
-        self.write_dm_register(dmcontrol)?;
+        self.schedule_write_dm_register(dmcontrol)?;
 
-        // check if request has been acknowleged.
-        let status: Dmstatus = self.read_dm_register()?;
-        if !status.allresumeack() {
-            return Err(RiscvError::RequestNotAcknowledged);
-        }
+        // check if request has been acknowledge.
+        let status_idx = self.schedule_read_dm_register::<Dmstatus>()?;
 
         // clear resume request.
         dmcontrol.set_resumereq(false);
         self.write_dm_register(dmcontrol)?;
 
-        Ok(())
+        let status = Dmstatus(self.dtm.read_deferred_result(status_idx)?.into_u32());
+        if status.allresumeack() || status.allrunning() {
+            return Ok(());
+        }
+        self.wait_for_resume_ack(Duration::from_millis(50))
     }
 
-    pub(crate) fn reset_hart_and_halt(&mut self, timeout: Duration) -> Result<(), RiscvError> {
+    /// Some cores (WCH Qingke) update dmstatus only after a brief delay; poll
+    /// for the ack bit or for the hart actually running.
+    fn wait_for_resume_ack(&mut self, timeout: Duration) -> Result<(), RiscvError> {
+        let start = Instant::now();
+        loop {
+            let dmstatus: Dmstatus = self.read_dm_register()?;
+            if dmstatus.allresumeack() || dmstatus.allrunning() {
+                return Ok(());
+            }
+            if start.elapsed() >= timeout {
+                return Err(RiscvError::RequestNotAcknowledged);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Perform a reset of all harts on the target and halt them at the first instruction.
+    pub fn reset_hart_and_halt(&mut self, timeout: Duration) -> Result<(), RiscvError> {
         tracing::debug!("Resetting core, setting hartreset bit");
 
-        let mut dmcontrol: Dmcontrol = self.read_dm_register()?;
+        let mut dmcontrol = self.state.current_dmcontrol;
         dmcontrol.set_dmactive(true);
         dmcontrol.set_hartreset(true);
         dmcontrol.set_haltreq(true);
@@ -1625,8 +3367,9 @@ impl<'state> RiscvCommunicationInterface<'state> {
         if readback.hartreset() {
             tracing::debug!("Clearing hartreset bit");
             // Reset is performed by setting the bit high, and then low again
-            let mut dmcontrol = readback;
+            dmcontrol = readback;
             dmcontrol.set_dmactive(true);
+            dmcontrol.set_haltreq(true);
             dmcontrol.set_hartreset(false);
 
             self.write_dm_register(dmcontrol)?;
@@ -1654,6 +3397,17 @@ impl<'state> RiscvCommunicationInterface<'state> {
             // check that cores have reset
             let readback: Dmstatus = self.read_dm_register()?;
 
+            // Spec 1.0: poll ndmresetpending until the system finishes resetting.
+            if self.state.debug_version == DebugModuleVersion::Version1_0
+                && readback.ndmresetpending()
+            {
+                if start.elapsed() > timeout {
+                    return Err(RiscvError::RequestNotAcknowledged);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+
             if readback.allhavereset() && readback.allhalted() {
                 break;
             }
@@ -1661,6 +3415,11 @@ impl<'state> RiscvCommunicationInterface<'state> {
             if start.elapsed() > timeout {
                 return Err(RiscvError::RequestNotAcknowledged);
             }
+
+            // Request the halt again. `dmcontrol` must no longer assert a reset here, or the
+            // hart returns to reset on every iteration and never reports itself as halted.
+            self.write_dm_register(dmcontrol)?;
+            std::thread::sleep(Duration::from_millis(1));
         }
 
         // clear the reset request
@@ -1672,25 +3431,86 @@ impl<'state> RiscvCommunicationInterface<'state> {
         self.write_dm_register(dmcontrol)?;
 
         // Reenable halt on breakpoint because this gets disabled if we reset the core
-        self.debug_on_sw_breakpoint(true)?; // TODO: only restore if enabled before?
+        self.debug_on_sw_breakpoint(true)?;
 
         Ok(())
     }
 
-    pub(crate) fn debug_on_sw_breakpoint(&mut self, enabled: bool) -> Result<(), RiscvError> {
-        let mut dcsr = Dcsr(self.read_csr(0x7b0)?);
+    fn debug_on_sw_breakpoint(&mut self, enabled: bool) -> Result<(), RiscvError> {
+        let raw = self.read_csr(0x7b0)?;
+        let mut dcsr = Dcsr(raw as u32);
+        tracing::debug!(
+            "debug_on_sw_breakpoint({}): DCSR before = {:#010x}",
+            enabled,
+            raw
+        );
 
         dcsr.set_ebreakm(enabled);
         dcsr.set_ebreaks(enabled);
         dcsr.set_ebreaku(enabled);
 
-        match self.abstract_cmd_register_write(0x7b0, dcsr.0) {
-            Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::NotSupported)) => {
-                tracing::debug!("Could not write core register {:#x} with abstract command, falling back to program buffer", 0x7b0);
-                self.write_csr_progbuf(0x7b0, dcsr.0)
-            }
-            other => other,
+        tracing::debug!(
+            "debug_on_sw_breakpoint({}): DCSR to write = {:#010x}",
+            enabled,
+            dcsr.0
+        );
+
+        self.write_csr(0x7b0, u64::from(dcsr.0))?;
+        let hart = self.state.last_selected_hart;
+        if enabled {
+            self.state.sw_breakpoint_debug_enabled.insert(hart);
+        } else {
+            self.state.sw_breakpoint_debug_enabled.remove(&hart);
         }
+        Ok(())
+    }
+
+    /// Enable halt-on-`ebreak` for the selected hart if it is not enabled yet.
+    ///
+    /// `dcsr` is per-hart. A shared flag would skip this on a second hart after
+    /// the first hart was configured. A running hart is halted, configured, and
+    /// resumed. A hart that is already halted is left halted.
+    pub(crate) fn ensure_debug_on_sw_breakpoint(&mut self) -> Result<(), RiscvError> {
+        if self
+            .state
+            .sw_breakpoint_debug_enabled
+            .contains(&self.state.last_selected_hart)
+        {
+            return Ok(());
+        }
+
+        self.state.is_halted = false;
+        let was_running = self.halt_with_previous(Duration::from_millis(100))?;
+        self.debug_on_sw_breakpoint(true)?;
+        if was_running {
+            self.resume_core()?;
+        }
+
+        Ok(())
+    }
+
+    /// Returns a mutable reference to the memory access configuration.
+    pub fn memory_access_config(&mut self) -> &mut MemoryAccessConfig {
+        &mut self.state.memory_access_config
+    }
+
+    /// Clear the abstractauto register to disable any auto-execution,
+    /// clear cmderr, and invalidate the progbuf cache.
+    ///
+    /// This should be called during session setup to prevent stale autoexec
+    /// state from a previous crashed session from interfering.
+    pub fn clear_abstractauto(&mut self) {
+        if let Err(e) = self.write_dm_register(Abstractauto(0)) {
+            tracing::debug!("Failed to clear abstractauto: {:?}", e);
+        }
+        // Clear any cmderr that may have been caused by stale autoexec.
+        let mut abstractcs_clear = Abstractcs(0);
+        abstractcs_clear.set_cmderr(0x7);
+        if let Err(e) = self.write_dm_register(abstractcs_clear) {
+            tracing::debug!("Failed to clear abstractcs cmderr: {:?}", e);
+        }
+        // Invalidate the progbuf cache so the next operation fully rewrites it.
+        self.state.invalidate_progbuf_cache();
     }
 }
 
@@ -1747,14 +3567,20 @@ pub(crate) trait RiscvValue: std::fmt::Debug + Copy + Sized {
 
     fn schedule_read_from_register<R>(
         interface: &mut RiscvCommunicationInterface,
-    ) -> Result<DeferredResultIndex, RiscvError>
+        results: &mut Vec<Handle<CommandResult>>,
+    ) -> Result<(), RiscvError>
     where
         R: LargeRegister;
+
+    fn read_scheduled_result(
+        interface: &mut RiscvCommunicationInterface,
+        results: &mut impl Iterator<Item = Handle<CommandResult>>,
+    ) -> Result<Self, RiscvError>;
 
     fn schedule_write_to_register<R>(
         interface: &mut RiscvCommunicationInterface,
         value: Self,
-    ) -> Result<Option<DeferredResultIndex>, RiscvError>
+    ) -> Result<Option<Handle<CommandResult>>, RiscvError>
     where
         R: LargeRegister;
 }
@@ -1764,17 +3590,32 @@ impl RiscvValue for u8 {
 
     fn schedule_read_from_register<R>(
         interface: &mut RiscvCommunicationInterface,
-    ) -> Result<DeferredResultIndex, RiscvError>
+        results: &mut Vec<Handle<CommandResult>>,
+    ) -> Result<(), RiscvError>
     where
         R: LargeRegister,
     {
-        interface.schedule_read_dm_register_untyped(R::R0_ADDRESS as u64)
+        results.push(interface.schedule_read_dm_register_untyped(R::R0_ADDRESS as u64)?);
+        Ok(())
+    }
+
+    fn read_scheduled_result(
+        interface: &mut RiscvCommunicationInterface,
+        results: &mut impl Iterator<Item = Handle<CommandResult>>,
+    ) -> Result<Self, RiscvError> {
+        let result = interface.dtm.read_deferred_result(
+            results
+                .next()
+                .ok_or(RiscvError::BatchedResultNotAvailable)?,
+        )?;
+
+        Ok(result.into_u32() as u8)
     }
 
     fn schedule_write_to_register<R>(
         interface: &mut RiscvCommunicationInterface,
         value: Self,
-    ) -> Result<Option<DeferredResultIndex>, RiscvError>
+    ) -> Result<Option<Handle<CommandResult>>, RiscvError>
     where
         R: LargeRegister,
     {
@@ -1787,17 +3628,32 @@ impl RiscvValue for u16 {
 
     fn schedule_read_from_register<R>(
         interface: &mut RiscvCommunicationInterface,
-    ) -> Result<DeferredResultIndex, RiscvError>
+        results: &mut Vec<Handle<CommandResult>>,
+    ) -> Result<(), RiscvError>
     where
         R: LargeRegister,
     {
-        interface.schedule_read_dm_register_untyped(R::R0_ADDRESS as u64)
+        results.push(interface.schedule_read_dm_register_untyped(R::R0_ADDRESS as u64)?);
+        Ok(())
+    }
+
+    fn read_scheduled_result(
+        interface: &mut RiscvCommunicationInterface,
+        results: &mut impl Iterator<Item = Handle<CommandResult>>,
+    ) -> Result<Self, RiscvError> {
+        let result = interface.dtm.read_deferred_result(
+            results
+                .next()
+                .ok_or(RiscvError::BatchedResultNotAvailable)?,
+        )?;
+
+        Ok(result.into_u32() as u16)
     }
 
     fn schedule_write_to_register<R>(
         interface: &mut RiscvCommunicationInterface,
         value: Self,
-    ) -> Result<Option<DeferredResultIndex>, RiscvError>
+    ) -> Result<Option<Handle<CommandResult>>, RiscvError>
     where
         R: LargeRegister,
     {
@@ -1810,16 +3666,32 @@ impl RiscvValue for u32 {
 
     fn schedule_read_from_register<R>(
         interface: &mut RiscvCommunicationInterface,
-    ) -> Result<DeferredResultIndex, RiscvError>
+        results: &mut Vec<Handle<CommandResult>>,
+    ) -> Result<(), RiscvError>
     where
         R: LargeRegister,
     {
-        interface.schedule_read_dm_register_untyped(R::R0_ADDRESS as u64)
+        results.push(interface.schedule_read_dm_register_untyped(R::R0_ADDRESS as u64)?);
+        Ok(())
     }
+
+    fn read_scheduled_result(
+        interface: &mut RiscvCommunicationInterface,
+        results: &mut impl Iterator<Item = Handle<CommandResult>>,
+    ) -> Result<Self, RiscvError> {
+        let result = interface.dtm.read_deferred_result(
+            results
+                .next()
+                .ok_or(RiscvError::BatchedResultNotAvailable)?,
+        )?;
+
+        Ok(result.into_u32())
+    }
+
     fn schedule_write_to_register<R>(
         interface: &mut RiscvCommunicationInterface,
         value: Self,
-    ) -> Result<Option<DeferredResultIndex>, RiscvError>
+    ) -> Result<Option<Handle<CommandResult>>, RiscvError>
     where
         R: LargeRegister,
     {
@@ -1832,25 +3704,45 @@ impl RiscvValue for u64 {
 
     fn schedule_read_from_register<R>(
         interface: &mut RiscvCommunicationInterface,
-    ) -> Result<DeferredResultIndex, RiscvError>
+        results: &mut Vec<Handle<CommandResult>>,
+    ) -> Result<(), RiscvError>
     where
         R: LargeRegister,
     {
-        interface.schedule_read_dm_register_untyped(R::R1_ADDRESS as u64)?;
-        interface.schedule_read_dm_register_untyped(R::R0_ADDRESS as u64)
+        results.push(interface.schedule_read_dm_register_untyped(R::R1_ADDRESS as u64)?);
+        results.push(interface.schedule_read_dm_register_untyped(R::R0_ADDRESS as u64)?);
+        Ok(())
+    }
+
+    fn read_scheduled_result(
+        interface: &mut RiscvCommunicationInterface,
+        results: &mut impl Iterator<Item = Handle<CommandResult>>,
+    ) -> Result<Self, RiscvError> {
+        let r1 = interface.dtm.read_deferred_result(
+            results
+                .next()
+                .ok_or(RiscvError::BatchedResultNotAvailable)?,
+        )?;
+        let r0 = interface.dtm.read_deferred_result(
+            results
+                .next()
+                .ok_or(RiscvError::BatchedResultNotAvailable)?,
+        )?;
+
+        Ok(((r1.into_u32() as u64) << 32) | (r0.into_u32() as u64))
     }
 
     fn schedule_write_to_register<R>(
         interface: &mut RiscvCommunicationInterface,
         value: Self,
-    ) -> Result<Option<DeferredResultIndex>, RiscvError>
+    ) -> Result<Option<Handle<CommandResult>>, RiscvError>
     where
         R: LargeRegister,
     {
         let upper_bits = (value >> 32) as u32;
         let lower_bits = (value & 0xffff_ffff) as u32;
 
-        // R0 has to be written last, side effects are triggerd by writes from
+        // R0 has to be written last, side effects are triggered by writes from
         // this register.
 
         interface.schedule_write_dm_register_untyped(R::R1_ADDRESS as u64, upper_bits)?;
@@ -1863,20 +3755,53 @@ impl RiscvValue for u128 {
 
     fn schedule_read_from_register<R>(
         interface: &mut RiscvCommunicationInterface,
-    ) -> Result<DeferredResultIndex, RiscvError>
+        results: &mut Vec<Handle<CommandResult>>,
+    ) -> Result<(), RiscvError>
     where
         R: LargeRegister,
     {
-        interface.schedule_read_dm_register_untyped(R::R3_ADDRESS as u64)?;
-        interface.schedule_read_dm_register_untyped(R::R2_ADDRESS as u64)?;
-        interface.schedule_read_dm_register_untyped(R::R1_ADDRESS as u64)?;
-        interface.schedule_read_dm_register_untyped(R::R0_ADDRESS as u64)
+        results.push(interface.schedule_read_dm_register_untyped(R::R3_ADDRESS as u64)?);
+        results.push(interface.schedule_read_dm_register_untyped(R::R2_ADDRESS as u64)?);
+        results.push(interface.schedule_read_dm_register_untyped(R::R1_ADDRESS as u64)?);
+        results.push(interface.schedule_read_dm_register_untyped(R::R0_ADDRESS as u64)?);
+        Ok(())
+    }
+
+    fn read_scheduled_result(
+        interface: &mut RiscvCommunicationInterface,
+        results: &mut impl Iterator<Item = Handle<CommandResult>>,
+    ) -> Result<Self, RiscvError> {
+        let r3 = interface.dtm.read_deferred_result(
+            results
+                .next()
+                .ok_or(RiscvError::BatchedResultNotAvailable)?,
+        )?;
+        let r2 = interface.dtm.read_deferred_result(
+            results
+                .next()
+                .ok_or(RiscvError::BatchedResultNotAvailable)?,
+        )?;
+        let r1 = interface.dtm.read_deferred_result(
+            results
+                .next()
+                .ok_or(RiscvError::BatchedResultNotAvailable)?,
+        )?;
+        let r0 = interface.dtm.read_deferred_result(
+            results
+                .next()
+                .ok_or(RiscvError::BatchedResultNotAvailable)?,
+        )?;
+
+        Ok(((r3.into_u32() as u128) << 96)
+            | ((r2.into_u32() as u128) << 64)
+            | ((r1.into_u32() as u128) << 32)
+            | (r0.into_u32() as u128))
     }
 
     fn schedule_write_to_register<R>(
         interface: &mut RiscvCommunicationInterface,
         value: Self,
-    ) -> Result<Option<DeferredResultIndex>, RiscvError>
+    ) -> Result<Option<Handle<CommandResult>>, RiscvError>
     where
         R: LargeRegister,
     {
@@ -1885,7 +3810,7 @@ impl RiscvValue for u128 {
         let bits_1 = (value >> 32) as u32;
         let bits_0 = (value & 0xffff_ffff) as u32;
 
-        // R0 has to be written last, side effects are triggerd by writes from
+        // R0 has to be written last, side effects are triggered by writes from
         // this register.
 
         interface.schedule_write_dm_register_untyped(R::R3_ADDRESS as u64, bits_3)?;
@@ -1895,13 +3820,24 @@ impl RiscvValue for u128 {
     }
 }
 
+/// Fails if `address` is not a multiple of the size of `V`, as [`MemoryInterface`] requires. The
+/// debug module would otherwise access the aligned word below `address` without an error.
+fn check_alignment<V>(address: u64) -> Result<(), crate::Error> {
+    let alignment = std::mem::size_of::<V>();
+    if address.is_multiple_of(alignment as u64) {
+        Ok(())
+    } else {
+        Err(MemoryNotAlignedError { address, alignment }.into())
+    }
+}
+
 impl MemoryInterface for RiscvCommunicationInterface<'_> {
     fn supports_native_64bit_access(&mut self) -> bool {
-        false
+        self.state.xlen_64
     }
 
     fn read_word_64(&mut self, address: u64) -> Result<u64, crate::error::Error> {
-        let address = valid_32bit_address(address)?;
+        check_alignment::<u64>(address)?;
         let mut ret = self.read_word::<u32>(address)? as u64;
         ret |= (self.read_word::<u32>(address + 4)? as u64) << 32;
 
@@ -1909,116 +3845,87 @@ impl MemoryInterface for RiscvCommunicationInterface<'_> {
     }
 
     fn read_word_32(&mut self, address: u64) -> Result<u32, crate::Error> {
-        let address = valid_32bit_address(address)?;
         tracing::debug!("read_word_32 from {:#08x}", address);
         self.read_word(address)
     }
 
     fn read_word_16(&mut self, address: u64) -> Result<u16, crate::Error> {
-        let address = valid_32bit_address(address)?;
         tracing::debug!("read_word_16 from {:#08x}", address);
         self.read_word(address)
     }
 
     fn read_word_8(&mut self, address: u64) -> Result<u8, crate::Error> {
-        let address = valid_32bit_address(address)?;
         tracing::debug!("read_word_8 from {:#08x}", address);
         self.read_word(address)
     }
 
     fn read_64(&mut self, address: u64, data: &mut [u64]) -> Result<(), crate::error::Error> {
-        let address = valid_32bit_address(address)?;
+        check_alignment::<u64>(address)?;
         tracing::debug!("read_64 from {:#08x}", address);
 
         for (i, d) in data.iter_mut().enumerate() {
-            *d = self.read_word_64((address + (i as u32 * 8)).into())?;
+            *d = self.read_word_64(address + i as u64 * 8)?;
         }
 
         Ok(())
     }
 
     fn read_32(&mut self, address: u64, data: &mut [u32]) -> Result<(), crate::Error> {
-        let address = valid_32bit_address(address)?;
         tracing::debug!("read_32 from {:#08x}", address);
         self.read_multiple(address, data)
     }
 
     fn read_16(&mut self, address: u64, data: &mut [u16]) -> Result<(), crate::Error> {
-        let address = valid_32bit_address(address)?;
         tracing::debug!("read_16 from {:#08x}", address);
         self.read_multiple(address, data)
     }
 
     fn read_8(&mut self, address: u64, data: &mut [u8]) -> Result<(), crate::Error> {
-        let address = valid_32bit_address(address)?;
         tracing::debug!("read_8 from {:#08x}", address);
-
-        self.read_multiple(address, data)
-    }
-
-    fn read(&mut self, address: u64, data: &mut [u8]) -> Result<(), crate::Error> {
-        let address = valid_32bit_address(address)?;
         self.read_multiple(address, data)
     }
 
     fn write_word_64(&mut self, address: u64, data: u64) -> Result<(), crate::error::Error> {
-        let address = valid_32bit_address(address)?;
-        let low_word = data as u32;
-        let high_word = (data >> 32) as u32;
-
-        self.write_word(address, low_word)?;
-        self.write_word(address + 4, high_word)
+        check_alignment::<u64>(address)?;
+        self.write_word(address, data as u32)?;
+        self.write_word(address + 4, (data >> 32) as u32)
     }
 
     fn write_word_32(&mut self, address: u64, data: u32) -> Result<(), crate::Error> {
-        let address = valid_32bit_address(address)?;
         self.write_word(address, data)
     }
 
     fn write_word_16(&mut self, address: u64, data: u16) -> Result<(), crate::Error> {
-        let address = valid_32bit_address(address)?;
         self.write_word(address, data)
     }
 
     fn write_word_8(&mut self, address: u64, data: u8) -> Result<(), crate::Error> {
-        let address = valid_32bit_address(address)?;
         self.write_word(address, data)
     }
 
     fn write_64(&mut self, address: u64, data: &[u64]) -> Result<(), crate::error::Error> {
-        let address = valid_32bit_address(address)?;
+        check_alignment::<u64>(address)?;
         tracing::debug!("write_64 to {:#08x}", address);
 
         for (i, d) in data.iter().enumerate() {
-            self.write_word_64((address + (i as u32 * 8)).into(), *d)?;
+            self.write_word_64(address + i as u64 * 8, *d)?;
         }
 
         Ok(())
     }
 
     fn write_32(&mut self, address: u64, data: &[u32]) -> Result<(), crate::Error> {
-        let address = valid_32bit_address(address)?;
         tracing::debug!("write_32 to {:#08x}", address);
-
         self.write_multiple(address, data)
     }
 
     fn write_16(&mut self, address: u64, data: &[u16]) -> Result<(), crate::Error> {
-        let address = valid_32bit_address(address)?;
         tracing::debug!("write_16 to {:#08x}", address);
-
         self.write_multiple(address, data)
     }
 
     fn write_8(&mut self, address: u64, data: &[u8]) -> Result<(), crate::Error> {
-        let address = valid_32bit_address(address)?;
         tracing::debug!("write_8 to {:#08x}", address);
-
-        self.write_multiple(address, data)
-    }
-
-    fn write(&mut self, address: u64, data: &[u8]) -> Result<(), crate::Error> {
-        let address = valid_32bit_address(address)?;
         self.write_multiple(address, data)
     }
 
@@ -2069,24 +3976,33 @@ impl From<RiscvBusAccess> for u8 {
 
 /// Different methods of memory access,
 /// which can be supported by a debug module.
-///
-/// The `AbstractCommand` method for memory access is not implemented.
-#[derive(Debug, Copy, Clone)]
-#[allow(dead_code)]
-enum MemoryAccessMethod {
-    /// Memory access using the program buffer is supported
-    ProgramBuffer,
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MemoryAccessMethod {
     /// Memory access using an abstract command is supported
     AbstractCommand,
+    /// Memory access using the program buffer is supported
+    ProgramBuffer,
     /// Memory access using system bus access supported
     SystemBus,
 }
+
+impl From<RiscvMemoryAccessMethod> for MemoryAccessMethod {
+    fn from(method: RiscvMemoryAccessMethod) -> Self {
+        match method {
+            RiscvMemoryAccessMethod::AbstractCommand => MemoryAccessMethod::AbstractCommand,
+            RiscvMemoryAccessMethod::ProgramBuffer => MemoryAccessMethod::ProgramBuffer,
+        }
+    }
+}
+
+/// Timeout for the execution of the program buffer.
+const PROGBUF_TIMEOUT: Duration = Duration::from_millis(100);
 
 memory_mapped_bitfield_register! {
     /// Abstract command register, located at address 0x17
     /// This is not for all commands, only for the ones
     /// from the debug spec.
-    pub struct AccessRegisterCommand(u32);
+    pub struct AccessRegisterCommand(pub u32);
     0x17, "command",
     impl From;
     /// This is 0 to indicate Access Register Command.
@@ -2127,7 +4043,7 @@ memory_mapped_bitfield_register! {
 
 memory_mapped_bitfield_register! {
     /// System Bus Access Control and Status (see 3.12.18)
-    pub struct Sbcs(u32);
+    pub struct Sbcs(pub u32);
     0x38, "sbcs",
     impl From;
     /// 0: The System Bus interface conforms to mainline
@@ -2202,7 +4118,7 @@ memory_mapped_bitfield_register! {
 memory_mapped_bitfield_register! {
     /// Abstract Command Autoexec (see 3.12.8)
     #[derive(Eq, PartialEq)]
-    pub struct Abstractauto(u32);
+    pub struct Abstractauto(pub u32);
     0x18, "abstractauto",
     impl From;
     /// When a bit in this field is 1, read or write accesses to the corresponding `progbuf` word cause
@@ -2217,14 +4133,14 @@ memory_mapped_bitfield_register! {
     /// Abstract command register, located at address 0x17
     /// This is not for all commands, only for the ones
     /// from the debug spec. (see 3.6.1.3)
-    pub struct AccessMemoryCommand(u32);
+    pub struct AccessMemoryCommand(pub u32);
     0x17, "command",
     /// This is 2 to indicate Access Memory Command.
     _, set_cmd_type: 31, 24;
     /// An implementation does not have to implement
     /// both virtual and physical accesses, but it must
     /// fail accesses that it doesn’t support.
-
+    ///
     /// 0: Addresses are physical (to the hart they are
     /// performed on).\
     /// 1: Addresses are virtual, and translated the way
@@ -2235,7 +4151,7 @@ memory_mapped_bitfield_register! {
     /// 2: Access the lowest 32 bits of the memory location.\
     /// 3: Access the lowest 64 bits of the memory location.\
     /// 4: Access the lowest 128 bits of the memory location.
-    pub _, set_aamsize: 22,20;
+    pub u8, from into RiscvBusAccess, _, set_aamsize: 22,20;
     /// After a memory access has completed, if this bit
     /// is 1, increment arg1 (which contains the address
     /// used) by the number of bytes encoded in `aamsize`.
@@ -2263,17 +4179,118 @@ impl From<u32> for AccessMemoryCommand {
     }
 }
 
-memory_mapped_bitfield_register! { pub struct Sbaddress0(u32); 0x39, "sbaddress0", impl From; }
-memory_mapped_bitfield_register! { pub struct Sbaddress1(u32); 0x3a, "sbaddress1", impl From; }
-memory_mapped_bitfield_register! { pub struct Sbaddress2(u32); 0x3b, "sbaddress2", impl From; }
-memory_mapped_bitfield_register! { pub struct Sbaddress3(u32); 0x37, "sbaddress3", impl From; }
+memory_mapped_bitfield_register! { pub struct Sbaddress0(pub u32); 0x39, "sbaddress0", impl From; }
+memory_mapped_bitfield_register! { pub struct Sbaddress1(pub u32); 0x3a, "sbaddress1", impl From; }
+memory_mapped_bitfield_register! { pub struct Sbaddress2(pub u32); 0x3b, "sbaddress2", impl From; }
+memory_mapped_bitfield_register! { pub struct Sbaddress3(pub u32); 0x37, "sbaddress3", impl From; }
 
-memory_mapped_bitfield_register! { pub struct Sbdata0(u32); 0x3c, "sbdata0", impl From; }
-memory_mapped_bitfield_register! { pub struct Sbdata1(u32); 0x3d, "sbdata1", impl From; }
-memory_mapped_bitfield_register! { pub struct Sbdata2(u32); 0x3e, "sbdata2", impl From; }
-memory_mapped_bitfield_register! { pub struct Sbdata3(u32); 0x3f, "sbdata3", impl From; }
+memory_mapped_bitfield_register! { pub struct Sbdata0(pub u32); 0x3c, "sbdata0", impl From; }
+memory_mapped_bitfield_register! { pub struct Sbdata1(pub u32); 0x3d, "sbdata1", impl From; }
+memory_mapped_bitfield_register! { pub struct Sbdata2(pub u32); 0x3e, "sbdata2", impl From; }
+memory_mapped_bitfield_register! { pub struct Sbdata3(pub u32); 0x3f, "sbdata3", impl From; }
 
-memory_mapped_bitfield_register! { pub struct Confstrptr0(u32); 0x19, "confstrptr0", impl From; }
-memory_mapped_bitfield_register! { pub struct Confstrptr1(u32); 0x1a, "confstrptr1", impl From; }
-memory_mapped_bitfield_register! { pub struct Confstrptr2(u32); 0x1b, "confstrptr2", impl From; }
-memory_mapped_bitfield_register! { pub struct Confstrptr3(u32); 0x1c, "confstrptr3", impl From; }
+memory_mapped_bitfield_register! { pub struct Confstrptr0(pub u32); 0x19, "confstrptr0", impl From; }
+memory_mapped_bitfield_register! { pub struct Confstrptr1(pub u32); 0x1a, "confstrptr1", impl From; }
+memory_mapped_bitfield_register! { pub struct Confstrptr2(pub u32); 0x1b, "confstrptr2", impl From; }
+memory_mapped_bitfield_register! { pub struct Confstrptr3(pub u32); 0x1c, "confstrptr3", impl From; }
+
+#[cfg(test)]
+mod tests {
+    use super::{HartIsa, MemoryAccessConfig, MemoryAccessMethod, RiscvBusAccess};
+    use probe_rs_target::{RiscvMemoryAccessMethod, RiscvMemoryAccessOverride};
+
+    #[test]
+    fn target_override_selects_method_in_range() {
+        let mut config = MemoryAccessConfig::default();
+        config.set_default_method(RiscvBusAccess::A8, MemoryAccessMethod::SystemBus);
+        config.set_default_method(RiscvBusAccess::A32, MemoryAccessMethod::SystemBus);
+        config.set_target_overrides(&[RiscvMemoryAccessOverride {
+            range: 0x0..0x10000,
+            method: RiscvMemoryAccessMethod::ProgramBuffer,
+        }]);
+
+        for access in [RiscvBusAccess::A8, RiscvBusAccess::A32] {
+            assert_eq!(
+                config.method(0x1000, access),
+                MemoryAccessMethod::ProgramBuffer
+            );
+            assert_eq!(
+                config.method(0x10000, access),
+                MemoryAccessMethod::SystemBus
+            );
+            assert_eq!(
+                config.range_method(0xfff0..0x10010, access),
+                MemoryAccessMethod::ProgramBuffer
+            );
+            assert_eq!(
+                config.range_method(0x2000_0000..0x2000_0100, access),
+                MemoryAccessMethod::SystemBus
+            );
+        }
+    }
+
+    #[test]
+    fn target_overrides_survive_reset() {
+        let mut config = MemoryAccessConfig::default();
+        config.set_target_overrides(&[RiscvMemoryAccessOverride {
+            range: 0x4000_0000..0x4000_1000,
+            method: RiscvMemoryAccessMethod::ProgramBuffer,
+        }]);
+        config.set_region_override(
+            RiscvBusAccess::A32,
+            0x5000_0000..0x5000_1000,
+            MemoryAccessMethod::AbstractCommand,
+        );
+        config.reset();
+        config.set_default_method(RiscvBusAccess::A32, MemoryAccessMethod::SystemBus);
+
+        assert_eq!(
+            config.method(0x4000_0010, RiscvBusAccess::A32),
+            MemoryAccessMethod::ProgramBuffer
+        );
+        // Overrides that did not come from the target description are dropped.
+        assert_eq!(
+            config.method(0x5000_0010, RiscvBusAccess::A32),
+            MemoryAccessMethod::SystemBus
+        );
+    }
+
+    #[test]
+    fn hart_isa_from_rv32_misa() {
+        // RV32IMAC
+        let isa = HartIsa::from_misa(0x4000_1105).unwrap();
+        assert_eq!(isa.xlen, Some(32));
+        for extension in ['I', 'M', 'A', 'C'] {
+            assert!(isa.has_extension(extension));
+        }
+        assert!(!isa.has_extension('F'));
+    }
+
+    #[test]
+    fn hart_isa_from_rv64_misa() {
+        // RV64IMAFDC with S and U modes
+        let isa = HartIsa::from_misa(0x8000_0000_0014_112d).unwrap();
+        assert_eq!(isa.xlen, Some(64));
+        assert!(isa.has_extension('d'));
+        assert!(isa.has_extension('S'));
+    }
+
+    #[test]
+    fn hart_isa_from_rv64_misa_low_word() {
+        let isa = HartIsa::from_misa(0x0014_112d).unwrap();
+        assert_eq!(isa.xlen, None);
+        assert!(isa.has_extension('F'));
+    }
+
+    #[test]
+    fn hart_isa_prefers_rv32_mxl_over_upper_bits() {
+        let isa = HartIsa::from_misa(0xdead_beef_4000_1105).unwrap();
+        assert_eq!(isa.xlen, Some(32));
+        assert_eq!(isa.extensions, 0x1105);
+    }
+
+    #[test]
+    fn hart_isa_without_misa() {
+        assert_eq!(HartIsa::from_misa(0), None);
+    }
+}

@@ -1,6 +1,6 @@
 //! Core registers are represented by the `CoreRegister` struct, and collected in a `RegisterFile` for each of the supported architectures.
 
-use crate::Error;
+use crate::{CoreType, Error, InstructionSet};
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
@@ -9,7 +9,7 @@ use std::{
 };
 
 /// The type of data stored in a register, with size in bits encapsulated in the enum.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum RegisterDataType {
     /// Unsigned integer data, with size in bits encapsulated.
     UnsignedInteger(usize),
@@ -53,9 +53,9 @@ pub enum RegisterRole {
 impl Display for RegisterRole {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            RegisterRole::Core(name) => write!(f, "{}", name),
-            RegisterRole::Argument(name) => write!(f, "{}", name),
-            RegisterRole::Return(name) => write!(f, "{}", name),
+            RegisterRole::Core(name) => write!(f, "{name}"),
+            RegisterRole::Argument(name) => write!(f, "{name}"),
+            RegisterRole::Return(name) => write!(f, "{name}"),
             RegisterRole::ProgramCounter => write!(f, "PC"),
             RegisterRole::FramePointer => write!(f, "FP"),
             RegisterRole::StackPointer => write!(f, "SP"),
@@ -65,7 +65,7 @@ impl Display for RegisterRole {
             RegisterRole::ReturnAddress => write!(f, "LR"),
             RegisterRole::FloatingPoint => write!(f, "FPU"),
             RegisterRole::FloatingPointStatus => write!(f, "FPSR"),
-            RegisterRole::Other(name) => write!(f, "{}", name),
+            RegisterRole::Other(name) => write!(f, "{name}"),
         }
     }
 }
@@ -78,7 +78,7 @@ impl Display for RegisterRole {
 /// - To be Implemented: [AAPCS64](https://github.com/ARM-software/abi-aa/blob/main/aapcs32/aapcs32.rst#core-registers)
 /// - To be Implemented: [RISC-V PCS](https://github.com/riscv-non-isa/riscv-elf-psabi-doc/releases/download/v1.0/riscv-abi.pdf)
 ///
-/// Please note that the `Procedure Calling Standard` define register rules for the act of calling and/or returning from functions,
+/// Please note that the `Procedure Calling Standard` defines register rules for the act of calling and/or returning from functions,
 /// while the timing of a stack unwinding is different (the `callee` has not yet completed / executed the epilogue),
 /// and the rules about preserving register values have to take this into account.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,13 +102,17 @@ pub enum UnwindRule {
 
 /// Describes a core (or CPU / hardware) register with its properties.
 /// Each architecture will have a set of general purpose registers, and potentially some special purpose registers. It also happens that some general purpose registers can be used for special purposes. For instance, some ARM variants allows the `LR` (link register / return address) to be used as general purpose register `R14`."
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct CoreRegister {
-    // /// Some architectures have multiple names for the same register, depending on the context and the role of the register.
-    pub(crate) id: RegisterId,
+    /// Some architectures have multiple names for the same register, depending on the context and the role of the register.
+    pub id: RegisterId,
+    /// The DWARF register number, if the architecture assigns one.
+    #[serde(skip_serializing)]
+    pub dwarf_id: Option<u16>,
     /// If the register plays a special role (one or more) during program execution and exception handling, this array will contain the appropriate [`RegisterRole`] entry/entries.
-    pub(crate) roles: &'static [RegisterRole],
-    pub(crate) data_type: RegisterDataType,
+    pub roles: &'static [RegisterRole],
+    /// The data type of the register
+    pub data_type: RegisterDataType,
     /// For unwind purposes (debug and/or exception handling), we need to know how values are preserved between function calls. (Applies to ARM and RISC-V)
     #[serde(skip_serializing)]
     pub unwind_rule: UnwindRule,
@@ -116,7 +120,7 @@ pub struct CoreRegister {
 
 impl PartialOrd for CoreRegister {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.id.cmp(&other.id))
+        Some(self.cmp(other))
     }
 }
 
@@ -129,11 +133,11 @@ impl Ord for CoreRegister {
 impl Display for CoreRegister {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let primary_name = self.name();
-        write!(f, "{}", primary_name)?;
+        write!(f, "{primary_name}")?;
         if !self.roles.is_empty() {
             for role in self.roles {
                 if primary_name != role.to_string() {
-                    write!(f, "/{}", role)?;
+                    write!(f, "/{role}")?;
                 }
             }
         }
@@ -158,9 +162,14 @@ impl CoreRegister {
         self.id
     }
 
+    /// Get the DWARF register number of this register, if the architecture assigns one.
+    pub fn dwarf_id(&self) -> Option<u16> {
+        self.dwarf_id
+    }
+
     /// Get the type of data stored in this register
     pub fn data_type(&self) -> RegisterDataType {
-        self.data_type.clone()
+        self.data_type
     }
 
     /// Get the size, in bits, of this register
@@ -248,8 +257,7 @@ impl RegisterValue {
                     Ok(())
                 } else {
                     Err(Error::Other(format!(
-                        "Overflow error: Attempting to add {} bytes to Register value {}",
-                        bytes, self
+                        "Overflow error: Attempting to add {bytes} bytes to Register value {self}"
                     )))
                 }
             }
@@ -259,8 +267,7 @@ impl RegisterValue {
                     Ok(())
                 } else {
                     Err(Error::Other(format!(
-                        "Overflow error: Attempting to add {} bytes to Register value {}",
-                        bytes, self
+                        "Overflow error: Attempting to add {bytes} bytes to Register value {self}"
                     )))
                 }
             }
@@ -270,8 +277,7 @@ impl RegisterValue {
                     Ok(())
                 } else {
                     Err(Error::Other(format!(
-                        "Overflow error: Attempting to add {} bytes to Register value {}",
-                        bytes, self
+                        "Overflow error: Attempting to add {bytes} bytes to Register value {self}"
                     )))
                 }
             }
@@ -287,8 +293,7 @@ impl RegisterValue {
                     Ok(())
                 } else {
                     Err(Error::Other(format!(
-                        "Overflow error: Attempting to subtract {} bytes to Register value {}",
-                        bytes, self
+                        "Overflow error: Attempting to subtract {bytes} bytes to Register value {self}"
                     )))
                 }
             }
@@ -298,8 +303,7 @@ impl RegisterValue {
                     Ok(())
                 } else {
                     Err(Error::Other(format!(
-                        "Overflow error: Attempting to subtract {} bytes to Register value {}",
-                        bytes, self
+                        "Overflow error: Attempting to subtract {bytes} bytes to Register value {self}"
                     )))
                 }
             }
@@ -309,8 +313,7 @@ impl RegisterValue {
                     Ok(())
                 } else {
                     Err(Error::Other(format!(
-                        "Overflow error: Attempting to subtract {} bytes to Register value {}",
-                        bytes, self
+                        "Overflow error: Attempting to subtract {bytes} bytes to Register value {self}"
                     )))
                 }
             }
@@ -410,10 +413,10 @@ impl TryInto<u32> for RegisterValue {
             Self::U32(v) => Ok(v),
             Self::U64(v) => v
                 .try_into()
-                .map_err(|_| crate::Error::Other(format!("Value '{}' too large for u32", v))),
+                .map_err(|_| crate::Error::Other(format!("Value '{v}' too large for u32"))),
             Self::U128(v) => v
                 .try_into()
-                .map_err(|_| crate::Error::Other(format!("Value '{}' too large for u32", v))),
+                .map_err(|_| crate::Error::Other(format!("Value '{v}' too large for u32"))),
         }
     }
 }
@@ -427,7 +430,7 @@ impl TryInto<u64> for RegisterValue {
             Self::U64(v) => Ok(v),
             Self::U128(v) => v
                 .try_into()
-                .map_err(|_| crate::Error::Other(format!("Value '{}' too large for u64", v))),
+                .map_err(|_| crate::Error::Other(format!("Value '{v}' too large for u64"))),
         }
     }
 }
@@ -476,6 +479,84 @@ impl CoreRegisters {
         CoreRegisters(core_registers)
     }
 
+    /// Return the register file that applies to the given [`CoreType`].
+    ///
+    /// Use this when an architecture-specific register file is needed but no
+    /// live [`crate::Core`] handle is available (for example, to drive a
+    /// remote target through an RPC-backed `Core`). `fpu_support` and
+    /// `floating_point_register_count` should reflect the actual target
+    /// configuration, as some cores select different register files based on
+    /// FPU presence or the number of FP registers. `instruction_set` selects
+    /// the RV32E register file; pass `None` if it is not known.
+    pub fn for_core_type(
+        core_type: CoreType,
+        fpu_support: bool,
+        floating_point_register_count: Option<usize>,
+        instruction_set: Option<InstructionSet>,
+    ) -> &'static CoreRegisters {
+        use crate::architecture::arm::core::registers::aarch32::{
+            AARCH32_CORE_REGISTERS, AARCH32_WITH_FP_16_CORE_REGISTERS,
+            AARCH32_WITH_FP_32_CORE_REGISTERS,
+        };
+        use crate::architecture::arm::core::registers::aarch64::AARCH64_CORE_REGISTERS;
+        use crate::architecture::arm::core::registers::cortex_m::{
+            CORTEX_M_CORE_REGISTERS, CORTEX_M_WITH_FP_CORE_REGISTERS,
+        };
+        use crate::architecture::riscv::registers::{
+            RISCV_CORE_REGISTERS, RISCV_RV32E_CORE_REGISTERS, RISCV_WITH_FP_CORE_REGISTERS,
+        };
+        use crate::architecture::riscv::registers64::{
+            RISCV64_CORE_REGISTERS, RISCV64_WITH_FP_CORE_REGISTERS,
+        };
+        use crate::architecture::xtensa::registers::{
+            XTENSA_CORE_REGISTERS, XTENSA_WITH_FP_CORE_REGISTERS,
+        };
+
+        match core_type {
+            CoreType::Armv6m => &CORTEX_M_CORE_REGISTERS,
+            CoreType::Armv7a | CoreType::Armv7r => match floating_point_register_count {
+                Some(16) => &AARCH32_WITH_FP_16_CORE_REGISTERS,
+                Some(32) => &AARCH32_WITH_FP_32_CORE_REGISTERS,
+                _ => &AARCH32_CORE_REGISTERS,
+            },
+            CoreType::Armv7m | CoreType::Armv7em | CoreType::Armv8m => {
+                if fpu_support {
+                    &CORTEX_M_WITH_FP_CORE_REGISTERS
+                } else {
+                    &CORTEX_M_CORE_REGISTERS
+                }
+            }
+            // TODO: This can be wrong if the CPU is 32 bit. For lack of better
+            // design at the time of writing this code this differentiation
+            // has been omitted.
+            CoreType::Armv8a => &AARCH64_CORE_REGISTERS,
+            CoreType::Riscv => {
+                // RV32E has no standard F extension, so it takes precedence over fpu_support
+                if let Some(InstructionSet::Riscv { e: true, .. }) = instruction_set {
+                    &RISCV_RV32E_CORE_REGISTERS
+                } else if fpu_support {
+                    &RISCV_WITH_FP_CORE_REGISTERS
+                } else {
+                    &RISCV_CORE_REGISTERS
+                }
+            }
+            CoreType::Riscv64 => {
+                if fpu_support {
+                    &RISCV64_WITH_FP_CORE_REGISTERS
+                } else {
+                    &RISCV64_CORE_REGISTERS
+                }
+            }
+            CoreType::Xtensa => {
+                if fpu_support {
+                    &XTENSA_WITH_FP_CORE_REGISTERS
+                } else {
+                    &XTENSA_CORE_REGISTERS
+                }
+            }
+        }
+    }
+
     /// Returns an iterator over the descriptions of all the non-FPU registers of this core.
     pub fn core_registers(&self) -> impl Iterator<Item = &CoreRegister> {
         self.0
@@ -505,7 +586,7 @@ impl CoreRegisters {
         self.core_registers().nth(index).unwrap()
     }
 
-    /// Returns the nth platform register if it is exists, `None` otherwise.
+    /// Returns the nth platform register if it exists, `None` otherwise.
     pub fn get_core_register(&self, index: usize) -> Option<&CoreRegister> {
         self.core_registers().nth(index)
     }
@@ -519,7 +600,7 @@ impl CoreRegisters {
         self.get_argument_register(index).unwrap()
     }
 
-    /// Returns the nth argument register if it is exists, `None` otherwise.
+    /// Returns the nth argument register if it exists, `None` otherwise.
     pub fn get_argument_register(&self, index: usize) -> Option<&CoreRegister> {
         self.0
             .iter()
@@ -541,7 +622,7 @@ impl CoreRegisters {
         self.get_result_register(index).unwrap()
     }
 
-    /// Returns the nth result register if it is exists, `None` otherwise.
+    /// Returns the nth result register if it exists, `None` otherwise.
     pub fn get_result_register(&self, index: usize) -> Option<&CoreRegister> {
         self.0
             .iter()
@@ -607,6 +688,20 @@ impl CoreRegisters {
     }
 
     /// Returns an iterator over the descriptions of all the registers of this core.
+    pub fn fpu_status_registers(&self) -> Option<impl Iterator<Item = &CoreRegister>> {
+        let mut fpu_registers = self
+            .0
+            .iter()
+            .filter(|r| r.register_has_role(RegisterRole::FloatingPointStatus))
+            .peekable();
+        if fpu_registers.peek().is_some() {
+            Some(fpu_registers.cloned())
+        } else {
+            None
+        }
+    }
+
+    /// Returns an iterator over the descriptions of all the registers of this core.
     pub fn fpu_registers(&self) -> Option<impl Iterator<Item = &CoreRegister>> {
         let mut fpu_registers = self
             .0
@@ -629,7 +724,7 @@ impl CoreRegisters {
         self.get_fpu_register(index).unwrap()
     }
 
-    /// Returns the nth fpu register if it is exists, `None` otherwise.
+    /// Returns the nth fpu register if it exists, `None` otherwise.
     pub fn get_fpu_register(&self, index: usize) -> Option<&CoreRegister> {
         self.0
             .iter()

@@ -13,6 +13,12 @@ pub enum FlashError {
         /// The name of the algorithm that was not found.
         algo_name: String,
     },
+    /// Detected multiple preferred algorithms for the same flash region.
+    #[error("detected multiple preferred algorithms for a flash region {region:?}")]
+    MultiplePreferredAlgos {
+        /// The region which matched multiple preferred flash algorithms.
+        region: NvmRegion,
+    },
     /// No flash memory contains the entire requested memory range.
     #[error("No flash memory contains the entire requested memory range {range:#010X?}.")]
     NoSuitableNvm {
@@ -24,6 +30,12 @@ pub enum FlashError {
     /// Erasing the full chip flash failed.
     #[error("Failed to erase the whole chip.")]
     ChipEraseFailed {
+        /// The source error of this error.
+        source: Box<dyn std::error::Error + 'static + Send + Sync>,
+    },
+    /// Failed to read data from flash.
+    #[error("Failed to read data from flash.")]
+    FlashReadFailed {
         /// The source error of this error.
         source: Box<dyn std::error::Error + 'static + Send + Sync>,
     },
@@ -54,11 +66,28 @@ pub enum FlashError {
     /// This target does not support full chip flash erases.
     #[error("The chip erase routine is not supported with the given flash algorithm.")]
     ChipEraseNotSupported,
+    /// Attempted to call a vendor function that does not exist in the flash algorithm.
+    #[error("The '{name}' vendor-specific function does not exist in the flash algorithm.")]
+    VendorFunctionMissing {
+        /// The name of the routine that was called.
+        name: String,
+    },
+    /// Calling a vendor function of the flash algorithm failed.
+    #[error("The call to the '{name}' vendor-specific function failed.")]
+    VendorFunctionFailed {
+        /// The name of the vendor function.
+        name: String,
+        /// The source error of this error.
+        #[source]
+        source: Box<dyn std::error::Error + 'static + Send + Sync>,
+    },
     /// Calling the given routine returned the given error code.
-    #[error("The execution of '{name}' failed with code {error_code}. This might indicate a problem with the flash algorithm.")]
+    #[error(
+        "The execution of '{name}' failed with code {error_code}. This might indicate a problem with the flash algorithm."
+    )]
     RoutineCallFailed {
         /// The name of the routine that was called.
-        name: &'static str,
+        name: String,
         /// The error code the called routine returned.
         error_code: u32,
     },
@@ -109,17 +138,23 @@ pub enum FlashError {
         /// The size of the stack that was tried to be configured.
         size: u64,
     },
-    /// The given page size is not valid. Only page sizes multiples of 4 bytes are allowed.
-    #[error("Invalid page size {size:#010x}. Must be a multiple of 4 bytes.")]
-    InvalidPageSize {
-        /// The size of the page in bytes.
-        size: u32,
+    /// Failed to configure the data region of a flash algorithm.
+    #[error(
+        "Failed to place data to address {data_load_addr:#010x} in RAM. The data must be placed in the range {data_ram:#x?}."
+    )]
+    InvalidDataAddress {
+        /// The address where the data was supposed to be loaded to.
+        data_load_addr: u64,
+        /// The range of the data memory.
+        data_ram: Range<u64>,
     },
     // TODO: Warn at YAML parsing stage.
     // TODO: 1 Add information about flash (name, address)
     // TODO: 2 Add source of target definition (built-in, yaml)
     /// No flash algorithm was linked to this target.
-    #[error("Trying to write to flash region {range:#010x?}, but no suitable (default) flash loader algorithm is linked to the given target: {name}.")]
+    #[error(
+        "Trying to write to flash region {range:#010x?}, but no suitable (default) flash loader algorithm is linked to the given target: {name}."
+    )]
     NoFlashLoaderAlgorithmAttached {
         /// The name of the chip.
         name: String,
@@ -127,13 +162,17 @@ pub enum FlashError {
         range: Range<u64>,
     },
     /// More than one matching flash algorithm was found for the given memory range and all of them is marked as default.
-    #[error("Trying to write flash, but found more than one suitable flash loader algorithim marked as default for {region:?}.")]
+    #[error(
+        "Trying to write flash, but found more than one suitable flash loader algorithm marked as default for {region:?}."
+    )]
     MultipleDefaultFlashLoaderAlgorithms {
         /// The region which matched more than one flash algorithm.
         region: NvmRegion,
     },
     /// More than one matching flash algorithm was found for the given memory range and none of them is marked as default.
-    #[error("Trying to write flash, but found more than one suitable flash algorithims but none marked as default for {region:?}.")]
+    #[error(
+        "Trying to write flash, but found more than one suitable flash algorithm but none marked as default for {region:?}."
+    )]
     MultipleFlashLoaderAlgorithmsNoDefault {
         /// The region which matched more than one flash algorithm.
         region: NvmRegion,
@@ -142,9 +181,9 @@ pub enum FlashError {
     #[error("Flash content verification failed.")]
     Verify,
     // TODO: 1 Add source of target definition
-    // TOOD: 2 Do this at target load time.
+    // TODO: 2 Do this at target load time.
     /// The given chip has no RAM defined.
-    #[error("No RAM defined for target: {name}.")]
+    #[error("No suitable RAM region is defined for target: {name}.")]
     NoRamDefined {
         /// The name of the chip.
         name: String,
@@ -162,7 +201,9 @@ pub enum FlashError {
     /// Two blocks of data overlap each other which means the loaded binary is broken.
     ///
     /// Please check your data and try again.
-    #[error("Adding data for addresses {added_addresses:#010x?} overlaps previously added data for addresses {existing_addresses:#010x?}.")]
+    #[error(
+        "Adding data for addresses {added_addresses:#010x?} overlaps previously added data for addresses {existing_addresses:#010x?}."
+    )]
     DataOverlaps {
         /// The address range that was tried to be added.
         added_addresses: Range<u64>,
@@ -173,15 +214,23 @@ pub enum FlashError {
     #[error("No core can access the NVM region {0:?}.")]
     NoNvmCoreAccess(NvmRegion),
     /// No core can access this RAM region.
-    #[error("No core can access the ram region {0:?}.")]
+    #[error("No core can access the RAM region {0:?}.")]
     NoRamCoreAccess(RamRegion),
-    /// The register value supplied for this flash algorithm is out of the supported range.
-    #[error("The register value {0:#010x} is out of the supported range.")]
-    RegisterValueNotSupported(u64),
     /// Stack overflow while flashing.
     #[error("Stack overflow detected during {operation}.")]
     StackOverflowDetected {
         /// The operation that caused the stack overflow.
         operation: &'static str,
+    },
+    /// A required field for a RAM-based flash algorithm is missing.
+    ///
+    /// Fields such as `pc_program_page`, `pc_erase_sector`, `data_section_offset`, and
+    /// `instructions` are mandatory for RAM-based algorithms.
+    #[error("Flash algorithm '{name}' is missing required field '{field}' for a RAM-based loader.")]
+    MissingRamAlgorithmField {
+        /// The name of the flash algorithm.
+        name: String,
+        /// The name of the missing field.
+        field: &'static str,
     },
 }

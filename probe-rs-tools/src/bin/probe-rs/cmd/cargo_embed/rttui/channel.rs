@@ -1,10 +1,13 @@
 use std::net::SocketAddr;
 
-use probe_rs::Core;
+use probe_rs::rtt::Error;
 
 use crate::{
     cmd::cargo_embed::rttui::tcp::TcpPublisher,
-    util::rtt::{ChannelDataCallbacks, DefmtState, RttActiveUpChannel},
+    util::{
+        rtt::RttDataHandler,
+        stream_decoder::{DecodedData, StreamDecoder},
+    },
 };
 
 pub enum ChannelData {
@@ -12,9 +15,9 @@ pub enum ChannelData {
     Binary { data: Vec<u8> },
 }
 
-impl ChannelDataCallbacks for (&mut Option<TcpPublisher>, &mut ChannelData) {
-    fn on_string_data(&mut self, _channel: usize, data: String) -> anyhow::Result<()> {
-        if let Some(ref mut stream) = self.0 {
+impl RttDataHandler for (&mut Option<TcpPublisher>, &mut ChannelData) {
+    async fn on_string_data(&mut self, data: String) -> Result<(), Error> {
+        if let Some(stream) = self.0 {
             stream.send(data.as_bytes());
         }
 
@@ -26,8 +29,8 @@ impl ChannelDataCallbacks for (&mut Option<TcpPublisher>, &mut ChannelData) {
         Ok(())
     }
 
-    fn on_binary_data(&mut self, _channel: usize, incoming: &[u8]) -> anyhow::Result<()> {
-        if let Some(ref mut stream) = self.0 {
+    async fn on_binary_data(&mut self, incoming: &[u8]) -> Result<(), Error> {
+        if let Some(stream) = self.0 {
             stream.send(incoming);
         }
 
@@ -41,43 +44,58 @@ impl ChannelDataCallbacks for (&mut Option<TcpPublisher>, &mut ChannelData) {
 }
 
 pub struct UpChannel {
-    rtt_channel: RttActiveUpChannel,
+    channel_number: u32,
     tcp_stream: Option<TcpPublisher>,
+    channel_name: String,
+    data_format: StreamDecoder,
     pub data: ChannelData,
 }
 
 impl UpChannel {
-    pub fn new(rtt_channel: RttActiveUpChannel, tcp_stream: Option<SocketAddr>) -> Self {
+    pub fn new(
+        channel_number: u32,
+        channel_name: String,
+        data_format: StreamDecoder,
+        tcp_stream: Option<SocketAddr>,
+    ) -> Self {
         Self {
-            data: if rtt_channel.data_format.is_binary() {
+            data: if data_format.is_binary() {
                 ChannelData::Binary { data: Vec::new() }
             } else {
                 ChannelData::Strings {
                     messages: Vec::new(),
                 }
             },
+            data_format,
             tcp_stream: tcp_stream.map(TcpPublisher::new),
-            rtt_channel,
+            channel_number,
+            channel_name,
         }
     }
 
-    pub fn poll_rtt(
-        &mut self,
-        core: &mut Core<'_>,
-        defmt_state: Option<&DefmtState>,
-    ) -> anyhow::Result<()> {
-        self.rtt_channel.poll_process_rtt_data(
-            core,
-            defmt_state,
-            &mut (&mut self.tcp_stream, &mut self.data),
-        )
+    pub fn number(&self) -> u32 {
+        self.channel_number
     }
 
-    pub(crate) fn clean_up(&mut self, core: &mut Core<'_>) -> anyhow::Result<()> {
-        self.rtt_channel.clean_up(core)
+    pub async fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        match self.data_format.process(bytes)? {
+            Some(DecodedData::Binary(bytes)) => {
+                (&mut self.tcp_stream, &mut self.data)
+                    .on_binary_data(bytes)
+                    .await?;
+            }
+            Some(DecodedData::String(bytes)) => {
+                (&mut self.tcp_stream, &mut self.data)
+                    .on_string_data(bytes)
+                    .await?;
+            }
+            None => {}
+        }
+
+        Ok(())
     }
 
     pub(crate) fn channel_name(&self) -> &str {
-        &self.rtt_channel.channel_name
+        &self.channel_name
     }
 }

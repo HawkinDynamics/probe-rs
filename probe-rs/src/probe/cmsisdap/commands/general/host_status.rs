@@ -14,7 +14,6 @@ impl HostStatusRequest {
         }
     }
 
-    #[allow(dead_code)]
     pub fn running(running: bool) -> Self {
         HostStatusRequest {
             status_type: 1,
@@ -24,7 +23,9 @@ impl HostStatusRequest {
 }
 
 impl Request for HostStatusRequest {
-    const COMMAND_ID: CommandId = CommandId::HostStatus;
+    fn command(&self) -> CommandId {
+        CommandId::HostStatus
+    }
 
     type Response = HostStatusResponse;
 

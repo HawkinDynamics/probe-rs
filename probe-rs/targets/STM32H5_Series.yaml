@@ -3,15 +3,17 @@ manufacturer:
   id: 0x20
   cc: 0x0
 generated_from_pack: true
-pack_file_release: 1.3.0
+pack_file_release: 2.3.1
 variants:
-- name: STM32H503CBTx
+- name: STM32H503CB
+  package_variants:
+  - STM32H503CBTx
+  - STM32H503CBUx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
@@ -33,6 +35,16 @@ variants:
     access:
       write: false
       boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
   - !Ram
     name: SRAM1
     range:
@@ -47,15 +59,23 @@ variants:
       end: 0x20008000
     cores:
     - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
   flash_algorithms:
   - stm32h503_128k_0800
-- name: STM32H503CBUx
+- name: STM32H503EB
+  package_variants:
+  - STM32H503EBYx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
@@ -77,6 +97,16 @@ variants:
     access:
       write: false
       boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
   - !Ram
     name: SRAM1
     range:
@@ -91,15 +121,23 @@ variants:
       end: 0x20008000
     cores:
     - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
   flash_algorithms:
   - stm32h503_128k_0800
-- name: STM32H503EBYx
+- name: STM32H503KB
+  package_variants:
+  - STM32H503KBUx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
@@ -121,6 +159,16 @@ variants:
     access:
       write: false
       boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
   - !Ram
     name: SRAM1
     range:
@@ -135,15 +183,23 @@ variants:
       end: 0x20008000
     cores:
     - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
   flash_algorithms:
   - stm32h503_128k_0800
-- name: STM32H503KBUx
+- name: STM32H503RB
+  package_variants:
+  - STM32H503RBTx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
@@ -165,6 +221,16 @@ variants:
     access:
       write: false
       boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
   - !Ram
     name: SRAM1
     range:
@@ -179,59 +245,24 @@ variants:
       end: 0x20008000
     cores:
     - main
-  flash_algorithms:
-  - stm32h503_128k_0800
-- name: STM32H503RBTx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8010000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8010000
-      end: 0x8020000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
   - !Ram
-    name: SRAM1
+    name: BKPSRAM
     range:
-      start: 0x20000000
-      end: 0x20004000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20004000
-      end: 0x20008000
+      start: 0x40036400
+      end: 0x40036c00
     cores:
     - main
   flash_algorithms:
   - stm32h503_128k_0800
-- name: STM32H523CCTx
+- name: STM32H523CC
+  package_variants:
+  - STM32H523CCTx
+  - STM32H523CCUx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
@@ -253,6 +284,16 @@ variants:
     access:
       write: false
       boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
   - !Ram
     name: SRAM1
     range:
@@ -274,16 +315,218 @@ variants:
       end: 0x20044000
     cores:
     - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
   flash_algorithms:
   - stm32h5xx_2m_0800
   - stm32h5xx_1m_0c00
-- name: STM32H523CCUx
+- name: STM32H523CE
+  package_variants:
+  - STM32H523CETx
+  - STM32H523CEUx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8040000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8040000
+      end: 0x8080000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20020000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20020000
+      end: 0x20034000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20034000
+      end: 0x20044000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_1m_0c00
+- name: STM32H523HE
+  package_variants:
+  - STM32H523HEYx
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8040000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8040000
+      end: 0x8080000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20020000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20020000
+      end: 0x20034000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20034000
+      end: 0x20044000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_1m_0c00
+- name: STM32H523RC
+  package_variants:
+  - STM32H523RCTx
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
@@ -305,6 +548,16 @@ variants:
     access:
       write: false
       boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
   - !Ram
     name: SRAM1
     range:
@@ -326,16 +579,45 @@ variants:
       end: 0x20044000
     cores:
     - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
   flash_algorithms:
   - stm32h5xx_2m_0800
   - stm32h5xx_1m_0c00
-- name: STM32H523CETx
+- name: STM32H523RE
+  package_variants:
+  - STM32H523RETx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
@@ -357,6 +639,16 @@ variants:
     access:
       write: false
       boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
   - !Ram
     name: SRAM1
     range:
@@ -378,103 +670,46 @@ variants:
       end: 0x20044000
     cores:
     - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_1m_0c00
-- name: STM32H523CEUx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8040000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8040000
-      end: 0x8080000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
   - !Ram
-    name: SRAM1
+    name: BKPSRAM
     range:
-      start: 0x20000000
-      end: 0x20020000
+      start: 0x40036400
+      end: 0x40036c00
     cores:
     - main
   - !Ram
-    name: SRAM2
+    name: FMC_BANK_1
     range:
-      start: 0x20020000
-      end: 0x20034000
+      start: 0x60000000
+      end: 0x70000000
     cores:
     - main
   - !Ram
-    name: SRAM3
+    name: FMC_BANK_3
     range:
-      start: 0x20034000
-      end: 0x20044000
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
     cores:
     - main
   flash_algorithms:
   - stm32h5xx_2m_0800
   - stm32h5xx_1m_0c00
-- name: STM32H523HEYxT
+- name: STM32H523VC
+  package_variants:
+  - STM32H523VCTx
+  - STM32H523VCIx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: Flash
-    range:
-      start: 0x8000000
-      end: 0x8080000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Ram
-    name: SRAM1_2
-    range:
-      start: 0x20000000
-      end: 0x20034000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20034000
-      end: 0x20044000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_1m_0c00
-- name: STM32H523RCTx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
@@ -496,6 +731,16 @@ variants:
     access:
       write: false
       boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
   - !Ram
     name: SRAM1
     range:
@@ -517,16 +762,46 @@ variants:
       end: 0x20044000
     cores:
     - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
   flash_algorithms:
   - stm32h5xx_2m_0800
   - stm32h5xx_1m_0c00
-- name: STM32H523RETx
+- name: STM32H523VE
+  package_variants:
+  - STM32H523VETx
+  - STM32H523VEIx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
@@ -548,6 +823,16 @@ variants:
     access:
       write: false
       boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
   - !Ram
     name: SRAM1
     range:
@@ -569,16 +854,46 @@ variants:
       end: 0x20044000
     cores:
     - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
   flash_algorithms:
   - stm32h5xx_2m_0800
   - stm32h5xx_1m_0c00
-- name: STM32H523VCIx
+- name: STM32H523ZC
+  package_variants:
+  - STM32H523ZCTx
+  - STM32H523ZCJx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
@@ -600,6 +915,16 @@ variants:
     access:
       write: false
       boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
   - !Ram
     name: SRAM1
     range:
@@ -621,22 +946,52 @@ variants:
       end: 0x20044000
     cores:
     - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
   flash_algorithms:
   - stm32h5xx_2m_0800
   - stm32h5xx_1m_0c00
-- name: STM32H523VCTx
+- name: STM32H523ZE
+  package_variants:
+  - STM32H523ZETx
+  - STM32H523ZEJx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8020000
+      end: 0x8040000
     cores:
     - main
     access:
@@ -645,13 +1000,23 @@ variants:
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8020000
-      end: 0x8040000
+      start: 0x8040000
+      end: 0x8080000
     cores:
     - main
     access:
       write: false
       boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
   - !Ram
     name: SRAM1
     range:
@@ -673,16 +1038,137 @@ variants:
       end: 0x20044000
     cores:
     - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
   flash_algorithms:
   - stm32h5xx_2m_0800
   - stm32h5xx_1m_0c00
-- name: STM32H523VEIx
+- name: STM32H533CE
+  package_variants:
+  - STM32H533CETx
+  - STM32H533CEUx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8040000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8040000
+      end: 0x8080000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20020000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20020000
+      end: 0x20034000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20034000
+      end: 0x20044000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_1m_0c00
+- name: STM32H533HE
+  package_variants:
+  - STM32H533HEYx
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
@@ -725,16 +1211,45 @@ variants:
       end: 0x20044000
     cores:
     - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
   flash_algorithms:
   - stm32h5xx_2m_0800
   - stm32h5xx_1m_0c00
-- name: STM32H523VETx
+- name: STM32H533RE
+  package_variants:
+  - STM32H533RETx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
@@ -756,6 +1271,16 @@ variants:
     access:
       write: false
       boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
   - !Ram
     name: SRAM1
     range:
@@ -777,120 +1302,46 @@ variants:
       end: 0x20044000
     cores:
     - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_1m_0c00
-- name: STM32H523ZCJx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8020000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8020000
-      end: 0x8040000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
   - !Ram
-    name: SRAM1
+    name: BKPSRAM
     range:
-      start: 0x20000000
-      end: 0x20020000
+      start: 0x40036400
+      end: 0x40036c00
     cores:
     - main
   - !Ram
-    name: SRAM2
+    name: FMC_BANK_1
     range:
-      start: 0x20020000
-      end: 0x20034000
+      start: 0x60000000
+      end: 0x70000000
     cores:
     - main
   - !Ram
-    name: SRAM3
+    name: FMC_BANK_3
     range:
-      start: 0x20034000
-      end: 0x20044000
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
     cores:
     - main
   flash_algorithms:
   - stm32h5xx_2m_0800
   - stm32h5xx_1m_0c00
-- name: STM32H523ZCTx
+- name: STM32H533VE
+  package_variants:
+  - STM32H533VETx
+  - STM32H533VEIx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8020000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8020000
-      end: 0x8040000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20020000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20020000
-      end: 0x20034000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20034000
-      end: 0x20044000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_1m_0c00
-- name: STM32H523ZEJx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
@@ -912,6 +1363,16 @@ variants:
     access:
       write: false
       boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
   - !Ram
     name: SRAM1
     range:
@@ -933,16 +1394,46 @@ variants:
       end: 0x20044000
     cores:
     - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
   flash_algorithms:
   - stm32h5xx_2m_0800
   - stm32h5xx_1m_0c00
-- name: STM32H523ZETx
+- name: STM32H533ZE
+  package_variants:
+  - STM32H533ZETx
+  - STM32H533ZEJx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
@@ -964,6 +1455,16 @@ variants:
     access:
       write: false
       boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
   - !Ram
     name: SRAM1
     range:
@@ -985,22 +1486,51 @@ variants:
       end: 0x20044000
     cores:
     - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
   flash_algorithms:
   - stm32h5xx_2m_0800
   - stm32h5xx_1m_0c00
-- name: STM32H533CETx
+- name: STM32H562AG
+  package_variants:
+  - STM32H562AGIx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8040000
+      end: 0x8080000
     cores:
     - main
     access:
@@ -1009,8 +1539,2863 @@ variants:
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8040000
+      start: 0x8080000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_1m_0c00
+- name: STM32H562AI
+  package_variants:
+  - STM32H562AIIx
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8100000
+      end: 0x8200000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_2m_0c00
+- name: STM32H562IG
+  package_variants:
+  - STM32H562IGTx
+  - STM32H562IGKx
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
       end: 0x8080000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8080000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_1m_0c00
+- name: STM32H562II
+  package_variants:
+  - STM32H562IITx
+  - STM32H562IIKx
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8100000
+      end: 0x8200000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_2m_0c00
+- name: STM32H562RG
+  package_variants:
+  - STM32H562RGTx
+  - STM32H562RGVx
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8080000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8080000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_1m_0c00
+- name: STM32H562RI
+  package_variants:
+  - STM32H562RITx
+  - STM32H562RIVx
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8100000
+      end: 0x8200000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_2m_0c00
+- name: STM32H562VG
+  package_variants:
+  - STM32H562VGTx
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8080000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8080000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_1m_0c00
+- name: STM32H562VI
+  package_variants:
+  - STM32H562VITx
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8100000
+      end: 0x8200000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_2m_0c00
+- name: STM32H562ZG
+  package_variants:
+  - STM32H562ZGTx
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8080000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8080000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_1m_0c00
+- name: STM32H562ZI
+  package_variants:
+  - STM32H562ZITx
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8100000
+      end: 0x8200000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_2m_0c00
+- name: STM32H563AG
+  package_variants:
+  - STM32H563AGIx
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8080000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8080000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_1m_0c00
+- name: STM32H563AI
+  package_variants:
+  - STM32H563AIIx
+  - STM32H563AIIxQ
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8100000
+      end: 0x8200000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_2m_0c00
+- name: STM32H563IG
+  package_variants:
+  - STM32H563IGTx
+  - STM32H563IGKx
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8080000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8080000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_1m_0c00
+- name: STM32H563II
+  package_variants:
+  - STM32H563IITx
+  - STM32H563IIKx
+  - STM32H563IITxQ
+  - STM32H563IIKxQ
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8100000
+      end: 0x8200000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_2m_0c00
+- name: STM32H563MI
+  package_variants:
+  - STM32H563MIYxQ
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8100000
+      end: 0x8200000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_2m_0c00
+- name: STM32H563RG
+  package_variants:
+  - STM32H563RGTx
+  - STM32H563RGVx
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8080000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8080000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_1m_0c00
+- name: STM32H563RI
+  package_variants:
+  - STM32H563RITx
+  - STM32H563RIVx
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8100000
+      end: 0x8200000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_2m_0c00
+- name: STM32H563VG
+  package_variants:
+  - STM32H563VGTx
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8080000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8080000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_1m_0c00
+- name: STM32H563VI
+  package_variants:
+  - STM32H563VITx
+  - STM32H563VITxQ
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8100000
+      end: 0x8200000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_2m_0c00
+- name: STM32H563ZG
+  package_variants:
+  - STM32H563ZGTx
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8080000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8080000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_1m_0c00
+- name: STM32H563ZI
+  package_variants:
+  - STM32H563ZITx
+  - STM32H563ZITxQ
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8100000
+      end: 0x8200000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_2m_0c00
+- name: STM32H573AI
+  package_variants:
+  - STM32H573AIIx
+  - STM32H573AIIxQ
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8100000
+      end: 0x8200000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_2m_0c00
+- name: STM32H573II
+  package_variants:
+  - STM32H573IITx
+  - STM32H573IIKx
+  - STM32H573IITxQ
+  - STM32H573IIKxQ
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8100000
+      end: 0x8200000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_2m_0c00
+- name: STM32H573MI
+  package_variants:
+  - STM32H573MIYxQ
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8100000
+      end: 0x8200000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_2m_0c00
+- name: STM32H573RI
+  package_variants:
+  - STM32H573RITx
+  - STM32H573RIVx
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8100000
+      end: 0x8200000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_2m_0c00
+- name: STM32H573VI
+  package_variants:
+  - STM32H573VITx
+  - STM32H573VITxQ
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8100000
+      end: 0x8200000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_2m_0c00
+- name: STM32H573ZI
+  package_variants:
+  - STM32H573ZITx
+  - STM32H573ZITxQ
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8100000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8100000
+      end: 0x8200000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: OTP
+    range:
+      start: 0x8fff000
+      end: 0x8fff800
+    cores:
+    - main
+    access:
+      write: false
+      execute: false
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20050000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20050000
+      end: 0x200a0000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_2m_0800
+  - stm32h5xx_2m_0c00
+- name: STM32H543RG
+  package_variants:
+  - STM32H543RGTx
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
+      end: 0x8080000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8080000
+      end: 0x8100000
     cores:
     - main
     access:
@@ -1034,25 +4419,54 @@ variants:
     name: SRAM3
     range:
       start: 0x20034000
-      end: 0x20044000
+      end: 0x2004c000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
     cores:
     - main
   flash_algorithms:
   - stm32h5xx_2m_0800
   - stm32h5xx_1m_0c00
-- name: STM32H533CEUx
+- name: STM32H543UG
+  package_variants:
+  - STM32H543UGYx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8040000
+      end: 0x8080000
     cores:
     - main
     access:
@@ -1061,8 +4475,8 @@ variants:
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8040000
-      end: 0x8080000
+      start: 0x8080000
+      end: 0x8100000
     cores:
     - main
     access:
@@ -1086,60 +4500,56 @@ variants:
     name: SRAM3
     range:
       start: 0x20034000
-      end: 0x20044000
+      end: 0x2004c000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
     cores:
     - main
   flash_algorithms:
   - stm32h5xx_2m_0800
   - stm32h5xx_1m_0c00
-- name: STM32H533HEYxT
+- name: STM32H543VG
+  package_variants:
+  - STM32H543VGIx
+  - STM32H543VGTx
+  - STM32H543VGZx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: Flash
-    range:
-      start: 0x8000000
-      end: 0x8080000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Ram
-    name: SRAM1_2
-    range:
-      start: 0x20000000
-      end: 0x20034000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20034000
-      end: 0x20044000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_1m_0c00
-- name: STM32H533RETx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8040000
+      end: 0x8080000
     cores:
     - main
     access:
@@ -1148,8 +4558,8 @@ variants:
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8040000
-      end: 0x8080000
+      start: 0x8080000
+      end: 0x8100000
     cores:
     - main
     access:
@@ -1173,25 +4583,56 @@ variants:
     name: SRAM3
     range:
       start: 0x20034000
-      end: 0x20044000
+      end: 0x2004c000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
     cores:
     - main
   flash_algorithms:
   - stm32h5xx_2m_0800
   - stm32h5xx_1m_0c00
-- name: STM32H533VEIx
+- name: STM32H543ZG
+  package_variants:
+  - STM32H543ZGJx
+  - STM32H543ZGTx
+  - STM32H543ZGZx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8040000
+      end: 0x8080000
     cores:
     - main
     access:
@@ -1200,8 +4641,8 @@ variants:
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8040000
-      end: 0x8080000
+      start: 0x8080000
+      end: 0x8100000
     cores:
     - main
     access:
@@ -1225,25 +4666,55 @@ variants:
     name: SRAM3
     range:
       start: 0x20034000
-      end: 0x20044000
+      end: 0x2004c000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
     cores:
     - main
   flash_algorithms:
   - stm32h5xx_2m_0800
   - stm32h5xx_1m_0c00
-- name: STM32H533VETx
+- name: STM32H553CG
+  package_variants:
+  - STM32H553CGTx
+  - STM32H553CGUx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8040000
+      end: 0x8080000
     cores:
     - main
     access:
@@ -1252,8 +4723,8 @@ variants:
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8040000
-      end: 0x8080000
+      start: 0x8080000
+      end: 0x8100000
     cores:
     - main
     access:
@@ -1277,25 +4748,54 @@ variants:
     name: SRAM3
     range:
       start: 0x20034000
-      end: 0x20044000
+      end: 0x2004c000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
     cores:
     - main
   flash_algorithms:
   - stm32h5xx_2m_0800
   - stm32h5xx_1m_0c00
-- name: STM32H533ZEJx
+- name: STM32H553RG
+  package_variants:
+  - STM32H553RGTx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8040000
+      end: 0x8080000
     cores:
     - main
     access:
@@ -1304,8 +4804,8 @@ variants:
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8040000
-      end: 0x8080000
+      start: 0x8080000
+      end: 0x8100000
     cores:
     - main
     access:
@@ -1329,25 +4829,54 @@ variants:
     name: SRAM3
     range:
       start: 0x20034000
-      end: 0x20044000
+      end: 0x2004c000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
     cores:
     - main
   flash_algorithms:
   - stm32h5xx_2m_0800
   - stm32h5xx_1m_0c00
-- name: STM32H533ZETx
+- name: STM32H553UG
+  package_variants:
+  - STM32H553UGYx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8040000
+      end: 0x8080000
     cores:
     - main
     access:
@@ -1356,8 +4885,8 @@ variants:
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8040000
-      end: 0x8080000
+      start: 0x8080000
+      end: 0x8100000
     cores:
     - main
     access:
@@ -1381,19 +4910,50 @@ variants:
     name: SRAM3
     range:
       start: 0x20034000
-      end: 0x20044000
+      end: 0x2004c000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
     cores:
     - main
   flash_algorithms:
   - stm32h5xx_2m_0800
   - stm32h5xx_1m_0c00
-- name: STM32H562AGIx
+- name: STM32H553VG
+  package_variants:
+  - STM32H553VGIx
+  - STM32H553VGTx
+  - STM32H553VGZx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
@@ -1419,85 +4979,64 @@ variants:
     name: SRAM1
     range:
       start: 0x20000000
-      end: 0x20040000
+      end: 0x20020000
     cores:
     - main
   - !Ram
     name: SRAM2
     range:
-      start: 0x20040000
-      end: 0x20050000
+      start: 0x20020000
+      end: 0x20034000
     cores:
     - main
   - !Ram
     name: SRAM3
     range:
-      start: 0x20050000
-      end: 0x200a0000
+      start: 0x20034000
+      end: 0x2004c000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
     cores:
     - main
   flash_algorithms:
   - stm32h5xx_2m_0800
   - stm32h5xx_1m_0c00
-- name: STM32H562AIIx
+- name: STM32H553ZG
+  package_variants:
+  - STM32H553ZGJx
+  - STM32H553ZGTx
+  - STM32H553ZGZx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
-      end: 0x8200000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H562IGKx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
@@ -1523,85 +5062,62 @@ variants:
     name: SRAM1
     range:
       start: 0x20000000
-      end: 0x20040000
+      end: 0x20020000
     cores:
     - main
   - !Ram
     name: SRAM2
     range:
-      start: 0x20040000
-      end: 0x20050000
+      start: 0x20020000
+      end: 0x20034000
     cores:
     - main
   - !Ram
     name: SRAM3
     range:
-      start: 0x20050000
-      end: 0x200a0000
+      start: 0x20034000
+      end: 0x2004c000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40036c00
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
     cores:
     - main
   flash_algorithms:
   - stm32h5xx_2m_0800
   - stm32h5xx_1m_0c00
-- name: STM32H562IGTx
+- name: STM32H563LI
+  package_variants:
+  - STM32H563LIHxQ
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8080000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8080000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_1m_0c00
-- name: STM32H562IIKx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
@@ -1644,16 +5160,59 @@ variants:
       end: 0x200a0000
     cores:
     - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
   flash_algorithms:
   - stm32h5xx_2m_0800
   - stm32h5xx_2m_0c00
-- name: STM32H562IITx
+- name: STM32H573LI
+  package_variants:
+  - STM32H573LIHxQ
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
@@ -1696,141 +5255,81 @@ variants:
       end: 0x200a0000
     cores:
     - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_1
+    range:
+      start: 0x60000000
+      end: 0x70000000
+    cores:
+    - main
+  - !Ram
+    name: FMC_BANK_3
+    range:
+      start: 0x80000000
+      end: 0x90000000
+    cores:
+    - main
+  - !Ram
+    name: OCTOSPI_BANK_1
+    range:
+      start: 0x90000000
+      end: 0xa0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_1
+    range:
+      start: 0xc0000000
+      end: 0xd0000000
+    cores:
+    - main
+  - !Ram
+    name: SDRAM_BANK_2
+    range:
+      start: 0xd0000000
+      end: 0xe0000000
+    cores:
+    - main
   flash_algorithms:
   - stm32h5xx_2m_0800
   - stm32h5xx_2m_0c00
-- name: STM32H562RGTx
+- name: STM32H5E4AJ
+  package_variants:
+  - STM32H5E4AJIx
+  - STM32H5E4AJIxQ
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8080000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8080000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_1m_0c00
-- name: STM32H562RGVx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8080000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8080000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_1m_0c00
-- name: STM32H562RITx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
       end: 0x8200000
     cores:
     - main
     access:
       write: false
       boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8200000
+      end: 0x8400000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
   - !Ram
     name: SRAM1
     range:
@@ -1842,32 +5341,54 @@ variants:
     name: SRAM2
     range:
       start: 0x20040000
-      end: 0x20050000
+      end: 0x20060000
     cores:
     - main
   - !Ram
     name: SRAM3
     range:
-      start: 0x20050000
-      end: 0x200a0000
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
     cores:
     - main
   flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H562RIVx
+  - stm32h5xx_4m_0800
+  - stm32h5xx_4m_0c00
+- name: STM32H5E4AK
+  package_variants:
+  - STM32H5E4AKIx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8100000
+      end: 0x8180000
     cores:
     - main
     access:
@@ -1876,60 +5397,85 @@ variants:
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8100000
+      start: 0x8180000
+      end: 0x8300000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20060000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_3m_0800
+  - stm32h5xx_3m_0c00
+- name: STM32H5E4IJ
+  package_variants:
+  - STM32H5E4IJKx
+  - STM32H5E4IJKxQ
+  - STM32H5E4IJTx
+  - STM32H5E4IJTxQ
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
       end: 0x8200000
     cores:
     - main
     access:
       write: false
       boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H562VGTx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8080000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8080000
-      end: 0x8100000
+      start: 0x8200000
+      end: 0x8400000
     cores:
     - main
     access:
@@ -1946,32 +5492,55 @@ variants:
     name: SRAM2
     range:
       start: 0x20040000
-      end: 0x20050000
+      end: 0x20060000
     cores:
     - main
   - !Ram
     name: SRAM3
     range:
-      start: 0x20050000
-      end: 0x200a0000
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
     cores:
     - main
   flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_1m_0c00
-- name: STM32H562VITx
+  - stm32h5xx_4m_0800
+  - stm32h5xx_4m_0c00
+- name: STM32H5E4IK
+  package_variants:
+  - STM32H5E4IKKx
+  - STM32H5E4IKTx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8100000
+      end: 0x8180000
     cores:
     - main
     access:
@@ -1980,60 +5549,83 @@ variants:
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8100000
+      start: 0x8180000
+      end: 0x8300000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20060000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_3m_0800
+  - stm32h5xx_3m_0c00
+- name: STM32H5E4VJ
+  package_variants:
+  - STM32H5E4VJTx
+  - STM32H5E4VJTxQ
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
       end: 0x8200000
     cores:
     - main
     access:
       write: false
       boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H562ZGTx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8080000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8080000
-      end: 0x8100000
+      start: 0x8200000
+      end: 0x8400000
     cores:
     - main
     access:
@@ -2050,32 +5642,54 @@ variants:
     name: SRAM2
     range:
       start: 0x20040000
-      end: 0x20050000
+      end: 0x20060000
     cores:
     - main
   - !Ram
     name: SRAM3
     range:
-      start: 0x20050000
-      end: 0x200a0000
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
     cores:
     - main
   flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_1m_0c00
-- name: STM32H562ZITx
+  - stm32h5xx_4m_0800
+  - stm32h5xx_4m_0c00
+- name: STM32H5E4VK
+  package_variants:
+  - STM32H5E4VKTx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8100000
+      end: 0x8180000
     cores:
     - main
     access:
@@ -2084,60 +5698,85 @@ variants:
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8100000
+      start: 0x8180000
+      end: 0x8300000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20060000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_3m_0800
+  - stm32h5xx_3m_0c00
+- name: STM32H5E4ZJ
+  package_variants:
+  - STM32H5E4ZJJx
+  - STM32H5E4ZJJxQ
+  - STM32H5E4ZJTx
+  - STM32H5E4ZJTxQ
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
       end: 0x8200000
     cores:
     - main
     access:
       write: false
       boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H563AGIx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8080000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8080000
-      end: 0x8100000
+      start: 0x8200000
+      end: 0x8400000
     cores:
     - main
     access:
@@ -2154,32 +5793,55 @@ variants:
     name: SRAM2
     range:
       start: 0x20040000
-      end: 0x20050000
+      end: 0x20060000
     cores:
     - main
   - !Ram
     name: SRAM3
     range:
-      start: 0x20050000
-      end: 0x200a0000
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
     cores:
     - main
   flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_1m_0c00
-- name: STM32H563AIIx
+  - stm32h5xx_4m_0800
+  - stm32h5xx_4m_0c00
+- name: STM32H5E4ZK
+  package_variants:
+  - STM32H5E4ZKJx
+  - STM32H5E4ZKTx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8100000
+      end: 0x8180000
     cores:
     - main
     access:
@@ -2188,13 +5850,88 @@ variants:
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8100000
+      start: 0x8180000
+      end: 0x8300000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20060000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_3m_0800
+  - stm32h5xx_3m_0c00
+- name: STM32H5E5IJ
+  package_variants:
+  - STM32H5E5IJKxQ
+  - STM32H5E5IJTxQ
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
       end: 0x8200000
     cores:
     - main
     access:
       write: false
       boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8200000
+      end: 0x8400000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
   - !Ram
     name: SRAM1
     range:
@@ -2206,32 +5943,55 @@ variants:
     name: SRAM2
     range:
       start: 0x20040000
-      end: 0x20050000
+      end: 0x20060000
     cores:
     - main
   - !Ram
     name: SRAM3
     range:
-      start: 0x20050000
-      end: 0x200a0000
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
     cores:
     - main
   flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H563AIIxQ
+  - stm32h5xx_4m_0800
+  - stm32h5xx_4m_0c00
+- name: STM32H5E5IK
+  package_variants:
+  - STM32H5E5IKKxQ
+  - STM32H5E5IKTxQ
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8100000
+      end: 0x8180000
     cores:
     - main
     access:
@@ -2240,60 +6000,82 @@ variants:
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8100000
+      start: 0x8180000
+      end: 0x8300000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20060000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_3m_0800
+  - stm32h5xx_3m_0c00
+- name: STM32H5E5LJ
+  package_variants:
+  - STM32H5E5LJHxQ
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
       end: 0x8200000
     cores:
     - main
     access:
       write: false
       boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H563IGKx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8080000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8080000
-      end: 0x8100000
+      start: 0x8200000
+      end: 0x8400000
     cores:
     - main
     access:
@@ -2310,32 +6092,54 @@ variants:
     name: SRAM2
     range:
       start: 0x20040000
-      end: 0x20050000
+      end: 0x20060000
     cores:
     - main
   - !Ram
     name: SRAM3
     range:
-      start: 0x20050000
-      end: 0x200a0000
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
     cores:
     - main
   flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_1m_0c00
-- name: STM32H563IGTx
+  - stm32h5xx_4m_0800
+  - stm32h5xx_4m_0c00
+- name: STM32H5E5LK
+  package_variants:
+  - STM32H5E5LKHxQ
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8080000
+      end: 0x8180000
     cores:
     - main
     access:
@@ -2344,8 +6148,8 @@ variants:
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8080000
-      end: 0x8100000
+      start: 0x8180000
+      end: 0x8300000
     cores:
     - main
     access:
@@ -2362,47 +6166,69 @@ variants:
     name: SRAM2
     range:
       start: 0x20040000
-      end: 0x20050000
+      end: 0x20060000
     cores:
     - main
   - !Ram
     name: SRAM3
     range:
-      start: 0x20050000
-      end: 0x200a0000
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
     cores:
     - main
   flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_1m_0c00
-- name: STM32H563IIKx
+  - stm32h5xx_3m_0800
+  - stm32h5xx_3m_0c00
+- name: STM32H5E5VJ
+  package_variants:
+  - STM32H5E5VJYxQ
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
       end: 0x8200000
     cores:
     - main
     access:
       write: false
       boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8200000
+      end: 0x8400000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
   - !Ram
     name: SRAM1
     range:
@@ -2414,32 +6240,54 @@ variants:
     name: SRAM2
     range:
       start: 0x20040000
-      end: 0x20050000
+      end: 0x20060000
     cores:
     - main
   - !Ram
     name: SRAM3
     range:
-      start: 0x20050000
-      end: 0x200a0000
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
     cores:
     - main
   flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H563IIKxQ
+  - stm32h5xx_4m_0800
+  - stm32h5xx_4m_0c00
+- name: STM32H5E5VK
+  package_variants:
+  - STM32H5E5VKYxQ
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8100000
+      end: 0x8180000
     cores:
     - main
     access:
@@ -2448,13 +6296,87 @@ variants:
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8100000
+      start: 0x8180000
+      end: 0x8300000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20060000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_3m_0800
+  - stm32h5xx_3m_0c00
+- name: STM32H5E5ZJ
+  package_variants:
+  - STM32H5E5ZJTx
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
       end: 0x8200000
     cores:
     - main
     access:
       write: false
       boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8200000
+      end: 0x8400000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
   - !Ram
     name: SRAM1
     range:
@@ -2466,32 +6388,54 @@ variants:
     name: SRAM2
     range:
       start: 0x20040000
-      end: 0x20050000
+      end: 0x20060000
     cores:
     - main
   - !Ram
     name: SRAM3
     range:
-      start: 0x20050000
-      end: 0x200a0000
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
     cores:
     - main
   flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H563IITx
+  - stm32h5xx_4m_0800
+  - stm32h5xx_4m_0c00
+- name: STM32H5E5ZK
+  package_variants:
+  - STM32H5E5ZKTx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8100000
+      end: 0x8180000
     cores:
     - main
     access:
@@ -2500,13 +6444,88 @@ variants:
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8100000
+      start: 0x8180000
+      end: 0x8300000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
+  - !Ram
+    name: SRAM1
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
+  - !Ram
+    name: SRAM2
+    range:
+      start: 0x20040000
+      end: 0x20060000
+    cores:
+    - main
+  - !Ram
+    name: SRAM3
+    range:
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
+    cores:
+    - main
+  flash_algorithms:
+  - stm32h5xx_3m_0800
+  - stm32h5xx_3m_0c00
+- name: STM32H5F4AJ
+  package_variants:
+  - STM32H5F4AJIx
+  - STM32H5F4AJIxQ
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 1
+  memory_map:
+  - !Nvm
+    name: BANK_1
+    range:
+      start: 0x8000000
       end: 0x8200000
     cores:
     - main
     access:
       write: false
       boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8200000
+      end: 0x8400000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
   - !Ram
     name: SRAM1
     range:
@@ -2518,47 +6537,72 @@ variants:
     name: SRAM2
     range:
       start: 0x20040000
-      end: 0x20050000
+      end: 0x20060000
     cores:
     - main
   - !Ram
     name: SRAM3
     range:
-      start: 0x20050000
-      end: 0x200a0000
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
     cores:
     - main
   flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H563IITxQ
+  - stm32h5xx_4m_0800
+  - stm32h5xx_4m_0c00
+- name: STM32H5F4IJ
+  package_variants:
+  - STM32H5F4IJKx
+  - STM32H5F4IJKxQ
+  - STM32H5F4IJTx
+  - STM32H5F4IJTxQ
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
       end: 0x8200000
     cores:
     - main
     access:
       write: false
       boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8200000
+      end: 0x8400000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
   - !Ram
     name: SRAM1
     range:
@@ -2570,94 +6614,65 @@ variants:
     name: SRAM2
     range:
       start: 0x20040000
-      end: 0x20050000
+      end: 0x20060000
     cores:
     - main
   - !Ram
     name: SRAM3
     range:
-      start: 0x20050000
-      end: 0x200a0000
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
     cores:
     - main
   flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H563MIYxQ
+  - stm32h5xx_4m_0800
+  - stm32h5xx_4m_0c00
+- name: STM32H5F4VJ
+  package_variants:
+  - STM32H5F4VJTx
+  - STM32H5F4VJTxQ
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
       end: 0x8200000
     cores:
     - main
     access:
       write: false
       boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H563RGTx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8080000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8080000
-      end: 0x8100000
+      start: 0x8200000
+      end: 0x8400000
     cores:
     - main
     access:
@@ -2674,99 +6689,72 @@ variants:
     name: SRAM2
     range:
       start: 0x20040000
-      end: 0x20050000
+      end: 0x20060000
     cores:
     - main
   - !Ram
     name: SRAM3
     range:
-      start: 0x20050000
-      end: 0x200a0000
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
     cores:
     - main
   flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_1m_0c00
-- name: STM32H563RGVx
+  - stm32h5xx_4m_0800
+  - stm32h5xx_4m_0c00
+- name: STM32H5F4ZJ
+  package_variants:
+  - STM32H5F4ZJJx
+  - STM32H5F4ZJJxQ
+  - STM32H5F4ZJTx
+  - STM32H5F4ZJTxQ
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8080000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8080000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_1m_0c00
-- name: STM32H563RITx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
       end: 0x8200000
     cores:
     - main
     access:
       write: false
       boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8200000
+      end: 0x8400000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
   - !Ram
     name: SRAM1
     range:
@@ -2778,94 +6766,65 @@ variants:
     name: SRAM2
     range:
       start: 0x20040000
-      end: 0x20050000
+      end: 0x20060000
     cores:
     - main
   - !Ram
     name: SRAM3
     range:
-      start: 0x20050000
-      end: 0x200a0000
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
     cores:
     - main
   flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H563RIVx
+  - stm32h5xx_4m_0800
+  - stm32h5xx_4m_0c00
+- name: STM32H5F5IJ
+  package_variants:
+  - STM32H5F5IJKxQ
+  - STM32H5F5IJTxQ
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
       end: 0x8200000
     cores:
     - main
     access:
       write: false
       boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H563VGTx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8080000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8080000
-      end: 0x8100000
+      start: 0x8200000
+      end: 0x8400000
     cores:
     - main
     access:
@@ -2882,47 +6841,69 @@ variants:
     name: SRAM2
     range:
       start: 0x20040000
-      end: 0x20050000
+      end: 0x20060000
     cores:
     - main
   - !Ram
     name: SRAM3
     range:
-      start: 0x20050000
-      end: 0x200a0000
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
     cores:
     - main
   flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_1m_0c00
-- name: STM32H563VITx
+  - stm32h5xx_4m_0800
+  - stm32h5xx_4m_0c00
+- name: STM32H5F5LJ
+  package_variants:
+  - STM32H5F5LJHxQ
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
       end: 0x8200000
     cores:
     - main
     access:
       write: false
       boot: true
+  - !Nvm
+    name: BANK_2
+    range:
+      start: 0x8200000
+      end: 0x8400000
+    cores:
+    - main
+    access:
+      write: false
+      boot: true
   - !Ram
     name: SRAM1
     range:
@@ -2934,94 +6915,64 @@ variants:
     name: SRAM2
     range:
       start: 0x20040000
-      end: 0x20050000
+      end: 0x20060000
     cores:
     - main
   - !Ram
     name: SRAM3
     range:
-      start: 0x20050000
-      end: 0x200a0000
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
     cores:
     - main
   flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H563VITxQ
+  - stm32h5xx_4m_0800
+  - stm32h5xx_4m_0c00
+- name: STM32H5F5VJ
+  package_variants:
+  - STM32H5F5VJYxQ
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
       end: 0x8200000
     cores:
     - main
     access:
       write: false
       boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H563ZGTx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8080000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8080000
-      end: 0x8100000
+      start: 0x8200000
+      end: 0x8400000
     cores:
     - main
     access:
@@ -3038,94 +6989,64 @@ variants:
     name: SRAM2
     range:
       start: 0x20040000
-      end: 0x20050000
+      end: 0x20060000
     cores:
     - main
   - !Ram
     name: SRAM3
     range:
-      start: 0x20050000
-      end: 0x200a0000
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
     cores:
     - main
   flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_1m_0c00
-- name: STM32H563ZITx
+  - stm32h5xx_4m_0800
+  - stm32h5xx_4m_0c00
+- name: STM32H5F5ZJ
+  package_variants:
+  - STM32H5F5ZJTx
   cores:
   - name: main
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     name: BANK_1
     range:
       start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
       end: 0x8200000
     cores:
     - main
     access:
       write: false
       boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H563ZITxQ
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
   - !Nvm
     name: BANK_2
     range:
-      start: 0x8100000
-      end: 0x8200000
+      start: 0x8200000
+      end: 0x8400000
     cores:
     - main
     access:
@@ -3142,707 +7063,54 @@ variants:
     name: SRAM2
     range:
       start: 0x20040000
-      end: 0x20050000
+      end: 0x20060000
     cores:
     - main
   - !Ram
     name: SRAM3
     range:
-      start: 0x20050000
-      end: 0x200a0000
+      start: 0x20060000
+      end: 0x200c0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM4
+    range:
+      start: 0x200c0000
+      end: 0x20120000
+    cores:
+    - main
+  - !Ram
+    name: SRAM5
+    range:
+      start: 0x20120000
+      end: 0x20180000
+    cores:
+    - main
+  - !Ram
+    name: BKPSRAM
+    range:
+      start: 0x40036400
+      end: 0x40037400
     cores:
     - main
   flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H573AIIx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
-      end: 0x8200000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H573AIIxQ
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
-      end: 0x8200000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H573IIKx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
-      end: 0x8200000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H573IIKxQ
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
-      end: 0x8200000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H573IITx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
-      end: 0x8200000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H573IITxQ
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
-      end: 0x8200000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H573MIYxQ
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
-      end: 0x8200000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H573RITx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
-      end: 0x8200000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H573RIVx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
-      end: 0x8200000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H573VITx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
-      end: 0x8200000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H573VITxQ
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
-      end: 0x8200000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H573ZITx
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
-      end: 0x8200000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
-- name: STM32H573ZITxQ
-  cores:
-  - name: main
-    type: armv8m
-    core_access_options: !Arm
-      ap: 1
-      psel: 0x0
-  memory_map:
-  - !Nvm
-    name: BANK_1
-    range:
-      start: 0x8000000
-      end: 0x8100000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Nvm
-    name: BANK_2
-    range:
-      start: 0x8100000
-      end: 0x8200000
-    cores:
-    - main
-    access:
-      write: false
-      boot: true
-  - !Ram
-    name: SRAM1
-    range:
-      start: 0x20000000
-      end: 0x20040000
-    cores:
-    - main
-  - !Ram
-    name: SRAM2
-    range:
-      start: 0x20040000
-      end: 0x20050000
-    cores:
-    - main
-  - !Ram
-    name: SRAM3
-    range:
-      start: 0x20050000
-      end: 0x200a0000
-    cores:
-    - main
-  flash_algorithms:
-  - stm32h5xx_2m_0800
-  - stm32h5xx_2m_0c00
+  - stm32h5xx_4m_0800
+  - stm32h5xx_4m_0c00
 flash_algorithms:
 - name: stm32h503_128k_0800
   description: STM32H503 128k NSecure Flash
   default: true
   instructions: ASBwR0DyBADA8gAACesAAYpoT/T8AxNgWfgAIE/0AEMTYBNoQ/AgAxNgv/NPj0loCWjJBwfQAL8J6wABAL9JaAloyQf40QAgcEcAABC1QPIEAcDyAAEJ6wEC0ukDw1JoT/D/PhJoDOtTDA7rUwPSBwPqAA4H0AC/CesBAgC/UmgSaNIH+NEJ6wECk2hP9PwEHGAEJG/wPwPI8gAEA+reE4RFiL8EJFn4AQAjRANgA2hD8CADA2C/80+PUGgCaNIHB9AAvwnrAQAAv0BoAmjSB/jRAGgQ9PwPCNAJ6wEAgGhP9PwBAWABIBC9AL8AIBC9cLVC8iADxPICA1ptSParHgLwf0JA8iMRT/YADLLxNE9A8gQCzPbvXsTyZ1HA9v8MwPIAAlTRA/EMBEn4AkAJ6wIEHR0D8RQGxOkBVkP4GBxD+Bjsv/NPj1loyQcE0AC/AL9ZaMkH+9FP8P8xw/iAEMP4hBDD+IgQw/iMEMP4gBHD+IQRw/iIEcP4jBFO9tBRzvIAAQAji2AM8eEDwfgMwAthASMLYAnrAgFJaAloyQcH0AC/CesCAQC/SWgJaMkH+NEJ6wIByGDc+AwAT/YAQsDy/zIC6oAiACAKYXC9AL8D8QgESfgCQAnrAgQD8RAFxOkBNUP4HBxD+Bzsv/NPjxloyQfP0AC/AL8ZaMkH+9HJ5wAAgLVA8gQOwPIADgnrDgNbaA8xG2gh8A8M2wcG0AnrDgEAv0loCWjJB/jRCesOAYloT/T8AwtgWfgOEAIjvPEADwtgHdARaAFgUWhBYJFogWDRaMFgv/NPjwnrDgFJaAto2wcB0AC/9+cJaBH0/A8L0RAwvPEQDALxEALj0Vn4DhAAIAhggL0AvwnrDgCAaE/0/AEBYAEggL1A8gQAwPIAAFn4ACAJ6wABASMTYL/zT49JaAloyQcG0AnrAAEAv0loCWjJB/jRACBwRwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-  load_address: 0x20000020
+  load_address: 0x20000008
   pc_init: 0xf1
   pc_uninit: 0x29d
   pc_program_page: 0x205
   pc_erase_sector: 0x4d
   pc_erase_all: 0x5
+  pc_blank_check: 0x1
   data_section_offset: 0x2d0
+  rtt_poll_interval: 0
   flash_properties:
     address_range:
       start: 0x8000000
@@ -3858,13 +7126,15 @@ flash_algorithms:
   description: STM32H5xx 2M NSecure Flash
   default: true
   instructions: sLVC8iADxPICA1ptSParHgLwf0JA8iMRT/YADLLxNE9A8hQCzPbvXsTyZ1HA9v8MwPIAAh3RQPIQBQPxDATA8gAFSfgFQBwdQPIMBUn4AkAD8RQEwPIABUn4BUBD+BgcQ/gY7L/zT49ZaMkHH9AAv/rnQPIQBQPxCATA8gAFSfgFQEDyDAUD8RAEwPIABUn4AjBJ+AVAQ/gcHEP4HOy/80+PAL8ZaMkHINAAv/rnT/D/McP4gBDD+IQQw/iIEMP4jBDD+IARw/iEEcP4iBHD+IwRTvbQUc7yAAEAI4tgDPHhA8H4DMALYQEjC2BZ+AIQCWjJBwbQAL8Av1n4AhAJaMkH+dFA8gQBwPIAAUn4AQDc+AwAT/YAQcDy/zFA8ggCAeqAIcDyAAIAIEn4AhCwvUDyEADA8gAAWfgAAAEhAWBA8hQAwPIAAL/zT49Z+AAQCWjJBwbQAL8Av1n4ABAJaMkH+dEAIHBHASBwR0DyDADA8gAAWfgAAE/0/AEBYEDyEADA8gAAWfgAAE/0AEEBYAFoQfAgAQFgQPIUAMDyAAC/80+PWfgAEAloyQcG0AC/AL9Z+AAQCWjJB/nRACBwRxC1QPIEAUDyCALA8gABwPIAAln4ARBZ+AIgT/D/PAHrUg5A8hQBwPIAAVn4ATAM61ICG2gCQNsHBtAAvwC/WfgBMBto2wf50UDyDAzA8gAMWfgMME/0/AQcYG/wPwMD6tISBCOGRUDyEADI8gADwPIAAIi/BCNZ+AAAGkQCYAJoQvAgAgJgv/NPjwC/WfgBAAJo0gcB0AC/+OcAaBD0/A8PvwAgWfgMAE/0/AEBYBi/ASAQvbC1QPIUA8DyAANZ+ANADzEkaCHwDwHkBwbQAL8Av1n4A0AkaOQH+dFA8gwMwPIADFn4DOBP9PwEzvgAQEDyEA7A8gAOWfgOQAIlJWDpsQC/FGgEYFRoRGCUaIRg1GjEYL/zT49Z+ANAJWjtBwLQAL/45wC/JGgU9PwPCdEQMBA5AvEQAuTRWfgOQAAgIGCwvVn4DABP9PwBAWABILC9AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-  load_address: 0x20000020
+  load_address: 0x20000008
   pc_init: 0x1
   pc_uninit: 0x131
   pc_program_page: 0x275
   pc_erase_sector: 0x1c1
   pc_erase_all: 0x16d
+  pc_blank_check: 0x169
   data_section_offset: 0x314
+  rtt_poll_interval: 0
   flash_properties:
     address_range:
       start: 0x8000000
@@ -3880,13 +7150,15 @@ flash_algorithms:
   description: STM32H5xx 1M Secure Flash
   default: true
   instructions: sLVC8iADxPICA1ptSParHgLwf0JA8iMRT/YADLLxNE9A8hQCzPbvXsTyZ1HA9v8MwPIAAh3RQPIQBQPxDATA8gAFSfgFQBwdQPIMBUn4AkAD8RQEwPIABUn4BUBD+BgcQ/gY7L/zT49ZaMkHH9AAv/rnQPIQBQPxCATA8gAFSfgFQEDyDAUD8RAEwPIABUn4AjBJ+AVAQ/gcHEP4HOy/80+PAL8ZaMkHINAAv/rnT/D/McP4gBDD+IQQw/iIEMP4jBDD+IARw/iEEcP4iBHD+IwRTvbQUc7yAAEAI4tgDPHhA8H4DMALYQEjC2BZ+AIQCWjJBwbQAL8Av1n4AhAJaMkH+dFA8gQBwPIAAUn4AQDc+AwAT/YAQcDy/zFA8ggCAeqAIcDyAAIAIEn4AhCwvUDyEADA8gAAWfgAAAEhAWBA8hQAwPIAAL/zT49Z+AAQCWjJBwbQAL8Av1n4ABAJaMkH+dEAIHBHASBwR0DyDADA8gAAWfgAAE/0/AEBYEDyEADA8gAAWfgAAE/0AEEBYAFoQfAgAQFgQPIUAMDyAAC/80+PWfgAEAloyQcG0AC/AL9Z+AAQCWjJB/nRACBwRxC1QPIEAUDyCALA8gABwPIAAln4ARBZ+AIgT/D/PAHrUg5A8hQBwPIAAVn4ATAM61ICG2gCQNsHBtAAvwC/WfgBMBto2wf50UDyDAzA8gAMWfgMME/0/AQcYG/wPwMD6tISBCOGRUDyEADI8gADwPIAAIi/BCNZ+AAAGkQCYAJoQvAgAgJgv/NPjwC/WfgBAAJo0gcB0AC/+OcAaBD0/A8PvwAgWfgMAE/0/AEBYBi/ASAQvbC1QPIUA8DyAANZ+ANADzEkaCHwDwHkBwbQAL8Av1n4A0AkaOQH+dFA8gwMwPIADFn4DOBP9PwEzvgAQEDyEA7A8gAOWfgOQAIlJWDpsQC/FGgEYFRoRGCUaIRg1GjEYL/zT49Z+ANAJWjtBwLQAL/45wC/JGgU9PwPCdEQMBA5AvEQAuTRWfgOQAAgIGCwvVn4DABP9PwBAWABILC9AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-  load_address: 0x20000020
+  load_address: 0x20000008
   pc_init: 0x1
   pc_uninit: 0x131
   pc_program_page: 0x275
   pc_erase_sector: 0x1c1
   pc_erase_all: 0x16d
+  pc_blank_check: 0x169
   data_section_offset: 0x314
+  rtt_poll_interval: 0
   flash_properties:
     address_range:
       start: 0xc000000
@@ -3902,17 +7174,115 @@ flash_algorithms:
   description: STM32H5xx 2M Secure Flash
   default: true
   instructions: ASBwR0DyDADA8gAAWfgAAE/0/AEBYEDyEADA8gAAWfgAAE/0AEEBYAFoQfAgAQFgQPIUAMDyAAC/80+PWfgAEAloyQcG0AC/AL9Z+AAQCWjJB/nRACBwRxC1QPIEAUDyCALA8gABwPIAAln4ARBZ+AIgT/D/PAHrUg5A8hQBwPIAAVn4ATAM61ICG2gCQNsHBtAAvwC/WfgBMBto2wf50UDyDAzA8gAMWfgMME/0/AQcYG/wPwMD6tISBCOGRUDyEADI8gADwPIAAIi/BCNZ+AAAGkQCYAJoQvAgAgJgv/NPjwC/WfgBAAJo0gcB0AC/+OcAaBD0/A8PvwAgWfgMAE/0/AEBYBi/ASAQvbC1QvIgA8TyAgNabUj2qx4C8H9CQPIjEU/2AAyy8TRPQPIUAsz2717E8mdRwPb/DMDyAAId0UDyEAUD8QwEwPIABUn4BUAcHUDyDAVJ+AJAA/EUBMDyAAVJ+AVAQ/gYHEP4GOy/80+PWWjJBx/QAL/650DyEAUD8QgEwPIABUn4BUBA8gwFA/EQBMDyAAVJ+AIwSfgFQEP4HBxD+Bzsv/NPjwC/GWjJByDQAL/650/w/zHD+IAQw/iEEMP4iBDD+IwQw/iAEcP4hBHD+IgRw/iMEU720FHO8gABACOLYAzx4QPB+AzAC2EBIwtgWfgCEAloyQcG0AC/AL9Z+AIQCWjJB/nRQPIEAcDyAAFJ+AEA3PgMAE/2AEHA8v8xQPIIAgHqgCHA8gACACBJ+AIQsL2wtUDyFAPA8gADWfgDQA8xJGgh8A8B5AcG0AC/AL9Z+ANAJGjkB/nRQPIMDMDyAAxZ+AzgT/T8BM74AEBA8hAOwPIADln4DkACJSVg6bEAvxRoBGBUaERglGiEYNRoxGC/80+PWfgDQCVo7QcC0AC/+OcAvyRoFPT8DwnREDAQOQLxEALk0Vn4DkAAICBgsL1Z+AwAT/T8AQFgASCwvQAAQPIQAMDyAABZ+AAAASEBYEDyFADA8gAAv/NPj1n4ABAJaMkHBtAAvwC/WfgAEAloyQf50QAgcEcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-  load_address: 0x20000020
+  load_address: 0x20000008
   pc_init: 0x10d
   pc_uninit: 0x2dd
   pc_program_page: 0x23d
   pc_erase_sector: 0x59
   pc_erase_all: 0x5
+  pc_blank_check: 0x1
   data_section_offset: 0x314
+  rtt_poll_interval: 0
   flash_properties:
     address_range:
       start: 0xc000000
       end: 0xc200000
+    page_size: 0x400
+    erased_byte_value: 0xff
+    program_page_timeout: 400
+    erase_sector_timeout: 400
+    sectors:
+    - size: 0x2000
+      address: 0x0
+- name: stm32h5xx_4m_0800
+  description: STM32H5xx 4M NSecure Flash
+  default: true
+  instructions: ELVC8iACxPICAnK2U22ERgPwf0Cw8TRPQPIUAMDyAAAp0RFGUfgMP0DyEATA8gAESfgEEKHxCARJ+ABAQPIMBAgxwPIABNsHSfgEEAvQQPIjEcTyZ1FC+BgcSParEcz271FC+Bgcv/NPjwC/UWjJByvQAL/65xNGU/gI70DyEAHA8gABQPIMBEn4ATAC8RABwPIABF/qznNJ+AAgSfgEEAvQQPIjEcTyZ1FC+BwcSParEcz271FC+Bwcv/NPjwC/EWjJBzXQAL/650/w/zHC+IAQwviEEML4iBDC+IwQwviQEML4lBDC+JgQwvicEML4gBHC+IQRwviIEcL4jBHC+JARwviUEcL4mBHC+JwRTvbQUc7yAAEAIopgT/YAAsD2/wLKYOEyCmEBIgpgAeAAvwC/WfgAEAloyQf50UDyCADA8gAAASEJ+AAQQPIEAcDyAAEAIEn4AcAQvQC/QPIQAMDyAABZ+AAAASEBYEDyFAC/80+PwPIAAAHgAL8Av1n4ABAJaMkHBL8AIHBH9ucAvwEgcEdA8gwAwPIAAFn4AABP9PwBAWBA8hAAwPIAAFn4AABP9ABBAWABaEHwIAEBYEDyFAC/80+PwPIAAAHgAL8Av1n4ABAJaMkHBL8AIHBH9ucAvxC1QPIEAUDyCALA8gABwPIAAhn4AiBZ+AHgQPIUAcDyAAEAKhi/DvUAHk7yAAJZ+AEwz/b/chi/T/T/EhtoAkDbB0/q0hIF0AC/WfgBMBto2wf50UDyDAzA8gAMWfgMMIZFQPIQAE/0/ATA8gAAHGCYvwLxAEJZ+AAAQvAEAgJgAmhC8CACAmC/80+PWfgBAAJo0gcB0AC/+OcAaBD0/A8PvwAgWfgMAE/0/AEBYBi/ASAQvbC1QPIUA8DyAANZ+ANADzEkaCHwDwHkBwbQAL8Av1n4A0AkaOQH+dFA8gwMwPIADFn4DOBP9PwEzvgAQEDyEA7A8gAOWfgOQAIlJWDpsQC/FGgEYFRoRGCUaIRg1GjEYL/zT49Z+ANAJWjtBwLQAL/45wC/JGgU9PwPCdEQMBA5AvEQAuTRWfgOQAAgIGCwvVn4DABP9PwBAWABILC9AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  load_address: 0x20000008
+  pc_init: 0x1
+  pc_uninit: 0x15d
+  pc_program_page: 0x299
+  pc_erase_sector: 0x1e5
+  pc_erase_all: 0x195
+  pc_blank_check: 0x191
+  data_section_offset: 0x338
+  rtt_poll_interval: 0
+  flash_properties:
+    address_range:
+      start: 0x8000000
+      end: 0x8400000
+    page_size: 0x400
+    erased_byte_value: 0xff
+    program_page_timeout: 400
+    erase_sector_timeout: 400
+    sectors:
+    - size: 0x2000
+      address: 0x0
+- name: stm32h5xx_4m_0c00
+  description: STM32H5xx 4M Secure Flash
+  default: true
+  instructions: ELVC8iACxPICAnK2U22ERgPwf0Cw8TRPQPIUAMDyAAAp0RFGUfgMP0DyEATA8gAESfgEEKHxCARJ+ABAQPIMBAgxwPIABNsHSfgEEAvQQPIjEcTyZ1FC+BgcSParEcz271FC+Bgcv/NPjwC/UWjJByvQAL/65xNGU/gI70DyEAHA8gABQPIMBEn4ATAC8RABwPIABF/qznNJ+AAgSfgEEAvQQPIjEcTyZ1FC+BwcSParEcz271FC+Bwcv/NPjwC/EWjJBzXQAL/650/w/zHC+IAQwviEEML4iBDC+IwQwviQEML4lBDC+JgQwvicEML4gBHC+IQRwviIEcL4jBHC+JARwviUEcL4mBHC+JwRTvbQUc7yAAEAIopgT/YAAsD2/wLKYOEyCmEBIgpgAeAAvwC/WfgAEAloyQf50UDyCADA8gAAASEJ+AAQQPIEAcDyAAEAIEn4AcAQvQC/QPIQAMDyAABZ+AAAASEBYEDyFAC/80+PwPIAAAHgAL8Av1n4ABAJaMkHBL8AIHBH9ucAvwEgcEdA8gwAwPIAAFn4AABP9PwBAWBA8hAAwPIAAFn4AABP9ABBAWABaEHwIAEBYEDyFAC/80+PwPIAAAHgAL8Av1n4ABAJaMkHBL8AIHBH9ucAvxC1QPIEAUDyCALA8gABwPIAAhn4AiBZ+AHgQPIUAcDyAAEAKhi/DvUAHk7yAAJZ+AEwz/b/chi/T/T/EhtoAkDbB0/q0hIF0AC/WfgBMBto2wf50UDyDAzA8gAMWfgMMIZFQPIQAE/0/ATA8gAAHGCYvwLxAEJZ+AAAQvAEAgJgAmhC8CACAmC/80+PWfgBAAJo0gcB0AC/+OcAaBD0/A8PvwAgWfgMAE/0/AEBYBi/ASAQvbC1QPIUA8DyAANZ+ANADzEkaCHwDwHkBwbQAL8Av1n4A0AkaOQH+dFA8gwMwPIADFn4DOBP9PwEzvgAQEDyEA7A8gAOWfgOQAIlJWDpsQC/FGgEYFRoRGCUaIRg1GjEYL/zT49Z+ANAJWjtBwLQAL/45wC/JGgU9PwPCdEQMBA5AvEQAuTRWfgOQAAgIGCwvVn4DABP9PwBAWABILC9AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  load_address: 0x20000008
+  pc_init: 0x1
+  pc_uninit: 0x15d
+  pc_program_page: 0x299
+  pc_erase_sector: 0x1e5
+  pc_erase_all: 0x195
+  pc_blank_check: 0x191
+  data_section_offset: 0x338
+  rtt_poll_interval: 0
+  flash_properties:
+    address_range:
+      start: 0xc000000
+      end: 0xc400000
+    page_size: 0x400
+    erased_byte_value: 0xff
+    program_page_timeout: 400
+    erase_sector_timeout: 400
+    sectors:
+    - size: 0x2000
+      address: 0x0
+- name: stm32h5xx_3m_0800
+  description: STM32H5xx 3M NSecure Flash
+  default: true
+  instructions: sLVC8iADxPICA3K2Wm1P9gAMAvB/QrLxNE9A8hQCwPb/DMDyAAIZRifRUfgMX0DyEATA8gAESfgEEKHxCARJ+AJAQPIMBAgxwPIABO0HSfgEEAvQQPIjEcTyZ1FD+BgcSParEcz271FD+Bgcv/NPj1loyQcp0AC/+udR+AjvQPIQBMDyAARA8gwFSfgEEAPxEAHA8gAFX+rOdEn4AjBJ+AUQC9BA8iMRxPJnUUP4HBxI9qsRzPbvUUP4HBy/80+PGWjJByvQAL/650/w/zHD+IAQw/iEEMP4iBDD+IwQw/iQEMP4lBDD+IARw/iEEcP4iBHD+IwRw/iQEcP4lBFO9tBRzvIAAQAji2AM8eEDwfgMwAthASMLYAHgAL8Av1n4AhAJaMkH+dFA8gQBwPIAAUn4AQDc+AwAT/YAQcDy/zFA8ggCAeqAIcDyAAIAIEn4AhCwvUDyEADA8gAAWfgAAAEhAWBA8hQAv/NPj8DyAAAB4AC/AL9Z+AAQCWjJBwS/ACBwR/bnAL8BIHBHQPIMAMDyAABZ+AAAT/T8AQFgQPIQAMDyAABZ+AAAT/QAQQFgAWhB8CABAWBA8hQAv/NPj8DyAAAB4AC/AL9Z+AAQCWjJBwS/ACBwR/bnAL8QtUDyBAFA8ggCwPIAAcDyAAJZ+AEQWfgCIE/w/zwB61IOQPIUAcDyAAFZ+AEwDOtSAhtoAkDbBwbQAL8Av1n4ATAbaNsH+dFA8gwMwPIADFn4DDBP9PwEHGBv8D8DA+rSEgQjhkVA8hAAyPIAA8DyAACIvwQjWfgAABpEAmACaELwIAICYL/zT48Av1n4AQACaNIHAdAAv/jnAGgQ9PwPD78AIFn4DABP9PwBAWAYvwEgEL2wtUDyFAPA8gADWfgDQA8xJGgh8A8B5AcG0AC/AL9Z+ANAJGjkB/nRQPIMDMDyAAxZ+AzgT/T8BM74AEBA8hAOwPIADln4DkACJSVg6bEAvxRoBGBUaERglGiEYNRoxGC/80+PWfgDQCVo7QcC0AC/+OcAvyRoFPT8DwnREDAQOQLxEALk0Vn4DkAAICBgsL1Z+AwAT/T8AQFgASCwvQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+  load_address: 0x20000008
+  pc_init: 0x1
+  pc_uninit: 0x155
+  pc_program_page: 0x291
+  pc_erase_sector: 0x1dd
+  pc_erase_all: 0x18d
+  pc_blank_check: 0x189
+  data_section_offset: 0x330
+  rtt_poll_interval: 0
+  flash_properties:
+    address_range:
+      start: 0x8000000
+      end: 0x8300000
+    page_size: 0x400
+    erased_byte_value: 0xff
+    program_page_timeout: 400
+    erase_sector_timeout: 400
+    sectors:
+    - size: 0x2000
+      address: 0x0
+- name: stm32h5xx_3m_0c00
+  description: STM32H5xx 3M Secure Flash
+  default: true
+  instructions: sLVC8iADxPICA3K2Wm1P9gAMAvB/QrLxNE9A8hQCwPb/DMDyAAIZRifRUfgMX0DyEATA8gAESfgEEKHxCARJ+AJAQPIMBAgxwPIABO0HSfgEEAvQQPIjEcTyZ1FD+BgcSParEcz271FD+Bgcv/NPj1loyQcp0AC/+udR+AjvQPIQBMDyAARA8gwFSfgEEAPxEAHA8gAFX+rOdEn4AjBJ+AUQC9BA8iMRxPJnUUP4HBxI9qsRzPbvUUP4HBy/80+PGWjJByvQAL/650/w/zHD+IAQw/iEEMP4iBDD+IwQw/iQEMP4lBDD+IARw/iEEcP4iBHD+IwRw/iQEcP4lBFO9tBRzvIAAQAji2AM8eEDwfgMwAthASMLYAHgAL8Av1n4AhAJaMkH+dFA8gQBwPIAAUn4AQDc+AwAT/YAQcDy/zFA8ggCAeqAIcDyAAIAIEn4AhCwvUDyEADA8gAAWfgAAAEhAWBA8hQAv/NPj8DyAAAB4AC/AL9Z+AAQCWjJBwS/ACBwR/bnAL8BIHBHQPIMAMDyAABZ+AAAT/T8AQFgQPIQAMDyAABZ+AAAT/QAQQFgAWhB8CABAWBA8hQAv/NPj8DyAAAB4AC/AL9Z+AAQCWjJBwS/ACBwR/bnAL8QtUDyBAFA8ggCwPIAAcDyAAJZ+AEQWfgCIE/w/zwB61IOQPIUAcDyAAFZ+AEwDOtSAhtoAkDbBwbQAL8Av1n4ATAbaNsH+dFA8gwMwPIADFn4DDBP9PwEHGBv8D8DA+rSEgQjhkVA8hAAyPIAA8DyAACIvwQjWfgAABpEAmACaELwIAICYL/zT48Av1n4AQACaNIHAdAAv/jnAGgQ9PwPD78AIFn4DABP9PwBAWAYvwEgEL2wtUDyFAPA8gADWfgDQA8xJGgh8A8B5AcG0AC/AL9Z+ANAJGjkB/nRQPIMDMDyAAxZ+AzgT/T8BM74AEBA8hAOwPIADln4DkACJSVg6bEAvxRoBGBUaERglGiEYNRoxGC/80+PWfgDQCVo7QcC0AC/+OcAvyRoFPT8DwnREDAQOQLxEALk0Vn4DkAAICBgsL1Z+AwAT/T8AQFgASCwvQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+  load_address: 0x20000008
+  pc_init: 0x1
+  pc_uninit: 0x155
+  pc_program_page: 0x291
+  pc_erase_sector: 0x1dd
+  pc_erase_all: 0x18d
+  pc_blank_check: 0x189
+  data_section_offset: 0x330
+  rtt_poll_interval: 0
+  flash_properties:
+    address_range:
+      start: 0xc000000
+      end: 0xc300000
     page_size: 0x400
     erased_byte_value: 0xff
     program_page_timeout: 400

@@ -1,13 +1,14 @@
 use std::path::PathBuf;
 use std::{fmt::Write, path::Path};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use clap::CommandFactory;
 use clap_complete::{
-    generate,
-    shells::{Bash, PowerShell, Zsh},
-    Generator, Shell,
+    Generator, Shell, generate,
+    shells::{Bash, Fish, PowerShell, Zsh},
 };
+use probe_rs::config::Registry;
+use probe_rs::probe::ProbeTransport;
 use probe_rs::probe::list::Lister;
 
 use crate::Cli;
@@ -32,8 +33,8 @@ impl Cmd {
             .ok_or_else(|| anyhow!("The current shell could not be determined. Please specify a shell with the --shell argument."))?;
 
         match &self.kind {
-            CompleteKind::Install => {
-                self.install(shell)?;
+            CompleteKind::Install { manual } => {
+                self.install(shell, *manual)?;
             }
             CompleteKind::ProbeList { input } => {
                 self.probe_list(lister, input)?;
@@ -50,7 +51,7 @@ impl Cmd {
     ///
     /// If the shell cannot be determined or the auto-install is not implemented yet,
     /// the function prints the script with instructions for the user.
-    pub fn install(&self, shell: Shell) -> Result<()> {
+    pub fn install(&self, shell: Shell, manual: bool) -> Result<()> {
         let mut command = <Cli as CommandFactory>::command();
         let path: PathBuf = std::env::args_os().next().unwrap().into();
         let name = path.file_name().unwrap().to_str().unwrap();
@@ -62,12 +63,20 @@ impl Cmd {
 
         let file_name = shell.file_name(BIN_NAME);
 
+        if manual {
+            println!("{script}");
+            return Ok(());
+        }
+
         match shell {
             Shell::Zsh => {
                 Zsh.install(&file_name, &script)?;
             }
+            Shell::Fish => {
+                Fish.install(&file_name, &script)?;
+            }
             Shell::Bash => {
-                Zsh.install(&file_name, &script)?;
+                Bash.install(&file_name, &script)?;
             }
             Shell::PowerShell => {
                 PowerShell.install(&file_name, &script)?;
@@ -99,7 +108,14 @@ impl Cmd {
 #[clap(verbatim_doc_comment)]
 pub enum CompleteKind {
     /// Installs the autocomplete script for the correct shell.
-    Install,
+    Install {
+        /// Just print the script to stdout if this flag is active.
+        ///
+        /// This is useful for packaging probe-rs for installers that have their
+        /// own autocomplete packaging mechanisms.
+        #[clap(short, long)]
+        manual: bool,
+    },
     /// Lists the probes that are currently plugged in in a way that the shell understands.
     ProbeList {
         /// The already entered user input that will be used to filter the list.
@@ -119,7 +135,7 @@ pub enum CompleteKind {
 /// Output will be one line per chip and print the full name probe-rs expects.
 pub fn list_chips(starts_with: &str) -> Result<String> {
     let mut output = String::new();
-    for family in probe_rs::config::families() {
+    for family in Registry::from_builtin_families().families() {
         for variant in family.variants() {
             if variant.name.starts_with(starts_with) {
                 writeln!(output, "{}", variant.name)?;
@@ -138,15 +154,19 @@ pub fn list_probes(lister: &Lister, starts_with: &str) -> Result<String> {
     let probes = lister.list_all();
     for probe in probes {
         if probe.identifier.starts_with(starts_with) {
+            // Only USB probes are found by listing.
+            let ProbeTransport::Usb(usb) = &probe.transport else {
+                continue;
+            };
             writeln!(
                 &mut output,
                 "{vid:04x}\\:{pid:04x}{sn}B[{id}B]",
-                vid = probe.vendor_id,
-                pid = probe.product_id,
-                sn = probe
+                vid = usb.vendor_id,
+                pid = usb.product_id,
+                sn = usb
                     .serial_number
                     .clone()
-                    .map_or("".to_owned(), |v| format!("\\:{}", v)),
+                    .map_or("".to_owned(), |v| format!("\\:{v}")),
                 id = probe.identifier,
             )?;
         }
@@ -249,21 +269,76 @@ impl ShellExt for Zsh {
         };
 
         let path = dir.home_dir().join(".zfunc/").join(file_name);
+        write_script(&path, script)?;
+        use std::io::Write;
+
+        // Check if .zfunc is in FPATH
+        if let Ok(fpath) = std::env::var("FPATH")
+            && !fpath.split(':').any(|p| p == path.to_str().unwrap())
+        {
+            let zshrc_path = dir.home_dir().join(".zshrc");
+            let export_cmd = r#"
+# Add .zfunc to FPATH for autocompletion
+export FPATH="$HOME/.zfunc:$FPATH"
+"#;
+            let result = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&zshrc_path)
+                .and_then(|mut file| writeln!(file, "{export_cmd}"))
+                .context("Failed to update .zshrc with FPATH");
+
+            match result {
+                Ok(_) => eprintln!("Added .zfunc to FPATH in .zshrc. Please reload your zsh."),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    eprintln!("Please add the following line to your .zshrc manually:");
+                    eprintln!("{export_cmd}");
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl ShellExt for Fish {
+    fn install(&self, file_name: &str, script: &str) -> Result<()> {
+        let xdg_config = match std::env::var("XDG_DATA_HOME") {
+            Ok(s) => PathBuf::from(s),
+            Err(_) => {
+                let Some(dir) = directories::UserDirs::new() else {
+                    println!("{script}");
+                    eprintln!("The user home directory could not be located.");
+                    eprintln!(
+                        "Write the script to ~/.local/share/fish/vendor_completions.d/{file_name}"
+                    );
+                    return Ok(());
+                };
+
+                dir.home_dir().join(".local").join("share")
+            }
+        };
+
+        let path = xdg_config
+            .join("fish")
+            .join("vendor_completions.d")
+            .join(file_name);
         write_script(&path, script)
     }
 }
 
 impl ShellExt for Bash {
     fn install(&self, file_name: &str, script: &str) -> Result<()> {
+        const DEST: &str = ".local/share/bash-completion/completions/";
         let Some(dir) = directories::UserDirs::new() else {
             println!("{script}");
             eprintln!("The user home directory could not be located.");
-            eprintln!("Write the script to ~/.bash_completion/{file_name}");
+            eprintln!("Write the script to ~/{DEST}/{file_name}");
             eprintln!("Install the autocompletion by reloading the bash");
             return Ok(());
         };
 
-        let path = dir.home_dir().join(".bash_completions/").join(file_name);
+        let path = dir.home_dir().join(DEST).join(file_name);
         write_script(&path, script)
     }
 }
@@ -274,7 +349,9 @@ impl ShellExt for PowerShell {
             println!("{script}");
             eprintln!("The user home directory could not be located.");
             eprintln!("Write the script to ~\\Documents\\WindowsPowerShell\\{file_name}");
-            eprintln!("Install the autocompletion with `Import-Module ~\\Documents\\WindowsPowerShell\\{file_name}`");
+            eprintln!(
+                "Install the autocompletion with `Import-Module ~\\Documents\\WindowsPowerShell\\{file_name}`"
+            );
             return Ok(());
         };
         let path = dir
@@ -291,15 +368,28 @@ impl ShellExt for PowerShell {
 }
 
 fn write_script(path: &Path, script: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.exists()
+        && let Err(e) = std::fs::create_dir_all(parent).context("Failed to create directory")
+    {
+        println!("{script}");
+        eprintln!("Creating the parent directories failed: {e}");
+        eprintln!(
+            "Please create the parent directories and write the above script to {} manually",
+            path.display()
+        );
+        return Err(e);
+    }
+
     let res = std::fs::write(path, script);
     if res.is_err() {
         println!("{script}");
-        println!("Writing the autocompletion script failed");
-        println!(
+        eprintln!("Writing the autocompletion script failed");
+        eprintln!(
             "Please write the above script to {} manually",
             path.display()
         );
     }
 
-    res.context("Writing th script failed")
+    res.context("Writing the script failed")
 }

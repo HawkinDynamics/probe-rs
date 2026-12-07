@@ -4,7 +4,7 @@
 //! This module provides access and control of the trace funnel CoreSight component block.
 use super::DebugComponentInterface;
 use crate::architecture::arm::memory::romtable::CoresightComponent;
-use crate::architecture::arm::{ArmError, ArmProbeInterface};
+use crate::architecture::arm::{ArmDebugInterface, ArmError};
 use crate::memory_mapped_bitfield_register;
 
 const REGISTER_OFFSET_ACCESS: u32 = 0xFB0;
@@ -12,13 +12,13 @@ const REGISTER_OFFSET_ACCESS: u32 = 0xFB0;
 /// Trace funnel unit
 pub struct TraceFunnel<'a> {
     component: &'a CoresightComponent,
-    interface: &'a mut dyn ArmProbeInterface,
+    interface: &'a mut dyn ArmDebugInterface,
 }
 
 impl<'a> TraceFunnel<'a> {
     /// Construct a new TraceFunnel component.
     pub fn new(
-        interface: &'a mut dyn ArmProbeInterface,
+        interface: &'a mut dyn ArmDebugInterface,
         component: &'a CoresightComponent,
     ) -> Self {
         TraceFunnel {
@@ -51,7 +51,7 @@ memory_mapped_bitfield_register! {
     /// The control register is described in "DDI0314H CoreSight Components Technical Reference
     /// Manual" on page 7-5.
     #[derive(Default)]
-    pub struct Control(u32);
+    pub struct Control(pub u32);
     0x00, "CSTF/CTRL",
     impl From;
 

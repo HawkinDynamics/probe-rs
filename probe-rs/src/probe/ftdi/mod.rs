@@ -2,51 +2,89 @@
 use crate::{
     architecture::{
         arm::{
-            communication_interface::{DapProbe, UninitializedArmProbe},
-            ArmCommunicationInterface,
+            ArmCommunicationInterface, ArmDebugInterface, ArmError, sequences::ArmDebugSequence,
         },
-        riscv::{communication_interface::RiscvInterfaceBuilder, dtm::jtag_dtm::JtagDtmBuilder},
+        riscv::{
+            communication_interface::{RiscvError, RiscvInterfaceBuilder},
+            dtm::jtag_dtm::JtagDtmBuilder,
+        },
         xtensa::communication_interface::{
-            XtensaCommunicationInterface, XtensaDebugInterfaceState,
+            XtensaCommunicationInterface, XtensaDebugInterfaceState, XtensaError,
         },
     },
     probe::{
-        arm_debug_interface::{ProbeStatistics, RawProtocolIo, SwdSettings},
-        common::{JtagDriverState, RawJtagIo},
-        DebugProbe, DebugProbeError, DebugProbeInfo, DebugProbeSelector, JTAGAccess,
-        ProbeCreationError, ProbeFactory, ScanChainElement, WireProtocol,
+        BitbangSwd, DebugProbe, DebugProbeError, DebugProbeInfo, DebugProbeSelector,
+        IoSequenceItem, JtagChain, JtagChainAccess, JtagChainState, JtagOp, JtagProbe,
+        ProbeCreationError, ProbeFactory, ProbeTransport, ResetLine, SwdProbe, SwdSettings,
+        UsbProbeInfo, UsbSelector, WireProtocol,
+        jtag::{Step, TapState, distribute_captures, walk_batch},
+        list::{ProbeListItem, usb_probe_accessibility},
+        queue::{BatchExecutionError, Results},
+        swd::output_levels,
+        target_serial::{HostSerialPort, SerialSettings, TargetSerial},
+        usb_util::UsbSerialFilter,
     },
 };
 use bitvec::prelude::*;
-use nusb::DeviceInfo;
+use nusb::{DeviceInfo, MaybeFuture};
+use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
-    iter,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 mod command_compacter;
 mod ftdaye;
 
+use crate::probe::Batch;
+
 use command_compacter::Command;
-use ftdaye::{error::FtdiError, ChipType};
+use ftdaye::{ChipType, error::FtdiError};
 
 #[derive(Debug)]
 struct JtagAdapter {
     device: ftdaye::Device,
     speed_khz: u32,
 
-    command: Command,
     commands: Vec<u8>,
+
+    /// For each command that captures bits, stores how many bits are captured.
     in_bit_counts: Vec<usize>,
-    in_bits: BitVec<u8, Lsb0>,
+    in_bits: BitVec,
     ftdi: FtdiProperties,
 }
 
 impl JtagAdapter {
-    fn open(ftdi: FtdiDevice, usb_device: DeviceInfo) -> Result<Self, DebugProbeError> {
+    /// Map a USB interface number from `--probe VID:PID-INTERFACE` to an FTDI channel.
+    ///
+    /// Multi-channel FTDI chips (FT2232H, FT4232H) expose each channel as a
+    /// separate USB interface. The mapping is: 0 = Channel A, 1 = Channel B,
+    /// 2 = Channel C, 3 = Channel D. Defaults to Channel A when no interface
+    /// is specified.
+    fn map_interface(usb_interface: Option<u8>) -> ftdaye::Interface {
+        match usb_interface {
+            Some(0) | None => ftdaye::Interface::A,
+            Some(1) => ftdaye::Interface::B,
+            Some(2) => ftdaye::Interface::C,
+            Some(3) => ftdaye::Interface::D,
+            Some(n) => {
+                tracing::warn!(
+                    "FTDI interface number {n} is out of range (0..=3), defaulting to Channel A"
+                );
+                ftdaye::Interface::A
+            }
+        }
+    }
+
+    fn open(
+        ftdi: FtdiDevice,
+        usb_device: DeviceInfo,
+        usb_interface: Option<u8>,
+    ) -> Result<Self, DebugProbeError> {
+        let interface = Self::map_interface(usb_interface);
         let device = ftdaye::Builder::new()
-            .with_interface(ftdaye::Interface::A)
+            .with_interface(interface)
             .with_read_timeout(Duration::from_secs(5))
             .with_write_timeout(Duration::from_secs(5))
             .usb_open(usb_device)?;
@@ -56,7 +94,6 @@ impl JtagAdapter {
         Ok(Self {
             device,
             speed_khz: 1000,
-            command: Command::default(),
             commands: vec![],
             in_bit_counts: vec![],
             in_bits: BitVec::new(),
@@ -74,12 +111,7 @@ impl JtagAdapter {
         let mut junk = vec![];
         let _ = self.device.read_to_end(&mut junk);
 
-        // TMS starts high
-        let output = 0x0008;
-
-        // TMS, TDO and TCK are outputs
-        let direction = 0x000b;
-
+        let (output, direction) = self.pin_layout();
         self.device.set_pins(output, direction)?;
 
         self.apply_clock_speed(self.speed_khz)?;
@@ -87,6 +119,30 @@ impl JtagAdapter {
         self.device.disable_loopback()?;
 
         Ok(())
+    }
+
+    fn pin_layout(&self) -> (u16, u16) {
+        let (output, direction) = match (
+            self.device.vendor_id(),
+            self.device.product_id(),
+            self.device.product_string().unwrap_or(""),
+        ) {
+            // Digilent HS3
+            (0x0403, 0x6014, "Digilent USB Device") => (0x2088, 0x308b),
+            // Digilent HS2
+            (0x0403, 0x6014, "Digilent Adept USB Device") => (0x00e8, 0x60eb),
+            // Digilent HS1
+            (0x0403, 0x6010, "Digilent Adept USB Device") => (0x0088, 0x008b),
+            // Built-in Digilent HS1 (on-board)
+            (0x0403, 0x6010, "Digilent USB Device") => (0x0088, 0x008b),
+            // TinCanTools Flyswatter2
+            (0x0403, 0x6010, "Flyswatter2") => (0x0538, 0x057b),
+            // Other devices:
+            // TMS starts high
+            // TMS, TDO and TCK are outputs
+            _ => (0x0008, 0x000b),
+        };
+        (output, direction)
     }
 
     fn speed_khz(&self) -> u32 {
@@ -108,7 +164,7 @@ impl JtagAdapter {
         }
 
         // If `speed_khz` is not a divisor of the maximum supported speed, we need to round up
-        let is_exact = self.ftdi.max_clock % speed_khz == 0;
+        let is_exact = self.ftdi.max_clock.is_multiple_of(speed_khz);
 
         // If `speed_khz` is 0, use the maximum supported speed
         let divisor =
@@ -135,38 +191,35 @@ impl JtagAdapter {
         }
 
         let mut t0 = Instant::now();
-        let timeout = Duration::from_millis(10);
+        let timeout = Duration::from_millis(100);
 
-        let mut reply = Vec::with_capacity(self.in_bit_counts.len());
-        while reply.len() < self.in_bit_counts.len() {
+        let expected_bits = std::mem::take(&mut self.in_bit_counts);
+        let reply_slots = expected_bits.len();
+
+        // Read the exact number of bytes that the commands make. A read of more bytes gets only a
+        // status message from the device, and the device sends a status message only one time in
+        // each period of the latency timer. Such a read is therefore very slow.
+        let mut reply = vec![0; reply_slots];
+        let mut received = 0;
+        while received < reply_slots {
             let read = self
                 .device
-                .read_to_end(&mut reply)
+                .read(&mut reply[received..])
                 .map_err(FtdiError::from)?;
+
+            received += read;
 
             if read > 0 {
                 t0 = Instant::now();
             }
 
             if t0.elapsed() > timeout {
-                tracing::warn!(
-                    "Read {} bytes, expected {}",
-                    reply.len(),
-                    self.in_bit_counts.len()
-                );
+                tracing::warn!("Read {} bytes, expected {}", received, reply_slots);
                 return Err(DebugProbeError::Timeout);
             }
         }
 
-        if reply.len() != self.in_bit_counts.len() {
-            return Err(DebugProbeError::Other(format!(
-                "Read more data than expected. Expected {} bytes, got {} bytes",
-                self.in_bit_counts.len(),
-                reply.len()
-            )));
-        }
-
-        for (byte, count) in reply.into_iter().zip(self.in_bit_counts.drain(..)) {
+        for (byte, count) in reply.into_iter().zip(expected_bits) {
             let bits = byte >> (8 - count);
             self.in_bits
                 .extend_from_bitslice(&bits.view_bits::<Lsb0>()[..count]);
@@ -176,16 +229,14 @@ impl JtagAdapter {
     }
 
     fn flush(&mut self) -> Result<(), DebugProbeError> {
-        self.finalize_command()?;
         self.send_buffer()?;
-        self.read_response()
-            .map_err(|e| DebugProbeError::ProbeSpecific(Box::new(e)))?;
+        self.read_response()?;
 
         Ok(())
     }
 
     fn append_command(&mut self, command: Command) -> Result<(), DebugProbeError> {
-        tracing::debug!("Appending {:?}", command);
+        tracing::trace!("Appending {:?}", command);
         // 1 byte is reserved for the send immediate command
         if self.commands.len() + command.len() + 1 >= self.ftdi.buffer_size {
             self.send_buffer()?;
@@ -198,19 +249,10 @@ impl JtagAdapter {
         Ok(())
     }
 
-    fn finalize_command(&mut self) -> Result<(), DebugProbeError> {
-        if let Some(command) = self.command.take() {
-            self.append_command(command)?;
+    fn append_commands(&mut self, commands: &[Command]) -> Result<(), DebugProbeError> {
+        for command in commands {
+            self.append_command(command.clone())?;
         }
-
-        Ok(())
-    }
-
-    fn shift_bit(&mut self, tms: bool, tdi: bool, capture: bool) -> Result<(), DebugProbeError> {
-        if let Some(command) = self.command.append_jtag_bit(tms, tdi, capture) {
-            self.append_command(command)?;
-        }
-
         Ok(())
     }
 
@@ -235,11 +277,73 @@ impl JtagAdapter {
         Ok(())
     }
 
-    fn read_captured_bits(&mut self) -> Result<BitVec<u8, Lsb0>, DebugProbeError> {
+    fn read_captured_bits(&mut self) -> Result<BitVec, DebugProbeError> {
         self.flush()?;
 
         Ok(std::mem::take(&mut self.in_bits))
     }
+
+    fn run_jtag_batch(
+        &mut self,
+        start: TapState,
+        batch: &Batch<JtagOp, DebugProbeError>,
+    ) -> Result<(TapState, Results), BatchExecutionError<DebugProbeError>> {
+        let (state, commands) = collect_ftdi_commands(start, batch)?;
+        if let Err(error) = self.append_commands(&commands) {
+            return Err(BatchExecutionError::new_from_debug_probe(
+                error,
+                Results::new(),
+            ));
+        }
+
+        if let Err(error) = self.flush() {
+            return Err(BatchExecutionError::new_from_debug_probe(
+                error,
+                Results::new(),
+            ));
+        }
+
+        let captured = match self.read_captured_bits() {
+            Ok(bits) => bits,
+            Err(error) => {
+                return Err(BatchExecutionError::new_from_debug_probe(
+                    error,
+                    Results::new(),
+                ));
+            }
+        };
+
+        let ops: Vec<_> = batch.iter().collect();
+        let results = distribute_captures(ops, &captured, Results::new())?;
+
+        Ok((state, results))
+    }
+}
+
+fn collect_ftdi_commands(
+    start: TapState,
+    batch: &Batch<JtagOp, DebugProbeError>,
+) -> Result<(TapState, Vec<Command>), BatchExecutionError<DebugProbeError>> {
+    let mut state = start;
+    let mut commands = Vec::new();
+    walk_batch(&mut state, batch, |step| {
+        commands.extend(match step {
+            Step::Tms { path, tdi } => Command::encode_tms_path(path, tdi),
+            Step::Shift {
+                data,
+                exit,
+                capture,
+            } => Command::encode_tdi_exchange(data, exit, capture),
+            Step::Clock { count, tms: true } => {
+                Command::encode_tms_path(&vec![true; count as usize], false)
+            }
+            Step::Clock { count, tms: false } => Command::encode_clock_tck(count),
+        });
+        Ok(())
+    })
+    .map_err(|error| BatchExecutionError::new_from_debug_probe(error, Results::new()))?;
+
+    Ok((state, commands))
 }
 
 /// A factory for creating [`FtdiProbe`] instances.
@@ -254,6 +358,12 @@ impl std::fmt::Display for FtdiProbeFactory {
 
 impl ProbeFactory for FtdiProbeFactory {
     fn open(&self, selector: &DebugProbeSelector) -> Result<Box<dyn DebugProbe>, DebugProbeError> {
+        // Probes of this driver are selected by VID:PID; other selectors are for other drivers.
+        let DebugProbeSelector::Usb(selector) = selector else {
+            return Err(DebugProbeError::ProbeCouldNotBeCreated(
+                ProbeCreationError::NotFound,
+            ));
+        };
         // Only open FTDI-compatible probes
         let Some(ftdi) = FTDI_COMPAT_DEVICES
             .iter()
@@ -265,8 +375,11 @@ impl ProbeFactory for FtdiProbeFactory {
             ));
         };
 
-        let mut probes = nusb::list_devices()
-            .map_err(FtdiError::from)?
+        let devices = nusb::list_devices()
+            .wait()
+            .map_err(|e| DebugProbeError::from(FtdiError::Usb(e.into())))?;
+
+        let mut probes = devices
             .filter(|usb_info| selector.matches(usb_info))
             .collect::<Vec<_>>();
 
@@ -279,27 +392,141 @@ impl ProbeFactory for FtdiProbeFactory {
         }
 
         let probe = FtdiProbe {
-            adapter: JtagAdapter::open(ftdi, probes.pop().unwrap())?,
-            jtag_state: JtagDriverState::default(),
+            adapter: JtagAdapter::open(ftdi, probes.pop().unwrap(), selector.interface)?,
+            jtag_state: JtagChainState::default(),
             swd_settings: SwdSettings::default(),
-            probe_statistics: ProbeStatistics::default(),
+            config: FtdiConfig::default(),
+            reset_line: ResetLine::default(),
         };
         tracing::debug!("opened probe: {:?}", probe);
         Ok(Box::new(probe))
     }
 
-    fn list_probes(&self) -> Vec<DebugProbeInfo> {
+    fn list_probes(&self) -> Vec<ProbeListItem> {
         list_ftdi_devices()
     }
+
+    fn list_probes_filtered(&self, selector: Option<&DebugProbeSelector>) -> Vec<ProbeListItem> {
+        // FTDI probes are enumerated as one entry per USB device. The interface/channel
+        // (A/B/C/D) is not stored in DebugProbeInfo; it is a runtime selection passed
+        // through to open(). The default list_probes_filtered() filters by interface,
+        // which causes "no probe found" when the user specifies e.g. `--probe VID:PID-1`
+        // to select Channel B on an FT2232H, because interface is always None in the
+        // listed entries.
+        //
+        // So match as the default does, but ignoring interface.
+        let selector = selector.map(|selector| match selector {
+            DebugProbeSelector::Usb(selector) => DebugProbeSelector::Usb(UsbSelector {
+                interface: None,
+                ..selector.clone()
+            }),
+            selector => selector.clone(),
+        });
+        self.list_probes()
+            .into_iter()
+            .filter(|probe| {
+                selector
+                    .as_ref()
+                    .is_none_or(|s| s.matches_probe(&probe.info))
+            })
+            .collect()
+    }
 }
+
+/// Driver settings of an FTDI probe.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FtdiConfig {
+    /// The channel wired to the UART of the target, for example `b` on ESP32 boards with an
+    /// FT2232H. The driver gives it as the serial port to the target.
+    pub uart: Option<FtdiChannel>,
+    /// The reset circuit on the DTR and RTS lines of the UART channel. The driver resets the
+    /// target with it.
+    pub uart_reset: Option<UartReset>,
+}
+
+/// A channel of an FTDI chip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FtdiChannel {
+    /// Channel A, USB interface 0.
+    A,
+    /// Channel B, USB interface 1.
+    B,
+    /// Channel C, USB interface 2.
+    C,
+    /// Channel D, USB interface 3.
+    D,
+}
+
+impl From<FtdiChannel> for ftdaye::Interface {
+    fn from(channel: FtdiChannel) -> Self {
+        match channel {
+            FtdiChannel::A => Self::A,
+            FtdiChannel::B => Self::B,
+            FtdiChannel::C => Self::C,
+            FtdiChannel::D => Self::D,
+        }
+    }
+}
+
+/// A reset circuit on the DTR and RTS lines of a UART.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UartReset {
+    /// The auto-reset circuit of ESP32 boards. RTS pulls EN low and DTR pulls GPIO0 low, only
+    /// while the two lines are different.
+    Esp,
+}
+
+/// How long [`FtdiProbe::target_reset`] holds the target in reset.
+const UART_RESET_PULSE: Duration = Duration::from_millis(100);
 
 /// An FTDI-based debug probe.
 #[derive(Debug)]
 pub struct FtdiProbe {
     adapter: JtagAdapter,
-    jtag_state: JtagDriverState,
-    probe_statistics: ProbeStatistics,
+    jtag_state: JtagChainState,
     swd_settings: SwdSettings,
+    config: FtdiConfig,
+    reset_line: ResetLine,
+}
+
+impl FtdiProbe {
+    /// Applies the driver settings. Call this before attach.
+    pub fn configure(&mut self, config: &FtdiConfig) -> Result<(), DebugProbeError> {
+        if let Some(uart) = config.uart
+            && ftdaye::Interface::from(uart) == self.adapter.device.interface()
+        {
+            return Err(DebugProbeError::Other(format!(
+                "The UART channel {uart:?} is the JTAG channel"
+            )));
+        }
+        if config.uart_reset.is_some() && config.uart.is_none() {
+            return Err(DebugProbeError::Other(
+                "`uart_reset` needs the `uart` channel".to_string(),
+            ));
+        }
+        self.config = config.clone();
+        Ok(())
+    }
+
+    /// Sets the reset line of the target through the UART reset circuit.
+    fn set_uart_reset(&mut self, asserted: bool) -> Result<(), DebugProbeError> {
+        let (Some(uart), Some(UartReset::Esp)) = (self.config.uart, self.config.uart_reset) else {
+            return Err(DebugProbeError::NotImplemented {
+                function_name: "target_reset",
+            });
+        };
+        if asserted {
+            self.reset_line.check_assert()?;
+        }
+        // RTS alone pulls EN low. DTR stays low, so that GPIO0 does not select the boot mode.
+        self.adapter
+            .device
+            .set_modem_lines(uart.into(), false, asserted)?;
+        Ok(())
+    }
 }
 
 impl DebugProbe for FtdiProbe {
@@ -315,33 +542,11 @@ impl DebugProbe for FtdiProbe {
         Ok(self.adapter.set_speed_khz(speed_khz))
     }
 
-    fn set_scan_chain(&mut self, scan_chain: Vec<ScanChainElement>) -> Result<(), DebugProbeError> {
-        tracing::info!("Setting scan chain to {:?}", scan_chain);
-        self.jtag_state.expected_scan_chain = Some(scan_chain);
-        Ok(())
-    }
-
-    fn scan_chain(&self) -> Result<&[ScanChainElement], DebugProbeError> {
-        if let Some(ref scan_chain) = self.jtag_state.expected_scan_chain {
-            Ok(scan_chain)
-        } else {
-            Ok(&[])
-        }
-    }
-
     fn attach(&mut self) -> Result<(), DebugProbeError> {
         tracing::debug!("Attaching...");
 
-        self.adapter
-            .attach()
-            .map_err(|e| DebugProbeError::ProbeSpecific(Box::new(e)))?;
-
-        self.scan_chain()?;
-        self.select_target(0)
-    }
-
-    fn select_jtag_tap(&mut self, index: usize) -> Result<(), DebugProbeError> {
-        self.select_target(index)
+        self.adapter.attach()?;
+        Ok(())
     }
 
     fn detach(&mut self) -> Result<(), crate::Error> {
@@ -349,23 +554,37 @@ impl DebugProbe for FtdiProbe {
     }
 
     fn target_reset(&mut self) -> Result<(), DebugProbeError> {
-        // TODO we could add this by using a GPIO. However, different probes may connect
-        // different pins (if any) to the reset line, so we would need to make this configurable.
-        Err(DebugProbeError::NotImplemented {
-            function_name: "target_reset",
-        })
+        self.set_uart_reset(true)?;
+        std::thread::sleep(UART_RESET_PULSE);
+        self.set_uart_reset(false)
     }
 
     fn target_reset_assert(&mut self) -> Result<(), DebugProbeError> {
-        Err(DebugProbeError::NotImplemented {
-            function_name: "target_reset_assert",
-        })
+        self.set_uart_reset(true)
     }
 
     fn target_reset_deassert(&mut self) -> Result<(), DebugProbeError> {
-        Err(DebugProbeError::NotImplemented {
-            function_name: "target_reset_deassert",
-        })
+        self.set_uart_reset(false)
+    }
+
+    fn set_reset_line_connected(&mut self, connected: bool) {
+        self.reset_line.set_connected(connected);
+    }
+
+    fn target_serial(&mut self) -> Option<Box<dyn TargetSerial>> {
+        let uart = self.config.uart?;
+        let device = &self.adapter.device;
+        let filter = UsbSerialFilter {
+            vendor_id: Some(device.vendor_id()),
+            product_id: Some(device.product_id()),
+            serial_number: device.serial_number().map(str::to_string),
+            interface: Some(ftdaye::Interface::from(uart).usb_interface()),
+        };
+        // The default line states cannot reset the target: DTR and RTS are equal after open.
+        Some(Box::new(HostSerialPort::new(
+            filter,
+            SerialSettings::default(),
+        )))
     }
 
     fn select_protocol(&mut self, protocol: WireProtocol) -> Result<(), DebugProbeError> {
@@ -381,9 +600,21 @@ impl DebugProbe for FtdiProbe {
         Some(WireProtocol::Jtag)
     }
 
+    fn try_as_jtag_chain(&mut self) -> Option<JtagChain<'_>> {
+        Some(JtagChain::new(self))
+    }
+
+    fn try_as_swd_probe_mut(&mut self) -> Option<&mut dyn SwdProbe> {
+        Some(self)
+    }
+
+    fn try_as_jtag_chain_access_mut(&mut self) -> Option<&mut dyn JtagChainAccess> {
+        Some(self)
+    }
+
     fn try_get_riscv_interface_builder<'probe>(
         &'probe mut self,
-    ) -> Result<Box<dyn RiscvInterfaceBuilder<'probe> + 'probe>, DebugProbeError> {
+    ) -> Result<Box<dyn RiscvInterfaceBuilder<'probe> + 'probe>, RiscvError> {
         Ok(Box::new(JtagDtmBuilder::new(self)))
     }
 
@@ -395,13 +626,14 @@ impl DebugProbe for FtdiProbe {
         self
     }
 
-    fn try_get_arm_interface<'probe>(
+    fn try_get_arm_debug_interface<'probe>(
         self: Box<Self>,
-    ) -> Result<Box<dyn UninitializedArmProbe + 'probe>, (Box<dyn DebugProbe>, DebugProbeError)>
-    {
-        let uninitialized_interface = ArmCommunicationInterface::new(self, true);
-
-        Ok(Box::new(uninitialized_interface))
+        sequence: Arc<dyn ArmDebugSequence>,
+    ) -> Result<Box<dyn ArmDebugInterface + 'probe>, (Box<dyn DebugProbe>, ArmError)> {
+        let settings = SwdProbe::swd_settings(self.as_ref());
+        Ok(ArmCommunicationInterface::create_jtag(
+            self, settings, sequence, true,
+        ))
     }
 
     fn has_arm_interface(&self) -> bool {
@@ -411,7 +643,7 @@ impl DebugProbe for FtdiProbe {
     fn try_get_xtensa_interface<'probe>(
         &'probe mut self,
         state: &'probe mut XtensaDebugInterfaceState,
-    ) -> Result<XtensaCommunicationInterface<'probe>, DebugProbeError> {
+    ) -> Result<XtensaCommunicationInterface<'probe>, XtensaError> {
         Ok(XtensaCommunicationInterface::new(self, state))
     }
 
@@ -420,83 +652,42 @@ impl DebugProbe for FtdiProbe {
     }
 }
 
-impl DapProbe for FtdiProbe {}
-
-impl RawProtocolIo for FtdiProbe {
-    fn jtag_shift_tms<M>(&mut self, tms: M, tdi: bool) -> Result<(), DebugProbeError>
-    where
-        M: IntoIterator<Item = bool>,
-    {
-        self.probe_statistics.report_io();
-
-        self.shift_bits(tms, iter::repeat(tdi), iter::repeat(false))?;
-
-        Ok(())
+impl JtagChainAccess for FtdiProbe {
+    fn chain_state(&mut self) -> &mut JtagChainState {
+        &mut self.jtag_state
     }
 
-    fn jtag_shift_tdi<I>(&mut self, tms: bool, tdi: I) -> Result<(), DebugProbeError>
-    where
-        I: IntoIterator<Item = bool>,
-    {
-        self.probe_statistics.report_io();
-
-        self.shift_bits(iter::repeat(tms), tdi, iter::repeat(false))?;
-
-        Ok(())
+    fn chain_state_ref(&self) -> &JtagChainState {
+        &self.jtag_state
     }
+}
 
-    fn swd_io<D, S>(&mut self, _dir: D, _swdio: S) -> Result<Vec<bool>, DebugProbeError>
-    where
-        D: IntoIterator<Item = bool>,
-        S: IntoIterator<Item = bool>,
-    {
-        Err(DebugProbeError::NotImplemented {
-            function_name: "swd_io",
-        })
-    }
-
-    fn swj_pins(
+impl JtagProbe for FtdiProbe {
+    fn run_batch(
         &mut self,
-        _pin_out: u32,
-        _pin_select: u32,
-        _pin_wait: u32,
-    ) -> Result<u32, DebugProbeError> {
-        Err(DebugProbeError::CommandNotSupportedByProbe {
-            command_name: "swj_pins",
-        })
+        batch: &Batch<JtagOp, DebugProbeError>,
+    ) -> Result<Results, BatchExecutionError<DebugProbeError>> {
+        let start = self.jtag_state.tap_state;
+        let (state, results) = self.adapter.run_jtag_batch(start, batch)?;
+        self.jtag_state.tap_state = state;
+        Ok(results)
+    }
+}
+
+impl BitbangSwd for FtdiProbe {
+    fn swd_io<S>(&mut self, swdio: S) -> Result<Vec<bool>, DebugProbeError>
+    where
+        S: IntoIterator<Item = IoSequenceItem>,
+    {
+        let levels = output_levels(swdio)?;
+        self.adapter
+            .append_commands(&Command::encode_tms_path(&levels, false))?;
+        self.adapter.flush()?;
+        Ok(vec![false; levels.len()])
     }
 
     fn swd_settings(&self) -> &SwdSettings {
         &self.swd_settings
-    }
-
-    fn probe_statistics(&mut self) -> &mut ProbeStatistics {
-        &mut self.probe_statistics
-    }
-}
-
-impl RawJtagIo for FtdiProbe {
-    fn shift_bit(
-        &mut self,
-        tms: bool,
-        tdi: bool,
-        capture_tdo: bool,
-    ) -> Result<(), DebugProbeError> {
-        self.jtag_state.state.update(tms);
-        self.adapter.shift_bit(tms, tdi, capture_tdo)?;
-        Ok(())
-    }
-
-    fn read_captured_bits(&mut self) -> Result<BitVec<u8, Lsb0>, DebugProbeError> {
-        self.adapter.read_captured_bits()
-    }
-
-    fn state_mut(&mut self) -> &mut JtagDriverState {
-        &mut self.jtag_state
-    }
-
-    fn state(&self) -> &JtagDriverState {
-        &self.jtag_state
     }
 }
 
@@ -531,12 +722,18 @@ impl TryFrom<(FtdiDevice, Option<ChipType>)> for FtdiProperties {
         };
 
         let properties = match chip_type {
-            ChipType::FT2232H | ChipType::FT4232H => Self {
+            ChipType::FT2232H
+            | ChipType::FT4232H
+            | ChipType::FT2233HP
+            | ChipType::FT4233HP
+            | ChipType::FT2232HP
+            | ChipType::FT4232HP
+            | ChipType::FT4232HA => Self {
                 buffer_size: 4096,
                 max_clock: 30_000,
                 has_divide_by_5: true,
             },
-            ChipType::FT232H => Self {
+            ChipType::FT232H | ChipType::FT233HP | ChipType::FT232HP => Self {
                 buffer_size: 1024,
                 max_clock: 30_000,
                 has_divide_by_5: true,
@@ -596,6 +793,41 @@ static FTDI_COMPAT_DEVICES: &[FtdiDevice] = &[
         id: (0x0403, 0x6014),
         fallback_chip_type: ChipType::FT232H,
     },
+    // FTDI Ltd. FT2233HP Dual HS USB-UART/MPSSE IC with Type-C/PD
+    FtdiDevice {
+        id: (0x0403, 0x6040),
+        fallback_chip_type: ChipType::FT2233HP,
+    },
+    // FTDI Ltd. FT4233HP Quad HS USB-UART/MPSSE IC with Type-C/PD
+    FtdiDevice {
+        id: (0x0403, 0x6041),
+        fallback_chip_type: ChipType::FT4233HP,
+    },
+    // FTDI Ltd. FT2232HP Dual HS USB-UART/MPSSE IC with Type-C/PD
+    FtdiDevice {
+        id: (0x0403, 0x6042),
+        fallback_chip_type: ChipType::FT2232HP,
+    },
+    // FTDI Ltd. FT4232HP Quad HS USB-UART/MPSSE IC with Type-C/PD
+    FtdiDevice {
+        id: (0x0403, 0x6043),
+        fallback_chip_type: ChipType::FT4232HP,
+    },
+    // FTDI Ltd. FT233HP Single HS USB-UART/MPSSE IC with Type-C/PD
+    FtdiDevice {
+        id: (0x0403, 0x6044),
+        fallback_chip_type: ChipType::FT233HP,
+    },
+    // FTDI Ltd. FT232HP Single HS USB-UART/MPSSE IC with Type-C/PD
+    FtdiDevice {
+        id: (0x0403, 0x6045),
+        fallback_chip_type: ChipType::FT232HP,
+    },
+    // FTDI Ltd. FT4232HA Quad HS USB-UART/MPSSE IC (automotive)
+    FtdiDevice {
+        id: (0x0403, 0x6048),
+        fallback_chip_type: ChipType::FT4232HA,
+    },
     //
     // --- Third-party VID/PID pairs ---
     //
@@ -621,25 +853,196 @@ static FTDI_COMPAT_DEVICES: &[FtdiDevice] = &[
     },
 ];
 
-fn get_device_info(device: &DeviceInfo) -> Option<DebugProbeInfo> {
+fn get_device_info(device: &DeviceInfo) -> Option<ProbeListItem> {
     FTDI_COMPAT_DEVICES.iter().find_map(|ftdi| {
-        ftdi.matches(device).then(|| DebugProbeInfo {
-            identifier: device.product_string().unwrap_or("FTDI").to_string(),
-            vendor_id: device.vendor_id(),
-            product_id: device.product_id(),
-            serial_number: device.serial_number().map(|s| s.to_string()),
-            probe_factory: &FtdiProbeFactory,
-            hid_interface: None,
+        ftdi.matches(device).then(|| ProbeListItem {
+            info: DebugProbeInfo {
+                identifier: device.product_string().unwrap_or("FTDI").to_string(),
+                transport: ProbeTransport::Usb(UsbProbeInfo {
+                    vendor_id: device.vendor_id(),
+                    product_id: device.product_id(),
+                    serial_number: device.serial_number().map(|s| s.to_string()),
+                    is_hid_interface: false,
+                    interface: None,
+                    usb_location: Some((device.bus_id().to_string(), device.device_address())),
+                }),
+                probe_factory: &FtdiProbeFactory,
+            },
+            accessibility: usb_probe_accessibility(device),
         })
     })
 }
 
 #[tracing::instrument(skip_all)]
-fn list_ftdi_devices() -> Vec<DebugProbeInfo> {
-    match nusb::list_devices() {
+fn list_ftdi_devices() -> Vec<ProbeListItem> {
+    match nusb::list_devices().wait() {
         Ok(devices) => devices
             .filter_map(|device| get_device_info(&device))
             .collect(),
-        Err(_) => vec![],
+        Err(e) => {
+            tracing::warn!("error listing FTDI devices: {e}");
+            vec![]
+        }
+    }
+}
+
+#[cfg(test)]
+mod golden_tests {
+    use super::collect_ftdi_commands;
+    use super::command_compacter::decoder::decode_commands_full;
+    use crate::probe::BitSequence;
+    use crate::probe::jtag::golden::{
+        OldJtagState, REGISTER_WRITE_EIGHT_IDLE, SHIFT_DR_ONE_TAP_FORTY_ONE, SHIFT_DR_ONE_TAP_ONE,
+        SHIFT_DR_ONE_TAP_SIXTY_FOUR, SHIFT_DR_ONE_TAP_THIRTY_TWO, SHIFT_DR_THREE_TAP_FORTY_ONE,
+        SHIFT_DR_THREE_TAP_ONE, SHIFT_DR_THREE_TAP_SIXTY_FOUR, SHIFT_DR_THREE_TAP_THIRTY_TWO,
+        SHIFT_IR_ONE_TAP, SHIFT_IR_THREE_TAP, assert_triples_eq, build_dr_exchange,
+        build_ir_exchange, clock_in_every_stable_state, lowering_batch, move_literal,
+        one_tap_params, three_tap_params,
+    };
+    use crate::probe::jtag::{JtagBatch, TapState};
+
+    const STABLE_STATES: [TapState; 6] = [
+        TapState::TestLogicReset,
+        TapState::RunTestIdle,
+        TapState::ShiftIr,
+        TapState::ShiftDr,
+        TapState::PauseIr,
+        TapState::PauseDr,
+    ];
+
+    fn triples_for_batch(start: TapState, batch: &JtagBatch) -> Vec<(bool, bool, bool)> {
+        let (_, commands) = collect_ftdi_commands(start, batch).unwrap();
+        let mut bytes = Vec::new();
+        for command in &commands {
+            command.encode(&mut bytes);
+        }
+        decode_commands_full(&bytes)
+    }
+
+    #[test]
+    fn an_empty_exchange_does_not_shorten_the_next_path() {
+        let mut batch = JtagBatch::new();
+        batch.enter(TapState::ShiftDr);
+        batch.exchange_no_capture(BitSequence::new());
+        batch.enter(TapState::RunTestIdle);
+
+        let mut state = OldJtagState::Idle;
+        for (tms, _, _) in triples_for_batch(TapState::RunTestIdle, &batch) {
+            state.update(tms);
+        }
+        assert_eq!(state, OldJtagState::Idle);
+    }
+
+    #[test]
+    fn clocks_match_the_bitbang_lowering() {
+        let batch = clock_in_every_stable_state();
+        assert_eq!(
+            triples_for_batch(TapState::RunTestIdle, &batch),
+            lowering_batch(TapState::RunTestIdle, &batch)
+        );
+    }
+
+    #[test]
+    fn move_to_state_matches_golden() {
+        for from in STABLE_STATES {
+            for to in STABLE_STATES {
+                if to == TapState::TestLogicReset {
+                    continue;
+                }
+                let mut batch = JtagBatch::new();
+                batch.enter(to);
+                let triples = triples_for_batch(from, &batch);
+                let (tms, tdi, cap) = move_literal(from, to);
+                assert_triples_eq(&triples, tms, tdi, cap);
+            }
+        }
+    }
+
+    #[test]
+    fn shift_ir_matches_golden() {
+        let cases = [
+            (SHIFT_IR_ONE_TAP, one_tap_params()),
+            (SHIFT_IR_THREE_TAP, three_tap_params()),
+        ];
+        for (literal, params) in cases {
+            let mut batch = JtagBatch::new();
+            batch.enter(TapState::ShiftIr);
+            batch.exchange_no_capture(build_ir_exchange(params, 0b10110, 5));
+            batch.enter(TapState::RunTestIdle);
+            let triples = triples_for_batch(TapState::TestLogicReset, &batch);
+            assert_triples_eq(&triples, literal.0, literal.1, literal.2);
+        }
+    }
+
+    #[test]
+    fn shift_dr_matches_golden() {
+        let cases = [
+            (SHIFT_DR_ONE_TAP_ONE, one_tap_params(), &[0x01u8][..], 1),
+            (
+                SHIFT_DR_ONE_TAP_THIRTY_TWO,
+                one_tap_params(),
+                &[0x78, 0x56, 0x34, 0x12],
+                32,
+            ),
+            (
+                SHIFT_DR_ONE_TAP_FORTY_ONE,
+                one_tap_params(),
+                &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06],
+                41,
+            ),
+            (
+                SHIFT_DR_ONE_TAP_SIXTY_FOUR,
+                one_tap_params(),
+                &[0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11],
+                64,
+            ),
+            (SHIFT_DR_THREE_TAP_ONE, three_tap_params(), &[0x01u8][..], 1),
+            (
+                SHIFT_DR_THREE_TAP_THIRTY_TWO,
+                three_tap_params(),
+                &[0x78, 0x56, 0x34, 0x12],
+                32,
+            ),
+            (
+                SHIFT_DR_THREE_TAP_FORTY_ONE,
+                three_tap_params(),
+                &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06],
+                41,
+            ),
+            (
+                SHIFT_DR_THREE_TAP_SIXTY_FOUR,
+                three_tap_params(),
+                &[0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11],
+                64,
+            ),
+        ];
+        for (literal, params, bytes, len) in cases {
+            let mut batch = JtagBatch::new();
+            batch.enter(TapState::ShiftDr);
+            batch.exchange_no_capture(build_dr_exchange(params, bytes, len));
+            batch.enter(TapState::RunTestIdle);
+            let triples = triples_for_batch(TapState::TestLogicReset, &batch);
+            assert_triples_eq(&triples, literal.0, literal.1, literal.2);
+        }
+    }
+
+    #[test]
+    fn register_write_with_idle_matches_golden() {
+        let bytes = [0x01u8, 0x02, 0x03, 0x04, 0x05, 0x06];
+        let params = one_tap_params();
+        let mut batch = JtagBatch::new();
+        batch.enter(TapState::ShiftIr);
+        batch.exchange_no_capture(build_ir_exchange(params, 0b10110, 5));
+        batch.enter(TapState::ShiftDr);
+        batch.exchange_no_capture(build_dr_exchange(params, &bytes, 41));
+        batch.enter(TapState::RunTestIdle);
+        batch.clock(8);
+        let triples = triples_for_batch(TapState::TestLogicReset, &batch);
+        assert_triples_eq(
+            &triples,
+            REGISTER_WRITE_EIGHT_IDLE.0,
+            REGISTER_WRITE_EIGHT_IDLE.1,
+            REGISTER_WRITE_EIGHT_IDLE.2,
+        );
     }
 }

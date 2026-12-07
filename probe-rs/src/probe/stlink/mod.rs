@@ -1,34 +1,38 @@
 //! ST-Link probe implementation.
 
-mod constants;
+pub(crate) mod constants;
 mod tools;
 mod usb_interface;
 
-use self::usb_interface::{StLinkUsb, StLinkUsbDevice};
-use super::{DebugProbe, DebugProbeError, ProbeCreationError, WireProtocol};
-use crate::architecture::arm::memory::ArmMemoryInterface;
-use crate::architecture::arm::{valid_32bit_arm_address, ArmError};
-use crate::MemoryInterface;
 use crate::{
+    MemoryInterface,
     architecture::arm::{
-        ap::{valid_access_ports, AccessPort, ApAccess, ApClass, MemoryAp, IDR},
-        communication_interface::{
-            ArmProbeInterface, Initialized, SwdSequence, UninitializedArmProbe,
+        ArmError, DapAccess, FullyQualifiedApAddress, Pins, SwoAccess, SwoConfig, SwoMode,
+        ap::{
+            AccessPortType,
+            memory_ap::{MemoryAp, MemoryApType},
+            v1::valid_access_ports,
         },
-        memory::Component,
+        communication_interface::{ArmDebugInterface, SwdSequence},
+        dp::{DpAddress, DpRegisterAddress},
+        memory::ArmMemoryInterface,
         sequences::ArmDebugSequence,
-        ApInformation, ArmChipInfo, DapAccess, DpAddress, FullyQualifiedApAddress, Pins, SwoAccess,
-        SwoConfig, SwoMode,
+        valid_32bit_arm_address,
     },
-    probe::{DebugProbeInfo, DebugProbeSelector, Probe, ProbeFactory},
-    Error as ProbeRsError,
+    probe::{
+        BitSequence, DebugProbe, DebugProbeError, DebugProbeSelector, Probe, ProbeError,
+        ProbeFactory, ResetLine, WireProtocol,
+    },
 };
-use constants::{commands, JTagFrequencyToDivider, Mode, Status, SwdFrequencyToDelayCount};
-use probe_rs_target::ScanChainElement;
-use scroll::{Pread, Pwrite, BE, LE};
+
+use scroll::{BE, LE, Pread, Pwrite};
+
+use std::collections::BTreeSet;
 use std::thread;
 use std::{cmp::Ordering, sync::Arc, time::Duration};
-use usb_interface::TIMEOUT;
+
+use constants::{JTagFrequencyToDivider, Mode, Status, SwdFrequencyToDelayCount, commands};
+use usb_interface::{StLinkUsb, StLinkUsbDevice, TIMEOUT};
 
 /// Maximum length of 32 bit reads in bytes.
 ///
@@ -55,9 +59,10 @@ impl std::fmt::Display for StLinkFactory {
 
 impl ProbeFactory for StLinkFactory {
     fn open(&self, selector: &DebugProbeSelector) -> Result<Box<dyn DebugProbe>, DebugProbeError> {
+        tracing::debug!("Opening ST-Link: {selector:?}");
         let device = StLinkUsbDevice::new_from_selector(selector)?;
         let mut stlink = StLink {
-            name: format!("ST-Link {}", &device.info.version_name),
+            name: format!("ST-Link {}", device.info.version_name),
             device,
             hw_version: 0,
             jtag_version: 0,
@@ -65,9 +70,9 @@ impl ProbeFactory for StLinkFactory {
             swd_speed_khz: 1_800,
             jtag_speed_khz: 1_120,
             swo_enabled: false,
-            scan_chain: None,
 
             opened_aps: vec![],
+            reset_line: ResetLine::default(),
         };
 
         stlink.init()?;
@@ -75,7 +80,7 @@ impl ProbeFactory for StLinkFactory {
         Ok(Box::new(stlink))
     }
 
-    fn list_probes(&self) -> Vec<DebugProbeInfo> {
+    fn list_probes(&self) -> Vec<crate::probe::list::ProbeListItem> {
         tools::list_stlink_devices()
     }
 }
@@ -91,10 +96,11 @@ pub struct StLink<D: StLinkUsb> {
     swd_speed_khz: u32,
     jtag_speed_khz: u32,
     swo_enabled: bool,
-    scan_chain: Option<Vec<ScanChainElement>>,
 
     /// List of opened APs
     opened_aps: Vec<u8>,
+
+    reset_line: ResetLine,
 }
 
 impl DebugProbe for StLink<StLinkUsbDevice> {
@@ -103,13 +109,21 @@ impl DebugProbe for StLink<StLinkUsbDevice> {
     }
 
     fn speed_khz(&self) -> u32 {
-        match self.protocol {
-            WireProtocol::Swd => self.swd_speed_khz,
-            WireProtocol::Jtag => self.jtag_speed_khz,
+        if self.protocol.is_jtag() {
+            self.jtag_speed_khz
+        } else {
+            self.swd_speed_khz
         }
     }
 
     fn set_speed(&mut self, speed_khz: u32) -> Result<u32, DebugProbeError> {
+        // `attach` sets the speed of the other protocol.
+        if self.protocol.is_jtag() {
+            self.jtag_speed_khz = speed_khz;
+        } else {
+            self.swd_speed_khz = speed_khz;
+        }
+
         match self.hw_version.cmp(&3) {
             Ordering::Less => match self.protocol {
                 WireProtocol::Swd => {
@@ -125,7 +139,7 @@ impl DebugProbe for StLink<StLinkUsbDevice> {
                         Err(DebugProbeError::UnsupportedSpeed(speed_khz))
                     }
                 }
-                WireProtocol::Jtag => {
+                WireProtocol::Jtag | WireProtocol::CJtag(_) => {
                     let actual_speed = JTagFrequencyToDivider::find_setting(speed_khz);
 
                     if let Some(actual_speed) = actual_speed {
@@ -139,7 +153,7 @@ impl DebugProbe for StLink<StLinkUsbDevice> {
                     }
                 }
             },
-            Ordering::Equal => {
+            Ordering::Equal | Ordering::Greater => {
                 let (available, _) = self.get_communication_frequencies(self.protocol)?;
 
                 let actual_speed_khz = available
@@ -150,35 +164,14 @@ impl DebugProbe for StLink<StLinkUsbDevice> {
 
                 self.set_communication_frequency(self.protocol, actual_speed_khz)?;
 
-                match self.protocol {
-                    WireProtocol::Swd => self.swd_speed_khz = actual_speed_khz,
-                    WireProtocol::Jtag => self.jtag_speed_khz = actual_speed_khz,
+                if self.protocol.is_jtag() {
+                    self.jtag_speed_khz = actual_speed_khz
+                } else {
+                    self.swd_speed_khz = actual_speed_khz
                 }
 
                 Ok(actual_speed_khz)
             }
-            Ordering::Greater => unimplemented!(),
-        }
-    }
-
-    fn set_scan_chain(&mut self, scan_chain: Vec<ScanChainElement>) -> Result<(), DebugProbeError> {
-        tracing::info!("Setting scan chain to {:?}", scan_chain);
-        self.scan_chain = Some(scan_chain);
-        Ok(())
-    }
-
-    fn scan_chain(&self) -> Result<&[ScanChainElement], DebugProbeError> {
-        match self.active_protocol() {
-            Some(WireProtocol::Jtag) => {
-                if let Some(ref scan_chain) = self.scan_chain {
-                    Ok(scan_chain)
-                } else {
-                    Ok(&[])
-                }
-            }
-            _ => Err(DebugProbeError::InterfaceNotAvailable {
-                interface_name: "JTAG",
-            }),
         }
     }
 
@@ -187,7 +180,7 @@ impl DebugProbe for StLink<StLinkUsbDevice> {
         self.enter_idle()?;
 
         let param = match self.protocol {
-            WireProtocol::Jtag => {
+            WireProtocol::Jtag | WireProtocol::CJtag(_) => {
                 tracing::debug!("Switching protocol to JTAG");
                 commands::JTAG_ENTER_JTAG_NO_CORE_RESET
             }
@@ -225,13 +218,10 @@ impl DebugProbe for StLink<StLinkUsbDevice> {
         //
         // To ensure the default speed is used if not changed,
         // we set the speed again here.
-        match self.protocol {
-            WireProtocol::Jtag => {
-                self.set_speed(self.jtag_speed_khz)?;
-            }
-            WireProtocol::Swd => {
-                self.set_speed(self.swd_speed_khz)?;
-            }
+        if self.protocol.is_jtag() {
+            self.set_speed(self.jtag_speed_khz)?;
+        } else {
+            self.set_speed(self.swd_speed_khz)?;
         }
 
         Ok(())
@@ -247,6 +237,7 @@ impl DebugProbe for StLink<StLinkUsbDevice> {
     }
 
     fn target_reset(&mut self) -> Result<(), DebugProbeError> {
+        self.reset_line.check_assert()?;
         let mut buf = [0; 2];
         self.send_jtag_command(
             &[
@@ -263,6 +254,7 @@ impl DebugProbe for StLink<StLinkUsbDevice> {
     }
 
     fn target_reset_assert(&mut self) -> Result<(), DebugProbeError> {
+        self.reset_line.check_assert()?;
         let mut buf = [0; 2];
         self.send_jtag_command(
             &[
@@ -294,10 +286,15 @@ impl DebugProbe for StLink<StLinkUsbDevice> {
         Ok(())
     }
 
+    fn set_reset_line_connected(&mut self, connected: bool) {
+        self.reset_line.set_connected(connected);
+    }
+
     fn select_protocol(&mut self, protocol: WireProtocol) -> Result<(), DebugProbeError> {
         match protocol {
             WireProtocol::Jtag => self.protocol = WireProtocol::Jtag,
             WireProtocol::Swd => self.protocol = WireProtocol::Swd,
+            WireProtocol::CJtag(_) => return Err(DebugProbeError::UnsupportedProtocol(protocol)),
         }
         Ok(())
     }
@@ -322,11 +319,13 @@ impl DebugProbe for StLink<StLinkUsbDevice> {
         self
     }
 
-    fn try_get_arm_interface<'probe>(
+    fn try_get_arm_debug_interface<'probe>(
         self: Box<Self>,
-    ) -> Result<Box<dyn UninitializedArmProbe + 'probe>, (Box<dyn DebugProbe>, DebugProbeError)>
-    {
-        Ok(Box::new(UninitializedStLink { probe: self }))
+        _sequence: Arc<dyn ArmDebugSequence>,
+    ) -> Result<Box<dyn ArmDebugInterface + 'probe>, (Box<dyn DebugProbe>, ArmError)> {
+        let interface = StlinkArmDebug::new(self);
+
+        Ok(Box::new(interface))
     }
 
     fn get_target_voltage(&mut self) -> Result<Option<f32>, DebugProbeError> {
@@ -442,7 +441,7 @@ impl<D: StLinkUsb> StLink<D> {
     /// If this is not supported, some DP registers cannot be accessed.
     fn supports_dp_bank_selection(&self) -> bool {
         (self.hw_version == 2 && self.jtag_version >= Self::MIN_JTAG_VERSION_DP_BANK_SEL)
-            || self.hw_version == 3
+            || self.hw_version >= 3
     }
 
     /// Commands the ST-Link to enter idle mode.
@@ -473,10 +472,10 @@ impl<D: StLinkUsb> StLink<D> {
         }
     }
 
-    /// Reads the ST-Links version.
+    /// Reads the ST-Link's version.
     /// Returns a tuple (hardware version, firmware version).
     /// This method stores the version data on the struct to make later use of it.
-    fn get_version(&mut self) -> Result<(u8, u8), DebugProbeError> {
+    fn get_version(&mut self) -> Result<(u8, u8), StlinkError> {
         const HW_VERSION_SHIFT: u8 = 12;
         const HW_VERSION_MASK: u8 = 0x0F;
         const JTAG_VERSION_SHIFT: u8 = 6;
@@ -505,7 +504,8 @@ impl<D: StLinkUsb> StLink<D> {
             //  2: JTAG/SWD version
             //  3: MSC/VCP version
             //  4: Bridge version
-            //  5-7: reserved
+            //  5: Power version
+            //  6-7: reserved
             //  8-9: ST_VID
             //  10-11: STLINK_PID
             let mut buf = [0; 12];
@@ -519,11 +519,13 @@ impl<D: StLinkUsb> StLink<D> {
 
         // Make sure everything is okay with the firmware we use.
         if self.jtag_version == 0 {
-            Err(StlinkError::JTAGNotSupportedOnProbe.into())
-        } else if (self.hw_version < 3 && self.jtag_version < Self::MIN_JTAG_VERSION)
-            || (self.hw_version == 3 && self.jtag_version < Self::MIN_JTAG_VERSION_V3)
-        {
-            Err(DebugProbeError::ProbeFirmwareOutdated)
+            Err(StlinkError::JTAGNotSupportedOnProbe)
+        } else if self.hw_version < 3 && self.jtag_version < Self::MIN_JTAG_VERSION {
+            Err(StlinkError::ProbeFirmwareOutdated(Self::MIN_JTAG_VERSION))
+        } else if self.hw_version == 3 && self.jtag_version < Self::MIN_JTAG_VERSION_V3 {
+            Err(StlinkError::ProbeFirmwareOutdated(
+                Self::MIN_JTAG_VERSION_V3,
+            ))
         } else {
             Ok((self.hw_version, self.jtag_version))
         }
@@ -531,7 +533,7 @@ impl<D: StLinkUsb> StLink<D> {
 
     /// Opens the ST-Link USB device and tries to identify the ST-Links version and its target voltage.
     /// Internal helper.
-    fn init(&mut self) -> Result<(), DebugProbeError> {
+    fn init(&mut self) -> Result<(), StlinkError> {
         tracing::debug!("Initializing STLink...");
 
         if let Err(e) = self.enter_idle() {
@@ -543,14 +545,14 @@ impl<D: StLinkUsb> StLink<D> {
                     self.enter_idle()?;
                 }
                 // Other error occurred, return it
-                _ => return Err(e.into()),
+                _ => return Err(e),
             }
         }
 
         let version = self.get_version()?;
         tracing::debug!("STLink version: {:?}", version);
 
-        if self.hw_version == 3 {
+        if self.hw_version >= 3 {
             let (_, current) = self.get_communication_frequencies(WireProtocol::Swd)?;
             self.swd_speed_khz = current;
 
@@ -607,16 +609,13 @@ impl<D: StLinkUsb> StLink<D> {
         protocol: WireProtocol,
         frequency_khz: u32,
     ) -> Result<(), DebugProbeError> {
-        if self.hw_version != 3 {
+        if self.hw_version < 3 {
             return Err(DebugProbeError::CommandNotSupportedByProbe {
                 command_name: "set_communication_frequency",
             });
         }
 
-        let cmd_proto = match protocol {
-            WireProtocol::Swd => 0,
-            WireProtocol::Jtag => 1,
-        };
+        let cmd_proto = if protocol.is_jtag() { 1 } else { 0 };
 
         let mut command = vec![commands::JTAG_COMMAND, commands::SET_COM_FREQ, cmd_proto, 0];
         command.extend_from_slice(&frequency_khz.to_le_bytes());
@@ -631,17 +630,8 @@ impl<D: StLinkUsb> StLink<D> {
     fn get_communication_frequencies(
         &mut self,
         protocol: WireProtocol,
-    ) -> Result<(Vec<u32>, u32), DebugProbeError> {
-        if self.hw_version != 3 {
-            return Err(DebugProbeError::CommandNotSupportedByProbe {
-                command_name: "get_communication_frequencies",
-            });
-        }
-
-        let cmd_proto = match protocol {
-            WireProtocol::Swd => 0,
-            WireProtocol::Jtag => 1,
-        };
+    ) -> Result<(Vec<u32>, u32), StlinkError> {
+        let cmd_proto = if protocol.is_jtag() { 1 } else { 0 };
 
         let mut buf = [0; 52];
         self.send_jtag_command(
@@ -672,11 +662,13 @@ impl<D: StLinkUsb> StLink<D> {
     /// ST-Links, we can only use AP 0. If an AP other than 0 is used on these
     /// probes, an error is returned.
     fn select_ap(&mut self, ap: u8) -> Result<(), DebugProbeError> {
-        // Check if we can use APs other an AP 0.
+        // Check if we can use APs other than AP 0.
         // Older versions of the ST-Link software don't support this.
         if self.hw_version < 3 && self.jtag_version < Self::MIN_JTAG_VERSION_MULTI_AP {
             if ap != 0 {
-                return Err(DebugProbeError::ProbeFirmwareOutdated);
+                return Err(
+                    StlinkError::ProbeFirmwareOutdated(Self::MIN_JTAG_VERSION_MULTI_AP).into(),
+                );
             }
         } else if !self.opened_aps.contains(&ap) {
             tracing::debug!("Opening AP {}", ap);
@@ -831,15 +823,6 @@ impl<D: StLinkUsb> StLink<D> {
 
     /// Reads the DAP register on the specified port and address.
     fn read_register(&mut self, port: u16, addr: u8) -> Result<u32, DebugProbeError> {
-        if port == DP_PORT && addr & 0xf0 != 0 && !self.supports_dp_bank_selection() {
-            tracing::warn!("Trying to access DP register at address {addr:#x}, which is not supported on ST-Links.");
-            return Err(StlinkError::BanksNotAllowedOnDPRegister.into());
-        }
-
-        if port != DP_PORT {
-            self.select_ap(port as u8)?;
-        }
-
         let port = port.to_le_bytes();
 
         let cmd = &[
@@ -858,15 +841,6 @@ impl<D: StLinkUsb> StLink<D> {
 
     /// Writes a value to the DAP register on the specified port and address.
     fn write_register(&mut self, port: u16, addr: u8, value: u32) -> Result<(), DebugProbeError> {
-        if port == DP_PORT && addr & 0xf0 != 0 && !self.supports_dp_bank_selection() {
-            tracing::warn!("Trying to access DP register at address {addr:#x}, which is not supported on ST-Links.");
-            return Err(StlinkError::BanksNotAllowedOnDPRegister.into());
-        }
-
-        if port != DP_PORT {
-            self.select_ap(port as u8)?;
-        }
-
         let port = port.to_le_bytes();
         let bytes = value.to_le_bytes();
 
@@ -897,6 +871,11 @@ impl<D: StLinkUsb> StLink<D> {
         data: &mut [u8],
         apsel: u8,
     ) -> Result<(), DebugProbeError> {
+        // Do not attempt to read if there is no data to read.
+        if data.is_empty() {
+            return Ok(());
+        }
+
         self.select_ap(apsel)?;
 
         // Ensure maximum read length is not exceeded.
@@ -906,31 +885,17 @@ impl<D: StLinkUsb> StLink<D> {
         );
 
         assert!(
-            data.len() % 4 == 0,
+            data.len().is_multiple_of(4),
             "Data length has to be a multiple of 4 for 32 bit reads"
         );
 
-        if address % 4 != 0 {
+        if !address.is_multiple_of(4) {
             return Err(DebugProbeError::from(StlinkError::UnalignedAddress));
         }
 
-        let data_length = data.len().to_le_bytes();
-
-        let addbytes = address.to_le_bytes();
-
         retry_on_wait(|| {
             self.device.write(
-                &[
-                    commands::JTAG_COMMAND,
-                    commands::JTAG_READMEM_32BIT,
-                    addbytes[0],
-                    addbytes[1],
-                    addbytes[2],
-                    addbytes[3],
-                    data_length[0],
-                    data_length[1],
-                    apsel,
-                ],
+                &memory_command(commands::JTAG_READMEM_32BIT, address, data.len(), apsel),
                 &[],
                 data,
                 TIMEOUT,
@@ -951,35 +916,27 @@ impl<D: StLinkUsb> StLink<D> {
         data: &mut [u8],
         apsel: u8,
     ) -> Result<(), DebugProbeError> {
+        // Do not attempt to read if there is no data to read.
+        if data.is_empty() {
+            return Ok(());
+        }
+
         self.select_ap(apsel)?;
 
         // TODO what is the max length?
 
         assert!(
-            data.len() % 2 == 0,
+            data.len().is_multiple_of(2),
             "Data length has to be a multiple of 2 for 16 bit reads"
         );
 
-        if address % 2 != 0 {
+        if !address.is_multiple_of(2) {
             return Err(DebugProbeError::from(StlinkError::UnalignedAddress));
         }
 
-        let data_length = data.len().to_le_bytes();
-        let addbytes = address.to_le_bytes();
-
         retry_on_wait(|| {
             self.device.write(
-                &[
-                    commands::JTAG_COMMAND,
-                    commands::JTAG_READMEM_16BIT,
-                    addbytes[0],
-                    addbytes[1],
-                    addbytes[2],
-                    addbytes[3],
-                    data_length[0],
-                    data_length[1],
-                    apsel,
-                ],
+                &memory_command(commands::JTAG_READMEM_16BIT, address, data.len(), apsel),
                 &[],
                 data,
                 TIMEOUT,
@@ -999,6 +956,11 @@ impl<D: StLinkUsb> StLink<D> {
         length: u16,
         apsel: u8,
     ) -> Result<Vec<u8>, DebugProbeError> {
+        // Do not attempt to read if there is no data to read.
+        if length == 0 {
+            return Ok(vec![]);
+        }
+
         self.select_ap(apsel)?;
 
         tracing::trace!("read_mem_8bit");
@@ -1027,22 +989,9 @@ impl<D: StLinkUsb> StLink<D> {
 
         tracing::trace!("Read mem 8 bit, address={:08x}, length={}", address, length);
 
-        let addbytes = address.to_le_bytes();
-        let lenbytes = length.to_le_bytes();
-
         retry_on_wait(|| {
             self.device.write(
-                &[
-                    commands::JTAG_COMMAND,
-                    commands::JTAG_READMEM_8BIT,
-                    addbytes[0],
-                    addbytes[1],
-                    addbytes[2],
-                    addbytes[3],
-                    lenbytes[0],
-                    lenbytes[1],
-                    apsel,
-                ],
+                &memory_command(commands::JTAG_READMEM_8BIT, address, length as usize, apsel),
                 &[],
                 &mut receive_buffer,
                 TIMEOUT,
@@ -1064,6 +1013,11 @@ impl<D: StLinkUsb> StLink<D> {
         data: &[u8],
         apsel: u8,
     ) -> Result<(), DebugProbeError> {
+        // Do not attempt to write if there is no data.
+        if data.is_empty() {
+            return Ok(());
+        }
+
         self.select_ap(apsel)?;
 
         tracing::trace!("write_mem_32bit");
@@ -1076,29 +1030,17 @@ impl<D: StLinkUsb> StLink<D> {
         );
 
         assert!(
-            data.len() % 4 == 0,
+            data.len().is_multiple_of(4),
             "Data length has to be a multiple of 4 for 32 bit writes"
         );
 
-        if address % 4 != 0 {
+        if !address.is_multiple_of(4) {
             return Err(DebugProbeError::from(StlinkError::UnalignedAddress));
         }
 
-        let addbytes = address.to_le_bytes();
-        let lenbytes = length.to_le_bytes();
         retry_on_wait(|| {
             self.device.write(
-                &[
-                    commands::JTAG_COMMAND,
-                    commands::JTAG_WRITEMEM_32BIT,
-                    addbytes[0],
-                    addbytes[1],
-                    addbytes[2],
-                    addbytes[3],
-                    lenbytes[0],
-                    lenbytes[1],
-                    apsel,
-                ],
+                &memory_command(commands::JTAG_WRITEMEM_32BIT, address, data.len(), apsel),
                 data,
                 &mut [],
                 TIMEOUT,
@@ -1116,37 +1058,29 @@ impl<D: StLinkUsb> StLink<D> {
         data: &[u8],
         apsel: u8,
     ) -> Result<(), DebugProbeError> {
+        // Do not attempt to write if there is no data.
+        if data.is_empty() {
+            return Ok(());
+        }
+
         self.select_ap(apsel)?;
 
         tracing::trace!("write_mem_16bit");
-        let length = data.len();
 
         // TODO what is the maximum supported length?
 
         assert!(
-            data.len() % 2 == 0,
+            data.len().is_multiple_of(2),
             "Data length has to be a multiple of 2 for 16 bit writes"
         );
 
-        if address % 2 != 0 {
+        if !address.is_multiple_of(2) {
             return Err(DebugProbeError::from(StlinkError::UnalignedAddress));
         }
 
-        let addbytes = address.to_le_bytes();
-        let lenbytes = length.to_le_bytes();
         retry_on_wait(|| {
             self.device.write(
-                &[
-                    commands::JTAG_COMMAND,
-                    commands::JTAG_WRITEMEM_16BIT,
-                    addbytes[0],
-                    addbytes[1],
-                    addbytes[2],
-                    addbytes[3],
-                    lenbytes[0],
-                    lenbytes[1],
-                    apsel,
-                ],
+                &memory_command(commands::JTAG_WRITEMEM_16BIT, address, data.len(), apsel),
                 data,
                 &mut [],
                 TIMEOUT,
@@ -1164,6 +1098,11 @@ impl<D: StLinkUsb> StLink<D> {
         data: &[u8],
         apsel: u8,
     ) -> Result<(), DebugProbeError> {
+        // Do not attempt to write if there is no data. Doing so would result in endless retry.
+        if data.is_empty() {
+            return Ok(());
+        }
+
         self.select_ap(apsel)?;
 
         tracing::trace!("write_mem_8bit");
@@ -1181,21 +1120,9 @@ impl<D: StLinkUsb> StLink<D> {
             );
         }
 
-        let addbytes = address.to_le_bytes();
-        let lenbytes = byte_length.to_le_bytes();
         retry_on_wait(|| {
             self.device.write(
-                &[
-                    commands::JTAG_COMMAND,
-                    commands::JTAG_WRITEMEM_8BIT,
-                    addbytes[0],
-                    addbytes[1],
-                    addbytes[2],
-                    addbytes[3],
-                    lenbytes[0],
-                    lenbytes[1],
-                    apsel,
-                ],
+                &memory_command(commands::JTAG_WRITEMEM_8BIT, address, data.len(), apsel),
                 data,
                 &mut [],
                 TIMEOUT,
@@ -1246,6 +1173,22 @@ impl<D: StLinkUsb> StLink<D> {
     }
 }
 
+const fn memory_command(command: u8, address: u32, len: usize, apsel: u8) -> [u8; 9] {
+    let addbytes = address.to_le_bytes();
+    let data_length = len.to_le_bytes();
+    [
+        commands::JTAG_COMMAND,
+        command,
+        addbytes[0],
+        addbytes[1],
+        addbytes[2],
+        addbytes[3],
+        data_length[0],
+        data_length[1],
+        apsel,
+    ]
+}
+
 impl<D: StLinkUsb> SwoAccess for StLink<D> {
     fn enable_swo(&mut self, config: &SwoConfig) -> Result<(), ArmError> {
         match config.mode() {
@@ -1253,10 +1196,9 @@ impl<D: StLinkUsb> SwoAccess for StLink<D> {
                 self.start_trace_reception(config)?;
                 Ok(())
             }
-            SwoMode::Manchester => Err(DebugProbeError::ProbeSpecific(
+            SwoMode::Manchester => Err(ArmError::Probe(
                 StlinkError::ManchesterSwoNotSupported.into(),
-            )
-            .into()),
+            )),
         }
     }
 
@@ -1272,25 +1214,18 @@ impl<D: StLinkUsb> SwoAccess for StLink<D> {
 }
 
 /// ST-Link specific errors.
-#[derive(thiserror::Error, Debug)]
+#[derive(thiserror::Error, Debug, docsplay::Display)]
 pub enum StlinkError {
     /// Invalid voltage values returned by probe.
-    #[error("Invalid voltage values returned by probe.")]
     VoltageDivisionByZero,
 
     /// Probe is in an unknown mode.
-    #[error("Probe is in an unknown mode.")]
     UnknownMode,
 
-    /// Banks not allowed on DP register.
-    #[error(
-        "Current version of the STLink firmware does not support accessing banked DP registers. \
-         Upgrading the firmware to the newest version might fix this."
-    )]
+    /// Current version of the STLink firmware does not support accessing banked DP registers.
     BanksNotAllowedOnDPRegister,
 
-    /// Not enough bytes were written.
-    #[error("Not enough bytes written.")]
+    /// Not enough bytes were written. Expected {should} but only {is} were written.
     NotEnoughBytesWritten {
         /// The number of bytes actually written
         is: usize,
@@ -1299,147 +1234,143 @@ pub enum StlinkError {
     },
 
     /// USB endpoint not found.
-    #[error("Usb endpoint not found.")]
     EndpointNotFound,
 
-    /// Command failed.
-    #[error("Command failed with status {0:?}")]
+    /// Command failed with status {0:?}.
     CommandFailed(Status),
 
     /// The probe does not support JTAG.
-    #[error("JTAG not supported on Probe")]
     JTAGNotSupportedOnProbe,
 
     /// The probe does not support SWO with Manchester encoding.
-    #[error("Manchester-coded SWO mode not supported")]
     ManchesterSwoNotSupported,
 
     /// The probe does not support multidrop SWD.
-    #[error("Multidrop SWD not supported")]
     MultidropNotSupported,
 
     /// Attempted unaligned access.
-    #[error("Unaligned")]
     UnalignedAddress,
 
+    /// The firmware on the probe is outdated, and not supported by probe-rs. The minimum supported firmware version is {0}.
+    /// Use the ST-Link updater utility to update your probe firmware.
+    ProbeFirmwareOutdated(u8),
+
     /// USB error.
-    #[error("USB")]
-    Usb(Box<dyn std::error::Error + Sync + Send>),
+    Usb(#[from] std::io::Error),
 }
 
-impl From<nusb::Error> for StlinkError {
-    fn from(e: nusb::Error) -> Self {
-        StlinkError::Usb(Box::new(e))
+impl StlinkError {
+    /// Returns `true` if the probe works, and the target reported a fault of an access.
+    pub(crate) fn is_target_fault(&self) -> bool {
+        matches!(
+            self,
+            Self::CommandFailed(
+                Status::SwdApFault
+                    | Status::SwdDpFault
+                    | Status::SwdApStickyError
+                    | Status::SwdApStickyorunError
+            )
+        )
     }
 }
 
-impl From<StlinkError> for DebugProbeError {
-    fn from(e: StlinkError) -> Self {
-        DebugProbeError::ProbeSpecific(Box::new(e))
-    }
-}
-
-impl From<StlinkError> for ProbeCreationError {
-    fn from(e: StlinkError) -> Self {
-        ProbeCreationError::ProbeSpecific(Box::new(e))
-    }
-}
-
-#[derive(Debug)]
-struct UninitializedStLink {
-    probe: Box<StLink<StLinkUsbDevice>>,
-}
-
-impl UninitializedArmProbe for UninitializedStLink {
-    #[tracing::instrument(level = "trace", skip(self, _sequence))]
-    fn initialize(
-        self: Box<Self>,
-        _sequence: Arc<dyn ArmDebugSequence>,
-        dp: DpAddress,
-    ) -> Result<Box<dyn ArmProbeInterface>, (Box<dyn UninitializedArmProbe>, ProbeRsError)> {
-        assert_eq!(dp, DpAddress::Default, "Multidrop not supported on ST-Link");
-        let interface = StlinkArmDebug::new(self.probe)
-            .map_err(|(s, e)| (s as Box<_>, ProbeRsError::from(e)))?;
-
-        Ok(Box::new(interface))
-    }
-
-    fn close(self: Box<Self>) -> Probe {
-        Probe::from_attached_probe(self.probe)
-    }
-}
-
-impl SwdSequence for UninitializedStLink {
-    fn swj_sequence(&mut self, _bit_len: u8, _bits: u64) -> Result<(), DebugProbeError> {
-        // This is not supported for ST-Links, unfortunately.
-        Err(DebugProbeError::CommandNotSupportedByProbe {
-            command_name: "swj_sequence",
-        })
-    }
-
-    fn swj_pins(
-        &mut self,
-        pin_out: u32,
-        pin_select: u32,
-        pin_wait: u32,
-    ) -> Result<u32, DebugProbeError> {
-        self.probe.swj_pins(pin_out, pin_select, pin_wait)
-    }
-}
+impl ProbeError for StlinkError {}
 
 #[derive(Debug)]
 struct StlinkArmDebug {
     probe: Box<StLink<StLinkUsbDevice>>,
 
+    /// The ST-Link probes don't support SWD multidrop, so we always use the default DP.
+    ///
+    /// This flag tracks if we are connected to a DP.
+    connected_to_dp: bool,
+
     /// Information about the APs of the target.
     /// APs are identified by a number, starting from zero.
-    pub ap_information: Vec<ApInformation>,
+    pub access_ports: BTreeSet<FullyQualifiedApAddress>,
 }
 
 impl StlinkArmDebug {
-    fn new(
-        probe: Box<StLink<StLinkUsbDevice>>,
-    ) -> Result<Self, (Box<UninitializedStLink>, ArmError)> {
+    fn new(probe: Box<StLink<StLinkUsbDevice>>) -> Self {
         // Determine the number and type of available APs.
-
-        let mut interface = Self {
+        Self {
             probe,
-            ap_information: Vec::new(),
-        };
+            access_ports: BTreeSet::new(),
+            connected_to_dp: false,
+        }
+    }
 
-        for ap in valid_access_ports(&mut interface, DpAddress::Default) {
-            let ap_state = match ApInformation::read_from_target(&mut interface, &ap) {
-                Ok(state) => state,
-                Err(e) => {
-                    return Err((
-                        Box::new(UninitializedStLink {
-                            probe: interface.probe,
-                        }),
-                        e,
-                    ))
-                }
-            };
-
-            tracing::debug!("AP {:#x?}: {:?}", ap.ap_address(), ap_state);
-
-            interface.ap_information.push(ap_state);
+    fn select_dp(&mut self, dp: DpAddress) -> Result<(), ArmError> {
+        if dp != DpAddress::Default {
+            return Err(DebugProbeError::from(StlinkError::MultidropNotSupported).into());
         }
 
-        Ok(interface)
+        if !self.connected_to_dp {
+            // We don't need to explicitly select a DP when using the ST-Link,
+            // so we only detect the connected APs here.
+            //
+            // It's however important that we set this flag here, so we don't end up recursively calling this function.
+            self.connected_to_dp = true;
+
+            // Determine the number and type of available APs.
+            self.access_ports = valid_access_ports(self, DpAddress::Default)
+                .into_iter()
+                .collect();
+
+            self.access_ports.iter().for_each(|addr| {
+                tracing::debug!("AP {:#x?}", addr);
+            });
+        }
+
+        Ok(())
+    }
+
+    fn select_dp_and_dp_bank(
+        &mut self,
+        dp: DpAddress,
+        address: DpRegisterAddress,
+    ) -> Result<(), ArmError> {
+        self.select_dp(dp)?;
+
+        let Some(bank) = address.bank else {
+            return Ok(());
+        };
+
+        if bank != 0 && !self.probe.supports_dp_bank_selection() {
+            tracing::warn!(
+                "Trying to access DP register at address {address:#x?}, which is not supported on ST-Links."
+            );
+            return Err(DebugProbeError::from(StlinkError::BanksNotAllowedOnDPRegister).into());
+        }
+
+        Ok(())
+    }
+
+    fn select_ap_and_ap_bank(
+        &mut self,
+        ap: &FullyQualifiedApAddress,
+        _address: u64,
+    ) -> Result<(), ArmError> {
+        self.select_dp(ap.dp())?;
+        self.probe.select_ap(ap.ap_v1()?)?;
+
+        Ok(())
     }
 }
 
 impl DapAccess for StlinkArmDebug {
     #[tracing::instrument(skip(self), fields(value))]
-    fn read_raw_dp_register(&mut self, dp: DpAddress, address: u8) -> Result<u32, ArmError> {
-        if dp != DpAddress::Default {
-            return Err(DebugProbeError::from(StlinkError::MultidropNotSupported).into());
-        }
-        let result = self.probe.read_register(DP_PORT, address)?;
+    fn read_raw_dp_register(
+        &mut self,
+        dp: DpAddress,
+        address: DpRegisterAddress,
+    ) -> Result<u32, ArmError> {
+        self.select_dp_and_dp_bank(dp, address)?;
+        let result = self.probe.read_register(DP_PORT, address.into())?;
 
         tracing::Span::current().record("value", result);
 
-        tracing::debug!("Read succesful");
+        tracing::debug!("Read successful");
 
         Ok(result)
     }
@@ -1448,27 +1379,30 @@ impl DapAccess for StlinkArmDebug {
     fn write_raw_dp_register(
         &mut self,
         dp: DpAddress,
-        address: u8,
+        address: DpRegisterAddress,
         value: u32,
     ) -> Result<(), ArmError> {
-        if dp != DpAddress::Default {
-            return Err(DebugProbeError::from(StlinkError::MultidropNotSupported).into());
-        }
+        self.select_dp_and_dp_bank(dp, address)?;
 
-        self.probe.write_register(DP_PORT, address, value)?;
+        self.probe.write_register(DP_PORT, address.into(), value)?;
         Ok(())
     }
 
     fn read_raw_ap_register(
         &mut self,
         ap: &FullyQualifiedApAddress,
-        address: u8,
+        address: u64,
     ) -> Result<u32, ArmError> {
-        if ap.dp() != DpAddress::Default {
-            return Err(DebugProbeError::from(StlinkError::MultidropNotSupported).into());
+        if ap.ap().is_v2() {
+            return Err(ArmError::NotImplemented(
+                "ST-Link does not yet support APv2",
+            ));
         }
+        self.select_ap_and_ap_bank(ap, address)?;
 
-        let value = self.probe.read_register(ap.ap_v1()? as u16, address)?;
+        let value = self
+            .probe
+            .read_register(ap.ap_v1()? as u16, (address & 0xFF) as u8)?;
 
         Ok(value)
     }
@@ -1476,26 +1410,33 @@ impl DapAccess for StlinkArmDebug {
     fn write_raw_ap_register(
         &mut self,
         ap: &FullyQualifiedApAddress,
-        address: u8,
+        address: u64,
         value: u32,
     ) -> Result<(), ArmError> {
-        if ap.dp() != DpAddress::Default {
-            return Err(DebugProbeError::from(StlinkError::MultidropNotSupported).into());
+        if ap.ap().is_v2() {
+            return Err(ArmError::NotImplemented(
+                "ST-Link does not yet support APv2",
+            ));
         }
+        self.select_ap_and_ap_bank(ap, address)?;
 
         self.probe
-            .write_register(ap.ap_v1()? as u16, address, value)?;
+            .write_register(ap.ap_v1()? as u16, (address & 0xFF) as u8, value)?;
 
         Ok(())
     }
 }
 
-impl ArmProbeInterface for StlinkArmDebug {
+impl ArmDebugInterface for StlinkArmDebug {
+    fn driver_mut(&mut self) -> Option<&mut dyn DebugProbe> {
+        Some(self.probe.as_mut())
+    }
+
     fn memory_interface(
         &mut self,
         access_port: &FullyQualifiedApAddress,
     ) -> Result<Box<dyn ArmMemoryInterface + '_>, ArmError> {
-        let mem_ap = MemoryAp::new(access_port.clone());
+        let mem_ap = MemoryAp::new(self, access_port)?;
         let interface = StLinkMemoryInterface {
             probe: self,
             current_ap: mem_ap,
@@ -1504,77 +1445,39 @@ impl ArmProbeInterface for StlinkArmDebug {
         Ok(Box::new(interface) as _)
     }
 
-    #[tracing::instrument(skip(self))]
-    fn ap_information(
-        &mut self,
-        access_port: &FullyQualifiedApAddress,
-    ) -> Result<&crate::architecture::arm::communication_interface::ApInformation, ArmError> {
-        let addr = access_port;
-        if addr.dp() != DpAddress::Default {
-            return Err(DebugProbeError::from(StlinkError::MultidropNotSupported).into());
-        }
-
-        match self.ap_information.get(addr.ap_v1()? as usize) {
-            Some(res) => Ok(res),
-            None => Err(ArmError::ApDoesNotExist(addr.clone())),
-        }
-    }
-
-    fn read_chip_info_from_rom_table(
+    fn access_ports(
         &mut self,
         dp: DpAddress,
-    ) -> Result<Option<crate::architecture::arm::ArmChipInfo>, ArmError> {
-        if dp != DpAddress::Default {
-            return Err(DebugProbeError::from(StlinkError::MultidropNotSupported).into());
-        }
+    ) -> Result<BTreeSet<FullyQualifiedApAddress>, ArmError> {
+        self.select_dp(dp)?;
 
-        for access_port in valid_access_ports(self, dp) {
-            let idr: IDR = self.read_ap_register(&access_port)?;
-            tracing::debug!("{:#x?}", idr);
-
-            if idr.CLASS == ApClass::MemAp {
-                let access_port: MemoryAp = access_port.into();
-
-                let baseaddr = access_port.base_address(self)?;
-
-                let mut memory = self.memory_interface(access_port.ap_address())?;
-
-                let component = Component::try_parse(&mut *memory, baseaddr)?;
-
-                if let Component::Class1RomTable(component_id, _) = component {
-                    if let Some(jep106) = component_id.peripheral_id().jep106() {
-                        return Ok(Some(ArmChipInfo {
-                            manufacturer: jep106,
-                            part: component_id.peripheral_id().part(),
-                        }));
-                    }
-                }
-            }
-        }
-
-        Ok(None)
-    }
-
-    fn num_access_ports(&mut self, dp: DpAddress) -> Result<usize, ArmError> {
-        if dp != DpAddress::Default {
-            return Err(DebugProbeError::from(StlinkError::MultidropNotSupported).into());
-        }
-
-        Ok(self.ap_information.len())
+        Ok(self.access_ports.clone())
     }
 
     fn close(self: Box<Self>) -> Probe {
         Probe::from_attached_probe(self.probe)
     }
 
-    fn current_debug_port(&self) -> DpAddress {
-        // SWD multidrop is not supported on ST-Link
-        DpAddress::Default
+    fn current_debug_port(&self) -> Option<DpAddress> {
+        if self.connected_to_dp {
+            // SWD multidrop is not supported on ST-Link
+            Some(DpAddress::Default)
+        } else {
+            None
+        }
+    }
+
+    fn select_debug_port(&mut self, dp: DpAddress) -> Result<(), ArmError> {
+        self.select_dp(dp)
+    }
+
+    fn reinitialize(&mut self) -> Result<(), ArmError> {
+        Ok(())
     }
 }
 
 impl SwdSequence for StlinkArmDebug {
-    fn swj_sequence(&mut self, _bit_len: u8, _bits: u64) -> Result<(), DebugProbeError> {
+    fn swj_sequence(&mut self, _bits: &BitSequence) -> Result<(), DebugProbeError> {
         // This is not supported for ST-Links, unfortunately.
         Err(DebugProbeError::CommandNotSupportedByProbe {
             command_name: "swj_sequence",
@@ -1612,8 +1515,8 @@ struct StLinkMemoryInterface<'probe> {
 }
 
 impl SwdSequence for StLinkMemoryInterface<'_> {
-    fn swj_sequence(&mut self, bit_len: u8, bits: u64) -> Result<(), DebugProbeError> {
-        self.probe.swj_sequence(bit_len, bits)
+    fn swj_sequence(&mut self, bits: &BitSequence) -> Result<(), DebugProbeError> {
+        self.probe.swj_sequence(bits)
     }
 
     fn swj_pins(
@@ -1634,6 +1537,12 @@ impl MemoryInterface<ArmError> for StLinkMemoryInterface<'_> {
     fn read_64(&mut self, address: u64, data: &mut [u64]) -> Result<(), ArmError> {
         let address = valid_32bit_arm_address(address)?;
 
+        // ST-Link V3 requires the data phase to be non-empty. For empty data,
+        // return success.
+        if data.is_empty() {
+            return Ok(());
+        }
+
         for (i, d) in data.iter_mut().enumerate() {
             let mut buff = vec![0u8; 8];
 
@@ -1652,7 +1561,13 @@ impl MemoryInterface<ArmError> for StLinkMemoryInterface<'_> {
     fn read_32(&mut self, address: u64, data: &mut [u32]) -> Result<(), ArmError> {
         let address = valid_32bit_arm_address(address)?;
 
-        // Read needs to be chunked into chunks with appropiate max length (see STLINK_MAX_READ_LEN).
+        // ST-Link V3 requires the data phase to be non-empty. For empty data,
+        // return success.
+        if data.is_empty() {
+            return Ok(());
+        }
+
+        // Read needs to be chunked into chunks with appropriate max length (see STLINK_MAX_READ_LEN).
         for (index, chunk) in data.chunks_mut(STLINK_MAX_READ_LEN / 4).enumerate() {
             let mut buff = vec![0u8; 4 * chunk.len()];
 
@@ -1662,8 +1577,9 @@ impl MemoryInterface<ArmError> for StLinkMemoryInterface<'_> {
                 self.current_ap.ap_address().ap_v1()?,
             )?;
 
-            for (index, word) in buff.chunks_exact(4).enumerate() {
-                chunk[index] = u32::from_le_bytes(word.try_into().unwrap());
+            let (chunks, _rem) = buff.as_chunks::<4>();
+            for (index, word) in chunks.iter().enumerate() {
+                chunk[index] = u32::from_le_bytes(*word);
             }
         }
 
@@ -1672,6 +1588,12 @@ impl MemoryInterface<ArmError> for StLinkMemoryInterface<'_> {
 
     fn read_16(&mut self, address: u64, data: &mut [u16]) -> Result<(), ArmError> {
         let address = valid_32bit_arm_address(address)?;
+
+        // ST-Link V3 requires the data phase to be non-empty. For empty data,
+        // return success.
+        if data.is_empty() {
+            return Ok(());
+        }
 
         // Read needs to be chunked into chunks of appropriate max length of the probe
         // use half the limits of 8bit accesses to be conservative. TODO can we increase this?
@@ -1689,8 +1611,9 @@ impl MemoryInterface<ArmError> for StLinkMemoryInterface<'_> {
                 self.current_ap.ap_address().ap_v1()?,
             )?;
 
-            for (index, word) in buff.chunks_exact(2).enumerate() {
-                chunk[index] = u16::from_le_bytes(word.try_into().unwrap());
+            let (chunks, _rem) = buff.as_chunks::<2>();
+            for (index, word) in chunks.iter().enumerate() {
+                chunk[index] = u16::from_le_bytes(*word);
             }
         }
 
@@ -1699,6 +1622,12 @@ impl MemoryInterface<ArmError> for StLinkMemoryInterface<'_> {
 
     fn read_8(&mut self, address: u64, data: &mut [u8]) -> Result<(), ArmError> {
         let address = valid_32bit_arm_address(address)?;
+
+        // ST-Link V3 requires the data phase to be non-empty. For empty data,
+        // return success.
+        if data.is_empty() {
+            return Ok(());
+        }
 
         // Read needs to be chunked into chunks of appropriate max length of the probe
         let chunk_size = if self.probe.probe.hw_version < 3 {
@@ -1725,6 +1654,12 @@ impl MemoryInterface<ArmError> for StLinkMemoryInterface<'_> {
     fn write_64(&mut self, address: u64, data: &[u64]) -> Result<(), ArmError> {
         let address = valid_32bit_arm_address(address)?;
 
+        // ST-Link V3 requires the data phase to be non-empty. For empty data,
+        // return success.
+        if data.is_empty() {
+            return Ok(());
+        }
+
         let mut tx_buffer = vec![0u8; data.len() * 8];
 
         let mut offset = 0;
@@ -1749,6 +1684,12 @@ impl MemoryInterface<ArmError> for StLinkMemoryInterface<'_> {
     fn write_32(&mut self, address: u64, data: &[u32]) -> Result<(), ArmError> {
         let address = valid_32bit_arm_address(address)?;
 
+        // ST-Link V3 requires the data phase to be non-empty. For empty data,
+        // return success.
+        if data.is_empty() {
+            return Ok(());
+        }
+
         let mut tx_buffer = vec![0u8; data.len() * 4];
 
         let mut offset = 0;
@@ -1772,6 +1713,12 @@ impl MemoryInterface<ArmError> for StLinkMemoryInterface<'_> {
 
     fn write_16(&mut self, address: u64, data: &[u16]) -> Result<(), ArmError> {
         let address = valid_32bit_arm_address(address)?;
+
+        // ST-Link V3 requires the data phase to be non-empty. For empty data,
+        // return success.
+        if data.is_empty() {
+            return Ok(());
+        }
 
         let mut tx_buffer = vec![0u8; data.len() * 2];
 
@@ -1803,6 +1750,12 @@ impl MemoryInterface<ArmError> for StLinkMemoryInterface<'_> {
 
     fn write_8(&mut self, address: u64, data: &[u8]) -> Result<(), ArmError> {
         let address = valid_32bit_arm_address(address)?;
+
+        // ST-Link V3 requires the data phase to be non-empty. For empty data,
+        // return success.
+        if data.is_empty() {
+            return Ok(());
+        }
 
         // The underlying STLink command is limited to a single USB frame at a time
         // so we must manually chunk it into multiple command if it exceeds
@@ -1898,19 +1851,20 @@ impl MemoryInterface<ArmError> for StLinkMemoryInterface<'_> {
 }
 
 impl ArmMemoryInterface for StLinkMemoryInterface<'_> {
-    fn get_arm_communication_interface(
-        &mut self,
-    ) -> Result<
-        &mut crate::architecture::arm::ArmCommunicationInterface<Initialized>,
-        DebugProbeError,
-    > {
-        Err(DebugProbeError::InterfaceNotAvailable {
-            interface_name: "ARM",
-        })
+    fn base_address(&mut self) -> Result<u64, ArmError> {
+        self.current_ap.base_address(self.probe)
     }
 
-    fn ap(&mut self) -> MemoryAp {
-        self.current_ap.clone()
+    fn fully_qualified_address(&self) -> FullyQualifiedApAddress {
+        self.current_ap.ap_address().clone()
+    }
+
+    fn get_arm_debug_interface(&mut self) -> Result<&mut dyn ArmDebugInterface, DebugProbeError> {
+        Ok(self.probe)
+    }
+
+    fn generic_status(&mut self) -> Result<crate::architecture::arm::ap::CSW, ArmError> {
+        self.current_ap.generic_status(self.probe)
     }
 }
 
@@ -1970,9 +1924,9 @@ mod test {
                 jtag_version: 0,
                 swd_speed_khz: 0,
                 jtag_speed_khz: 0,
-                scan_chain: None,
                 swo_enabled: false,
                 opened_aps: vec![],
+                reset_line: ResetLine::default(),
             }
         }
     }
@@ -2018,7 +1972,7 @@ mod test {
                 _ => Ok(()),
             }
         }
-        fn reset(&mut self) -> Result<(), DebugProbeError> {
+        fn reset(&mut self) -> Result<(), StlinkError> {
             Ok(())
         }
 
@@ -2026,7 +1980,7 @@ mod test {
             &mut self,
             _read_data: &mut [u8],
             _timeout: Duration,
-        ) -> Result<usize, DebugProbeError> {
+        ) -> Result<usize, StlinkError> {
             unimplemented!("Not implemented for MockUSB")
         }
     }
@@ -2049,7 +2003,7 @@ mod test {
         let init_result = probe.init();
 
         match init_result.unwrap_err() {
-            DebugProbeError::ProbeFirmwareOutdated => (),
+            StlinkError::ProbeFirmwareOutdated(_) => (),
             other => panic!("Expected firmware outdated error, got {other}"),
         }
     }
@@ -2102,6 +2056,20 @@ mod test {
         probe
             .select_ap(1)
             .expect("Selecting AP other than AP 0 should work");
+    }
+
+    #[test]
+    fn target_faults_are_the_fault_and_sticky_statuses() {
+        for status in [
+            Status::SwdApFault,
+            Status::SwdDpFault,
+            Status::SwdApStickyError,
+            Status::SwdApStickyorunError,
+        ] {
+            assert!(StlinkError::CommandFailed(status).is_target_fault());
+        }
+        assert!(!StlinkError::CommandFailed(Status::SwdApWait).is_target_fault());
+        assert!(!StlinkError::BanksNotAllowedOnDPRegister.is_target_fault());
     }
 
     #[test]

@@ -1,0 +1,122 @@
+name: esp32c3
+manufacturer:
+  id: 0x12
+  cc: 0xc
+chip_detection:
+- !Espressif
+  idcode: 0x5c25
+  magic_address: 0x40001000
+  variants: {} # IDCODE is unique to ESP32-C3
+variants:
+- name: esp32c3
+  cores:
+  - name: main
+    type: riscv
+    core_access_options: !Riscv
+  memory_map:
+  - !Nvm
+    name: 16 Mb Max addressable Flash
+    range:
+      start: 0x0
+      end: 0x1000000
+    cores:
+    - main
+    access:
+      read: false
+      execute: false
+      boot: true
+  - !Nvm
+    name: External flash on data bus (Read Only)
+    range:
+      start: 0x3c000000
+      end: 0x3d000000
+    cores:
+    - main
+    is_alias: true
+    access:
+      execute: false
+  - !Ram
+    name: SRAM Data bus
+    range:
+      start: 0x3fc80000
+      end: 0x3fce0000
+    cores:
+    - main
+  - !Generic
+    name: ROM1, Data bus
+    range:
+      start: 0x3ff00000
+      end: 0x3ff20000
+    cores:
+    - main
+  - !Generic
+    name: ROM0
+    range:
+      start: 0x40000000
+      end: 0x40040000
+    cores:
+    - main
+  - !Generic
+    name: ROM1
+    range:
+      start: 0x40040000
+      end: 0x40060000
+    cores:
+    - main
+  - !Ram
+    name: SRAM Instruction bus
+    range:
+      start: 0x40380000
+      end: 0x403e0000
+    cores:
+    - main
+  - !Nvm
+    name: External flash on instruction bus (Read Only)
+    range:
+      start: 0x42000000
+      end: 0x43000000
+    cores:
+    - main
+    is_alias: true
+  flash_algorithms:
+  - esp32c3-flashloader
+  jtag:
+    scan_chain:
+    - name: main
+      ir_len: 5
+  default_binary_format: idf
+flash_algorithms:
+- name: esp32c3-flashloader
+  description: A flash loader for the esp32c3.
+  default: true
+  instructions: ug45QMwOOUDGDjlA2A45QFQOOUBaDjlA0g45QGoOOUAgDjlAYA45QGYOOUAmDjlAJg45QCYOOUAgDjlAYA45QGYOOUAmDjlAJg45QCYOOUAmDjlAJg45QCYOOUAmDjlAJg45QCYOOUAmDjlAJg45QCYOOUAmDjlAJg45QCYOOUC6DjlAzA45QMYOOUDYDjlAVA45QFoOOUDSDjlAag45QCAOOUAGAAAABgAAAAgAAAAIAAAACAAAAAgAAAAIAAAACAAAAAgAAAAIAAAACAAAAEVSUk9SIGJ1ZiBub3Qgd29yZCBhbGlnbmVkClJFQUQgRkxBU0ggIGJ5dGVzIEAgClBST0dSQU0gIHJhbmdlcwpFUkFTRSBAIENISVAgUkVWSVNJT046IFNJR04gSU5JVApJbml0aWFsaXppbmcgUk9NIGRhdGEgdGFibGUKQ2hpcCByZXZpc2lvbjogRmxhc2ggc2l6ZSAgZXhjZWVkcyBjYXAgLCBjYXBwaW5nClVua25vd24gZmxhc2ggSUQsIGFzc3VtaW5nIGNhcCAAAAAAAABUVFIgUkVHR0VTVGVybWluYWwAAAAAAAAAmIgFQIiKBUCYigVADIwFQAMAAAAAkgVAAJQFQBCUBUCQlQVAZQAAACCWBUAwmAVAQJgFQMyZBUAAAAgAAAAQAAAAIAAAAEAAAACAAAAAAAEBEQbOIswmykrIlxIAAOeCYs1ZxZcQAADngGCtKok3BTlAEwWFEb1FlxAAAOeAYJmFRhMHEBC3BwEBqUUTCEEAJUaThxcQPsI+xCMW4QAjB9EAqUfKhjaFs9a2Aj6HwpezhLYCMwSVQJNkBAMjgJcAkwf3/+Nhpv4FBzMF+ACxRQUFmY2XEAAA54CgkzcFOUATBfUPhUWXEAAA54CAkhmgEwlwwUqF8kBiRNJEQkkFYYKAFwMAAGcAgwCXEgAA54JiwgnFFwPH/2cAA+UTBXDBgoAXAwAAZwCDAJcSAADngoLBqcVBEQbGIsQqhDcFOUATBQURoUWXEAAA54CAjCKFlxAAAOeAIIQ3BTlAEwX1D4VFlxAAAOeAwIoTVQQBskAiREEBFwPH/2cAQ98TBXDBgoCXEgAA54LiugnFFxMAAGcAg6QTBXDBgoAXAwAAZwCDAEERBsYixCbCSsA3Bcs/EwUFALdFzD+ThQXNM4alQLO1xQD9FfGNiYGRxSMgBQARBf0V5f03BTlAEwXFEpVFlxAAAOeA4IKXEAAA54AglSqENwU5QBMF1RS9RZcQAADngCCBIoWXAAAA54DAeDcFOUATBfUPhUWXAAAA54Bgf4FENwU5QBMFhRuTBcUDEEFjY8QAqoRRBeMbtf6lxMhAGeWIRAnlyEQZ4YhIIc03BTlAEwUVE/FFlwAAAOeAYHvIQIxEY3C1AhBBVEEYRWN41gAcQxEHHMIRBuNs1v5BBeNktf7IRIxIY361ABBBVEFjd9YAIyAGABEG423W/jEF42a1/jeJyz8TCQkALWWxZQVGNwQMYCMgCQAjJAkASpXKlSMsBa4jLgWuIyAFsCOOxbgMRJMGBbDMwjBM8ZmFBZDGDMSIRrckAGD9dZOF9T9tjRMFBUAozJcAx//ngIAmgUWXAMf/54BgyohMtwUAgE2NiMyXEAAA54AAjKqFwWdBZoVm/RcRZwFFlwDH/+eA4MQwTI1Fk5alALc1AGCDpQUOdY4TBgbAEe6NiYHtzEgtZoVGSpYjJrawIwDWtMFlhQXMyLcFzj+DpUX/sc0T9jUAOeotZhMGRrEzB8kAEwbAAq6GGcacQhzDEQdxFpEGffotZkqWgyZGsUFHY5bmAgMmhrEBFg3iLWaTBgAEMwfJABMGRrEjKLewIyzXsEqWtwXOPyOqxf4TNRUAfRWyQCJEkkQCSUEBgoAXAwAAZwCDAB1xhs6izKbKysjOxtLE1sLawF7eYtxm2mrYbtaqiTFlN4rLPxMKCgBSlQNFxbmTBHDBYwIFJrKLE3U2AAnNNwU5QBMFBQ3tRZcAAADngEBekwQwwYmkLok3BTlAEwUFEKFFlwAAAOeAoFxKhZcAAADngEBUNwU5QBMFZQ+lRZcAAADngOBaToWXAAAA54CAUjcFOUATBfUPhUWXAAAA54AgWTFlUpUDRcW5YwYFHgMlCgANyQMlSgBjFjUDLWVSlQMlBbA1xUqEY2OpACqEswWFQC1tUp0jIL2wBUtjbakEBUWZqBFFY3WpAJMEQMFlogPFCwCDxRsAA8YrAIPGOwCRC3EZogVNjYVF4gZCBlWOrWbSllGNI6wGriOuBq4joKawIyC6ACMiOgEjJAoAQf2TBFDBjaINRSrMDWWTBYoALsqTDQAQ/XUTBYWvMwmqABOFBQYqxkrICUVjBqsAYwcEEmNVYBMDJ42vItIhZRmNKtRKl1AQPBBSRd6FyoZiSJcAx//ngGCdklVjd7QAgyqNrxMLYMEhqCqLoloDJY2vDYyum6qaIyxdr2MGCwBWhaFq4xNV+yLOXtBShghCTEKDKc2vMwWgQG2NswQ1ASMsDa5WikqEM4lZAWMBCggT9fQPM4ytQGNjTAFSjLMMhAEzCopBYoWihTnNA8YFAIUFEwYW8H0VbdqTe8wfY4oLACaFooVehpcAx//ngICXKekTdTwADcn9VS7SXpRMEAnJA0YEAAUEI4DFAIUFfRVt+RJVKtQzhZsALBARRpcAx//ngCCUEe3ilGaEtb8jLi2vN4rLPxMKCgCCW3JEQknttbJEiYwjLi2vN4rLPxMKCgCCW3JEQknj2QTsMaATBQuDk1T7QemMJoX2QGZE1kRGSbZJJkqWSgZL8ltiXNJcQl2yXSVhgoAXAwAAZwCDAEERBsYixCbCSsCyhC6JlwIAAOeCQmmNwSqEE/U0AA3FNwU5QBMFBQ3tRZcAAADngEA0EwUwwRmgEwVwwbJAIkSSRAJJQQGCgDcFOUATBbUOrUWXAAAA54DAMUqFlwAAAOeAYCk3BTlAEwVlD6VFlwAAAOeAADAihZcAAADngKAnNwU5QBMF9Q+FRZcAAADngEAuIoWmhUqGskAiRJJEAklBARcDAABnAANeOXEG3iLcJtpK2E7WUtRW0lrQXs5izGbKashuxi6JMWS3iss/k4oKALOFigCDxcW5Y4QFFKqJNwU5QBMFdRKVRZcAAADngEAoSoWXAAAA54DgHzcFOUATBYUQoUWXAAAA54CAJnFFEwpEtK1lMwWpAlaak4VFtE6VrpoqwoVrY4KpEAPFGQCDxSkAA8Y5AIPGCQAiBcIFYgZVjdGNA8ZZAIPGSQADx2kAg8d5ACIGVY5CB+IHXY+ThskBNsQz7KUAs2zHADOLjAFShZcAx//ngEDEMzWbAX0VM3WVAZNdxQBSBTM1oACqnQVNBWVmhGPjrAAFZGOMDQSzBItBY+N0AYVkYoXWhSaGlwAAAOeAAE095V6c/R3WhSKFCcgDxgUAhQUTBhbwEwT1/33WEzUVADN9rQBShdaFJoaXAMf/54CAvROFDICTDAWARbcTdR0AI4SpAKOECQAjhQkAo4UJABOFyQDShZcAx//ngAC7okkSRWOIqQAxtxMJcMEZoBMJYMFKhfJQYlTSVEJZslkiWpJaAlvyS2JM0kxCTbJNIWGCgBcDAABnAIMAlwIAAOeC4kS9xa1lspWDpgWxicY3B84/IyrX/kERBsaDxQW0gcmtZbKVg6XFsLcmAGDMyoFFrWaylgOnhrC3BwxguM+DpkawlMexZglHNpYjDga4YxXlAgVFKsQDRYEABYkJzSgAlUWX8Mb/54AAYnXVqoUpoJMFcMEhoIFFskBBAS6FgoAX8///ZwBjbRcDAABnAAOAFwMAAGcAA9xBEQbGEwcQELcHAQElSKlGioiThxcQPsA+wiMU4QClRyqGM1XVAj6HxpezBdUCswW2QJPlBQMjgLcAkwf3/+NhyP4FBzOF+ACtRQUFmY2XAAAA54DgArJAQQGCgAxBUEEIRQ2OCYJjY6YAKoYBRRHGlEGRBTaVfRZl/oKAQREixibESsI3Tsw/Ew4OugMmzgEBxoMoDgKxoAVHEwb+ALcGOUCThtYZIyjuACMqDgBBRwnLg8cGAIUGIwD2AH0WfRdt+/KH0Fe3BjlAk4bWGpMIABATBw4DcZqUz9jPIyAeA9DXAydOAiVICUPGhjqJs4MmQZNC+f+DJ44Cgy7OAjO0dgB9FLNzdAAzNHAAk/8+ALOOg0AzVPgBE38UAGP51wBjd9cAY3v5AjOHVwA5oIFHIyIOAiMkDgJ2hy6EY/zlAA3goc1jHQ8EIyIuA0qH44dv/LGgOoQR5+23dof53x6H6b+ihkqHqocBzAMmzgGDxAcAhQc6lgUHIwCWAP0W9fYimXKGFFJYUjM2GQEzBsBAM3kmAYGNIpWZvyMiLgMyRKJEEklBAYKAeXEG1iLUJtJK0E7OUsxWyrcKOUCTikoKBUmThMoCVsQmxkrIKACXAAAA54Dg6AoFt5kAYE6VAyUFhJMFQAYaBXmBMwq1AlbEJsZKyCgAlwAAAOeAYOYKBZOFCYQulQMlhf8uBRNU1QFWxCbGSsgoAJcAAADngEDkCgVOlQMlBYRRgSGJIpVSlbJQIlSSVAJZ8kliStJKRWGCgEERBsYixCbCNyUAYBBNtwYAkAxR0Y4UzbcGAHCThvYJFNHdRgFHWMEU1bcGBAA4zRTBFEG2BuPOBv40TRDNE/b2D31HDNFjEeYCzgYT1bYBcRWZRWNxtQQKBbcFOUCThUUfLpUAQdGgogYT1YYBORWTBYACY+GlAgoFtwU5QJOFBQAulQhBtwQAAjcEBAAChbcEAASZoDcFOUATBeUX/UWXAAAA54Cg2TcFAAE3BAABlwAAAOeA4NA3BTlAEwX1D4VFhaA3BEAAjaA3BIAAsai3BAAIGaC3BAAQNwU5QBMFxRWtRZcAAADngGDVJoWXAAAA54AAzTcFOUATBXUWtUWXAAAA54Cg0zcFAAE3BAABlwAAAOeA4Mo3BTlAEwVFF6lFlwAAAOeAgNEihbJAIkSSREEBgoA3BBAAxb83BAgA7bc3BAAB1bc3BCAA+b8Jxhfzxv9nAAMlAUWCgDFlt4XLP5OFBQAulQNFxbmCgrFlN4bLPxMGBgCylYPFxbmCgg==
+  load_address: 0x40390000
+  data_load_address: 0x3fcb0000
+  pc_init: 0x356
+  pc_uninit: 0xaa8
+  pc_program_page: 0x596
+  pc_erase_sector: 0x2de
+  pc_erase_all: 0x2be
+  pc_read: 0x854
+  vendor_functions:
+    FlashSize: 0xb3e
+    Signatures_md5: 0xb46
+    ChipRevision: 0xb36
+  data_section_offset: 0xf10
+  rtt_location: 0x3fcc3ba0
+  rtt_poll_interval: 500
+  flash_properties:
+    address_range:
+      start: 0x0
+      end: 0x1000000
+    page_size: 0x4000
+    erased_byte_value: 0xff
+    program_page_timeout: 2000
+    erase_sector_timeout: 2000
+    sectors:
+    - size: 0x10000
+      address: 0x0
+  cores:
+  - main
+  stack_overflow_check: false
+  transfer_encoding: miniz

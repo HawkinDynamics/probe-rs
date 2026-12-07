@@ -1,16 +1,23 @@
 //! Infineon vendor support.
 
 use jep106::JEP106Code;
-use probe_rs_target::{chip_detection::ChipDetectionMethod, Chip};
+use probe_rs_target::{Chip, chip_detection::ChipDetectionMethod};
 
 use crate::{
     architecture::arm::{
-        memory::ArmMemoryInterface, ArmChipInfo, ArmError, ArmProbeInterface,
-        FullyQualifiedApAddress,
+        ArmChipInfo, ArmDebugInterface, ArmError, FullyQualifiedApAddress,
+        dp::{DpRegister, TARGETID},
+        memory::ArmMemoryInterface,
     },
-    config::{registry, DebugSequence},
+    config::{DebugSequence, Registry},
     error::Error,
-    vendor::{infineon::sequences::xmc4000::XMC4000, Vendor},
+    vendor::{
+        Vendor,
+        infineon::sequences::{
+            psoc_c3::PsocC3, psoc_c3_x7x8::PsocC3X7X8, psoc_edge, tle::InfineonTle,
+            xmc1000::XMC1000, xmc4000::XMC4000,
+        },
+    },
 };
 
 pub mod sequences;
@@ -19,12 +26,33 @@ pub mod sequences;
 #[derive(docsplay::Display)]
 pub struct Infineon;
 
-const INFINEON: JEP106Code = JEP106Code { id: 0x41, cc: 0x00 };
+const JEP_INFINEON: JEP106Code = JEP106Code { id: 0x41, cc: 0x00 };
+const JEP_CYPRESS: JEP106Code = JEP106Code { id: 0x34, cc: 0x00 };
 
 impl Vendor for Infineon {
     fn try_create_debug_sequence(&self, chip: &Chip) -> Option<DebugSequence> {
         let sequence = if chip.name.starts_with("XMC4") {
             DebugSequence::Arm(XMC4000::create())
+        } else if chip.name.starts_with("XMC1") {
+            DebugSequence::Arm(XMC1000::create())
+        } else if chip.name.starts_with("PSE84") {
+            DebugSequence::Arm(psoc_edge::PsocEdge::create(chip))
+        } else if chip.name.starts_with("TLE98") || chip.name.starts_with("TLE99") {
+            // MOTIX™ TLE98xx/TLE99xx motor-control MCUs gate SWD behind their
+            // BootROM and need a special debug-mode entry sequence.
+            DebugSequence::Arm(InfineonTle::create())
+        } else if chip.name.starts_with("PSC3M3")
+            || chip.name.starts_with("PSC3M5")
+            || chip.name.starts_with("PSC3P2")
+            || chip.name.starts_with("PSC3P5")
+        {
+            DebugSequence::Arm(PsocC3::create(chip))
+        } else if chip.name.starts_with("PSC3M7")
+            || chip.name.starts_with("PSC3M8")
+            || chip.name.starts_with("PSC3P7")
+            || chip.name.starts_with("PSC3P8")
+        {
+            DebugSequence::Arm(PsocC3X7X8::create(chip))
         } else {
             return None;
         };
@@ -34,25 +62,27 @@ impl Vendor for Infineon {
 
     fn try_detect_arm_chip(
         &self,
-        interface: &mut dyn ArmProbeInterface,
+        registry: &Registry,
+        interface: &mut dyn ArmDebugInterface,
         chip_info: ArmChipInfo,
     ) -> Result<Option<String>, Error> {
-        if chip_info.manufacturer != INFINEON {
-            return Ok(None);
+        if let Some(psoc) = try_detect_psoc(registry, interface, &chip_info)? {
+            Ok(Some(psoc))
+        } else {
+            try_detect_xmc4xxx(registry, interface, &chip_info)
         }
-
-        if let Some(target) = try_detect_xmc4xxx(interface, &chip_info)? {
-            return Ok(Some(target));
-        }
-
-        Ok(None)
     }
 }
 
 fn try_detect_xmc4xxx(
-    interface: &mut dyn ArmProbeInterface,
+    registry: &Registry,
+    interface: &mut dyn ArmDebugInterface,
     chip_info: &ArmChipInfo,
 ) -> Result<Option<String>, Error> {
+    if chip_info.manufacturer != JEP_INFINEON {
+        return Ok(None);
+    }
+
     const KNOWN_PARTS: &[u16] = &[0x1dd, 0x1df, 0x1dc, 0x1db];
     if !KNOWN_PARTS.contains(&chip_info.part) {
         return Ok(None);
@@ -76,12 +106,11 @@ fn try_detect_xmc4xxx(
     // Now look up a closest match. We are not able to tell exactly which device this is, because
     // the identical die is packaged up differently for different devices.
 
-    let families = registry::families_ref();
-    for family in families.iter() {
+    for family in registry.families() {
         for info in family
             .chip_detection
             .iter()
-            .filter_map(ChipDetectionMethod::as_infineon_scu)
+            .filter_map(ChipDetectionMethod::as_infineon_xmc_scu)
         {
             if info.part != chip_info.part || info.scu_id != (scu_idchip & 0xFFFF0) >> 4 {
                 continue;
@@ -103,7 +132,7 @@ fn read_xmc4xxx_scu_idchip(memory: &mut dyn ArmMemoryInterface) -> Result<Option
     bitfield::bitfield! {
         /// SCU->ID register.
         #[derive(Copy,Clone)]
-        struct ScuId(u32);
+        struct ScuId(pub u32);
         impl Debug;
         pub mod_rev, _: 7, 0;
         pub mod_type, _: 15, 8;
@@ -146,4 +175,35 @@ fn probe_xmc4xxx_flash_size(start_addr: u32, memory: &mut dyn ArmMemoryInterface
         last_successful_size = size;
     }
     last_successful_size
+}
+
+fn try_detect_psoc(
+    registry: &Registry,
+    interface: &mut dyn ArmDebugInterface,
+    chip_info: &ArmChipInfo,
+) -> Result<Option<String>, Error> {
+    if chip_info.manufacturer != JEP_INFINEON && chip_info.manufacturer != JEP_CYPRESS {
+        return Ok(None);
+    }
+
+    let mut families = registry
+        .families()
+        .iter()
+        .filter(|f| f.manufacturer == Some(chip_info.manufacturer))
+        .flat_map(|f| f.chip_detection.iter())
+        .flat_map(ChipDetectionMethod::as_infineon_psoc_siid)
+        .filter(|f| f.family_id == chip_info.part)
+        .peekable();
+
+    if families.peek().is_none() {
+        return Ok(None);
+    }
+
+    let tid = TARGETID(
+        interface
+            .read_raw_dp_register(interface.current_debug_port().unwrap(), TARGETID::ADDRESS)?,
+    );
+    let siid = tid.tpartno();
+
+    Ok(families.find_map(|family| family.silicon_ids.get(&siid).cloned()))
 }

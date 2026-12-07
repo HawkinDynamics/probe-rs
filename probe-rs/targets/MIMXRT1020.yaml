@@ -1,4 +1,4 @@
-name: NXP MIMXRT1020 Series
+name: MIMXRT1020 Series
 manufacturer:
   id: 0x15
   cc: 0x0
@@ -8,14 +8,27 @@ variants:
   - name: main
     type: armv7em
     core_access_options: !Arm
-      ap: 0
-      psel: 0x0
+      ap: !v1 0
   memory_map:
+  - !Ram
+    name: ITCM
+    range:
+      start: 0x0
+      end: 0x40000
+    cores:
+    - main
+  - !Ram
+    name: DTCM
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - main
   - !Ram
     name: OCRAM
     range:
       start: 0x20200000
-      end: 0x20220000
+      end: 0x20240000
     cores:
     - main
   - !Nvm

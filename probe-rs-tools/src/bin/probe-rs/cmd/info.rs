@@ -1,32 +1,28 @@
-use std::fmt::Write;
+use std::{fmt::Write, num::ParseIntError};
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use jep106::JEP106Code;
 use probe_rs::{
     architecture::{
         arm::{
-            armv6m::Demcr,
-            component::Scs,
-            dp::{DebugPortId, DebugPortVersion, MinDpSupport, DLPIDR, DPIDR, TARGETID},
-            memory::{
-                romtable::{PeripheralID, RomTable},
-                Component, ComponentId, CoresightComponent, PeripheralType,
-            },
-            sequences::DefaultArmSequence,
-            ApInformation, ArmProbeInterface, DpAddress, FullyQualifiedApAddress,
-            MemoryApInformation, Register,
+            ap::IDR,
+            dp::{DLPIDR, TARGETID},
         },
-        riscv::communication_interface::RiscvCommunicationInterface,
-        xtensa::communication_interface::{
-            XtensaCommunicationInterface, XtensaDebugInterfaceState,
-        },
+        riscv::communication_interface::HartIsa,
     },
-    probe::{list::Lister, Probe, WireProtocol},
-    MemoryMappedRegister,
+    probe::{CjtagActivation, WireProtocol},
 };
 use termtree::Tree;
 
-use crate::util::common_options::ProbeOptions;
+use crate::rpc::functions::chip::convert::from_wire_jep106_code;
+use crate::rpc::functions::probe::convert::{to_wire_debug_probe_selector, to_wire_protocol};
+use crate::util::{cli::select_probe, common_options::ProbeOptions};
+use probe_rs_rpc::info::{
+    ApInfo, ComponentTreeNode, DebugPortInfo, DebugPortInfoNode, DebugPortVersion, InfoEvent,
+    JtagTapInfo, MinDpSupport, RiscvDebugModuleInfo, RiscvDebugModuleVersion, RiscvHartIsa,
+    TargetInfoRequest,
+};
+use probe_rs_rpc_client::RpcClient;
 
 const JEP_ARM: JEP106Code = JEP106Code::new(4, 0x3b);
 
@@ -34,228 +30,440 @@ const JEP_ARM: JEP106Code = JEP106Code::new(4, 0x3b);
 pub struct Cmd {
     #[clap(flatten)]
     common: ProbeOptions,
-    /// SWD Multidrop target selection value
+
+    #[arg(short, long)]
+    /// Enumerate all debug ports and components on the target.
+    ///
+    /// By default, the `info` subcommand attempts to autodetect the target device from the
+    /// registry of known chips. Use the `--verbose` flag to discover more information about the
+    /// chip, or to print information about chips that cannot be auto-detected.
+    verbose: bool,
+
+    /// SWD Multidrop target selection value for --verbose mode
     ///
     /// If provided, this value is written into the debug port TARGETSEL register
-    /// when connecting. This is required for targets using SWD multidrop
-    #[arg(long, value_parser = parse_hex)]
+    /// when connecting. This is required in --verbose mode for targets using SWD multidrop.
+    #[arg(long, value_parser = parse_hex, requires = "verbose")]
     target_sel: Option<u32>,
+    /// Override JTAG scan chain IR lengths for --verbose mode (bypasses auto-detection)
+    ///
+    /// Specify one or more IR lengths (in bits) for each TAP in the chain, in scan-chain order.
+    /// For example, `--scan-chain 5` for a single-TAP chain with IR length 5.
+    /// When set, the normal JTAG auto-detection DR/IR scan is skipped entirely.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "IR_LEN",
+        requires = "verbose"
+    )]
+    scan_chain: Vec<u8>,
 }
 
-// Clippy doesn't like `from_str_radix` with radix 10, but I prefer the symmetry`
-// with the hex case.
-#[allow(clippy::from_str_radix_10)]
-fn parse_hex(src: &str) -> Result<u32, std::num::ParseIntError> {
-    if src.starts_with("0x") {
-        u32::from_str_radix(src.trim_start_matches("0x"), 16)
-    } else {
-        u32::from_str_radix(src, 10)
-    }
+fn parse_hex(src: &str) -> Result<u32, ParseIntError> {
+    parse_int::parse(src)
 }
 
 impl Cmd {
-    pub fn run(self, lister: &Lister) -> anyhow::Result<()> {
-        let probe_options = self.common.load()?;
-        let mut probe = probe_options.attach_probe(lister)?;
+    pub async fn run(self, client: RpcClient) -> anyhow::Result<()> {
+        if self.verbose {
+            let protocols = if let Some(protocol) = self.common.protocol {
+                vec![protocol]
+            } else {
+                vec![
+                    WireProtocol::Jtag,
+                    WireProtocol::CJtag(CjtagActivation::Long),
+                    WireProtocol::CJtag(CjtagActivation::Short),
+                    WireProtocol::Swd,
+                ]
+            };
 
-        let protocols = if let Some(protocol) = probe_options.protocol() {
-            vec![protocol]
-        } else {
-            vec![WireProtocol::Jtag, WireProtocol::Swd]
-        };
+            let probe = select_probe(
+                &client,
+                self.common.probe.map(to_wire_debug_probe_selector),
+                self.common.non_interactive,
+            )
+            .await?;
 
-        for protocol in protocols {
-            println!("Probing target via {protocol}");
-            println!();
+            let mut any_success = false;
 
-            let (new_probe, result) = try_show_info(
-                probe,
-                protocol,
-                probe_options.connect_under_reset(),
-                self.target_sel,
-            );
+            for protocol in protocols {
+                let msg = format!("Probing target via {protocol}");
+                println!("{msg}");
+                println!("{}", "-".repeat(msg.len()));
+                println!();
 
-            probe = new_probe;
+                let mut events = vec![];
 
-            probe.detach()?;
+                let req = TargetInfoRequest {
+                    target_sel: self.target_sel,
+                    protocol: to_wire_protocol(protocol),
 
-            if let Err(e) = result {
-                println!("Error identifying target using protocol {protocol}: {e}");
+                    probe: probe.clone(),
+                    speed: self.common.speed,
+                    connect_under_reset: self.common.connect_under_reset,
+                    scan_chain: self.scan_chain.clone(),
+                };
+
+                let result = client.info(req, async |message| events.push(message)).await;
+
+                if let Err(error) = result {
+                    println!("Error while probing target: {error}");
+                }
+
+                // The TAPs of a scanned chain are probed only for the architecture that their IR
+                // length and IDCODE tell, so most errors there are not from a wrong guess.
+                let scanned_chain = events
+                    .iter()
+                    .any(|event| matches!(event, InfoEvent::JtagScanChain(_)));
+
+                any_success |= events.iter().any(is_success);
+
+                if scanned_chain {
+                    println!("{}", format_jtag_scan_chain(&events));
+                } else {
+                    for event in shown_events(&events) {
+                        println!("{}", format_info_event(event));
+                    }
+                }
             }
 
-            println!();
+            if !any_success {
+                println!();
+                println!(
+                    "Note: `info` only tries to identify the debug port and its components. \
+                     A failed or incomplete result does not necessarily mean the chip or your \
+                     wiring is broken - flashing and debugging may still work fine."
+                );
+            }
+        } else {
+            match crate::cmd::common::info::basic_info(&client, self.common).await {
+                Ok(info) => {
+                    println!("Detected chip: {}", info.chip);
+                    println!(
+                        "For more detailed information about the target, run with the --verbose flag."
+                    );
+                }
+                Err(e) => {
+                    eprintln!(
+                        "Could not attach to target. Try running with --verbose for more information about the target."
+                    );
+                    return Err(e);
+                }
+            };
         }
 
         Ok(())
     }
 }
 
-const ALTERNATE_DP_ADRESSES: [DpAddress; 2] = [
-    DpAddress::Multidrop(0x01002927),
-    DpAddress::Multidrop(0x11002927),
-];
+fn is_success(event: &InfoEvent) -> bool {
+    matches!(
+        event,
+        InfoEvent::Idcode {
+            idcode: Some(_),
+            ..
+        } | InfoEvent::ArmDp(_)
+            | InfoEvent::RiscvDebugModule(_)
+            | InfoEvent::WchChip { .. }
+    )
+}
 
-fn try_show_info(
-    mut probe: Probe,
-    protocol: WireProtocol,
-    connect_under_reset: bool,
-    target_sel: Option<u32>,
-) -> (Probe, Result<()>) {
-    if let Err(e) = probe.select_protocol(protocol) {
-        return (probe, Err(e.into()));
+/// Whether the event only says that the chip is not of the architecture that was tried.
+fn is_wrong_guess(event: &InfoEvent) -> bool {
+    matches!(
+        event,
+        InfoEvent::Idcode { idcode: None, .. }
+            | InfoEvent::Error { .. }
+            | InfoEvent::ProtocolNotSupportedByArch { .. }
+            | InfoEvent::ProbeInterfaceMissing { .. }
+            | InfoEvent::ArmError {
+                dp_found: false,
+                ..
+            }
+    )
+}
+
+/// Picks the events to show for one protocol.
+///
+/// When an architecture answered, the wrong guesses at the others are hidden. A debug port that
+/// answered and then failed is not a wrong guess, so its error stays.
+fn shown_events(events: &[InfoEvent]) -> impl Iterator<Item = &InfoEvent> {
+    let found = events.iter().any(is_success);
+    events
+        .iter()
+        .filter(move |event| !found || !is_wrong_guess(event))
+}
+
+fn format_info_event(event: &InfoEvent) -> String {
+    let mut output = String::new();
+    match event {
+        InfoEvent::Message(message) => {
+            writeln!(output, "{message}").unwrap();
+        }
+        InfoEvent::ProtocolNotSupportedByArch {
+            architecture,
+            protocol,
+        } => {
+            writeln!(
+                output,
+                "Debugging {architecture} targets over {protocol} is not supported. {architecture} specific information cannot be printed."
+            )
+            .unwrap();
+        }
+        InfoEvent::ProbeInterfaceMissing {
+            interface,
+            architecture,
+        } => {
+            writeln!(
+                output,
+                "No {interface} interface was found on the connected probe. {architecture} specific information cannot be printed."
+            )
+            .unwrap();
+        }
+        InfoEvent::Error {
+            architecture,
+            error,
+        } => {
+            writeln!(
+                output,
+                "Error showing {architecture} chip information: {error}"
+            )
+            .unwrap();
+        }
+        InfoEvent::ArmError { dp_addr, error, .. } => {
+            writeln!(
+                output,
+                "Error showing ARM chip information for Debug Port {dp_addr:?}: {error}",
+            )
+            .unwrap();
+        }
+        InfoEvent::Idcode {
+            architecture,
+            idcode: Some(idcode),
+        } => {
+            let version = (idcode >> 28) & 0xf;
+            let part_number = (idcode >> 12) & 0xffff;
+            let manufacturer_id = (idcode >> 1) & 0x7ff;
+
+            let jep_cc = (manufacturer_id >> 7) & 0xf;
+            let jep_id = manufacturer_id & 0x7f;
+
+            let jep_id = jep106::JEP106Code::new(jep_cc as u8, jep_id as u8);
+
+            writeln!(output, "{architecture} Chip:").unwrap();
+            writeln!(output, "  IDCODE: {idcode:010x}").unwrap();
+            writeln!(output, "    Version:      {version}").unwrap();
+            writeln!(output, "    Part:         {part_number}").unwrap();
+            writeln!(output, "    Manufacturer: {manufacturer_id} ({jep_id})").unwrap();
+        }
+        InfoEvent::Idcode {
+            architecture,
+            idcode: None,
+        } => {
+            writeln!(output, "The chip is presumably not {architecture}.").unwrap();
+        }
+        InfoEvent::ArmDp(dp_info) => {
+            writeln!(output, "{}", debug_port_info_tree(dp_info)).unwrap();
+        }
+        InfoEvent::JtagScanChain(taps) => {
+            writeln!(output, "{}", jtag_scan_chain_tree(taps)).unwrap();
+        }
+        InfoEvent::JtagTap { index } => {
+            writeln!(output, "TAP {index}:").unwrap();
+        }
+        InfoEvent::RiscvDebugModule(info) => {
+            writeln!(output, "{}", riscv_debug_module_tree(info)).unwrap();
+        }
+        InfoEvent::WchChip {
+            family,
+            family_name,
+            chip_id,
+        } => {
+            writeln!(output, "RISC-V Chip:").unwrap();
+            writeln!(output, "  Family:  {family:#04x} ({family_name})").unwrap();
+            writeln!(output, "  Chip ID: {chip_id:#010x}").unwrap();
+        }
+    }
+    output
+}
+
+fn jtag_scan_chain_tree(taps: &[JtagTapInfo]) -> Tree<String> {
+    let mut tree = Tree::new(format!("JTAG scan chain with {} TAPs", taps.len()));
+    for (index, tap) in taps.iter().enumerate() {
+        tree.push(Tree::new(format!(
+            "TAP {index}: {}, IR length: {}",
+            format_idcode(tap.idcode),
+            tap.ir_len
+        )));
+    }
+    tree
+}
+
+/// Shows the events of a scanned JTAG chain as one tree, with the result of each TAP under it.
+fn format_jtag_scan_chain(events: &[InfoEvent]) -> String {
+    let mut output = String::new();
+    let mut tree: Option<Tree<String>> = None;
+    let mut current_tap = None;
+
+    for event in events {
+        let tap = current_tap.and_then(|index| tree.as_mut()?.leaves.get_mut(index));
+        match (event, tap) {
+            (InfoEvent::JtagScanChain(taps), _) => tree = Some(jtag_scan_chain_tree(taps)),
+            (InfoEvent::JtagTap { index }, _) => current_tap = Some(*index as usize),
+            (InfoEvent::ArmDp(info), Some(tap)) => {
+                tap.push(debug_port_info_tree(info));
+            }
+            (InfoEvent::RiscvDebugModule(info), Some(tap)) => {
+                tap.push(riscv_debug_module_tree(info));
+            }
+            // The IDCODE is already on the TAP.
+            (
+                InfoEvent::Idcode {
+                    architecture,
+                    idcode: Some(_),
+                },
+                Some(tap),
+            ) => {
+                tap.push(Tree::new(format!("{architecture} Chip")));
+            }
+            (event, Some(tap)) => {
+                tap.push(Tree::new(format_info_event(event).trim_end().to_string()));
+            }
+            (event, None) => output.push_str(&format_info_event(event)),
+        }
     }
 
-    let attach_result = if connect_under_reset {
-        probe.attach_to_unspecified_under_reset()
-    } else {
-        probe.attach_to_unspecified()
+    if let Some(tree) = tree {
+        write!(output, "{tree}").unwrap();
+    }
+    output
+}
+
+fn format_idcode(idcode: Option<u32>) -> String {
+    let Some(idcode) = idcode else {
+        return "No IDCODE".to_string();
     };
 
-    if let Err(e) = attach_result {
-        return (probe, Err(e.into()));
-    }
+    let version = (idcode >> 28) & 0xf;
+    let part_number = (idcode >> 12) & 0xffff;
+    let manufacturer_id = (idcode >> 1) & 0x7ff;
+    let designer = JEP106Code::new((manufacturer_id >> 7) as u8, (manufacturer_id & 0x7f) as u8);
 
-    if probe.has_arm_interface() {
-        let dp_addr = if let Some(target_sel) = target_sel {
-            DpAddress::Multidrop(target_sel)
-        } else {
-            DpAddress::Default
-        };
-
-        let print_err = |dp_addr, e| {
-            println!(
-                "Error showing ARM chip information for Debug Port {:?}: {:?}",
-                dp_addr, e
-            );
-            println!();
-        };
-        match try_show_arm_dp_info(probe, dp_addr) {
-            (probe_moved, Ok(_)) => probe = probe_moved,
-            (probe_moved, Err(e)) => {
-                probe = probe_moved;
-                print_err(dp_addr, e);
-
-                if dp_addr == DpAddress::Default {
-                    println!("Trying alternate multi-drop debug ports");
-
-                    for address in ALTERNATE_DP_ADRESSES {
-                        match try_show_arm_dp_info(probe, address) {
-                            (probe_moved, Ok(dp_version)) => {
-                                probe = probe_moved;
-                                if dp_version < DebugPortVersion::DPv2 {
-                                    println!("Debug port version {} does not support SWD multidrop. Stopping here.", dp_version);
-                                    break;
-                                }
-                            }
-                            (probe_moved, Err(e)) => {
-                                probe = probe_moved;
-                                print_err(address, e);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        println!("No DAP interface was found on the connected probe. ARM-specific information cannot be printed.");
-    }
-
-    // This check is a bit weird, but `try_into_riscv_interface` will try to switch the protocol to JTAG.
-    // If the current protocol we want to use is SWD, we have avoid this.
-    if probe.has_riscv_interface() && protocol == WireProtocol::Jtag {
-        tracing::debug!("Trying to show RISC-V chip information");
-        match probe.try_get_riscv_interface_builder() {
-            Ok(factory) => {
-                let mut state = factory.create_state();
-                match factory.attach(&mut state) {
-                    Ok(mut interface) => {
-                        if let Err(e) = show_riscv_info(&mut interface) {
-                            println!("Error showing RISC-V chip information: {:?}", anyhow!(e));
-                        }
-                    }
-                    Err(e) => println!(
-                        "Error while attaching to RISC-V interface: {:?}",
-                        anyhow!(e)
-                    ),
-                };
-            }
-            Err(e) => println!("Error while reading RISC-V info: {:?}", anyhow!(e)),
-        }
-    } else if protocol == WireProtocol::Swd {
-        println!(
-            "Debugging RISC-V targets over SWD is not supported. For these targets, JTAG is the only supported protocol. RISC-V specific information cannot be printed."
-        );
-    } else {
-        println!(
-            "Unable to debug RISC-V targets using the current probe. RISC-V specific information cannot be printed."
-        );
-    }
-
-    // This check is a bit weird, but `try_into_xtensa_interface` will try to switch the protocol to JTAG.
-    // If the current protocol we want to use is SWD, we have avoid this.
-    if probe.has_xtensa_interface() && protocol == WireProtocol::Jtag {
-        tracing::debug!("Trying to show Xtensa chip information");
-        let mut state = XtensaDebugInterfaceState::default();
-        match probe.try_get_xtensa_interface(&mut state) {
-            Ok(mut interface) => {
-                if let Err(e) = show_xtensa_info(&mut interface) {
-                    println!("Error showing Xtensa chip information: {:?}", anyhow!(e));
-                }
-            }
-            Err(e) => {
-                println!("Error showing Xtensa chip information: {:?}", anyhow!(e));
-            }
-        }
-    } else if protocol == WireProtocol::Swd {
-        println!(
-            "Debugging Xtensa targets over SWD is not supported. For these targets, JTAG is the only supported protocol. Xtensa specific information cannot be printed."
-        );
-    } else {
-        println!(
-            "Unable to debug Xtensa targets using the current probe. Xtensa specific information cannot be printed."
-        );
-    }
-
-    (probe, Ok(()))
+    format!(
+        "IDCODE {idcode:#010x} (Designer: {}, Part: {part_number:#06x}, Version: {version})",
+        designer.get().unwrap_or("<unknown>")
+    )
 }
 
-fn try_show_arm_dp_info(probe: Probe, dp_address: DpAddress) -> (Probe, Result<DebugPortVersion>) {
-    tracing::debug!("Trying to show ARM chip information");
-    match probe
-        .try_into_arm_interface()
-        .map_err(|(iface, e)| (iface, anyhow!(e)))
-        .and_then(|interface| {
-            interface
-                .initialize(DefaultArmSequence::create(), dp_address)
-                .map_err(|(interface, e)| (interface.close(), anyhow!(e)))
-        }) {
-        Ok(mut interface) => {
-            let res = show_arm_info(&mut *interface, dp_address);
-            (interface.close(), res)
-        }
-        Err((probe, e)) => (probe, Err(e)),
+fn riscv_debug_module_tree(info: &RiscvDebugModuleInfo) -> Tree<String> {
+    let version = match info.version {
+        RiscvDebugModuleVersion::NoModule => "none".to_string(),
+        RiscvDebugModuleVersion::Version { major, minor } => format!("{major}.{minor}"),
+        RiscvDebugModuleVersion::NonConforming => "non-conforming".to_string(),
+        RiscvDebugModuleVersion::Unknown(version) => format!("<unknown version {version}>"),
+    };
+
+    let mut tree = Tree::new(format!(
+        "RISC-V Debug Module (Version: {version}, Harts: {})",
+        info.harts.len()
+    ));
+    for hart in &info.harts {
+        let isa = match &hart.isa {
+            RiscvHartIsa::Unavailable => "unavailable".to_string(),
+            RiscvHartIsa::NotImplemented => "misa is not implemented".to_string(),
+            RiscvHartIsa::Isa { xlen, extensions } => format_riscv_isa(&HartIsa {
+                xlen: *xlen,
+                extensions: *extensions,
+            }),
+            RiscvHartIsa::Error(error) => format!("Error reading misa: {error}"),
+        };
+        tree.push(Tree::new(format!("Hart {}: {isa}", hart.index)));
     }
+
+    tree
 }
 
-/// Try to show information about the ARM chip, connected to a DP at the given address.
-///
-/// Returns the version of the DP.
-fn show_arm_info(interface: &mut dyn ArmProbeInterface, dp: DpAddress) -> Result<DebugPortVersion> {
-    let dp_info = interface.read_raw_dp_register(dp, DPIDR::ADDRESS)?;
-    let dp_info = DebugPortId::from(DPIDR(dp_info));
+fn format_riscv_isa(isa: &HartIsa) -> String {
+    // The order of the single-letter extensions in an ISA string. `misa` uses S and U for the
+    // privilege modes, and X for the presence of non-standard extensions.
+    const ISA_STRING_ORDER: &str = "IEMAFDQLCBKJTPVNH";
+    const NOT_IN_ISA_STRING: &str = "SUX";
 
-    let mut dp_node = String::new();
+    let mut output = match isa.xlen {
+        Some(xlen) => format!("RV{xlen}"),
+        None => "RV".to_string(),
+    };
+    output.extend(ISA_STRING_ORDER.chars().filter(|&e| isa.has_extension(e)));
+    output.extend(('A'..='Z').filter(|&e| {
+        isa.has_extension(e) && !ISA_STRING_ORDER.contains(e) && !NOT_IN_ISA_STRING.contains(e)
+    }));
 
-    write!(dp_node, "Debug Port: {}", dp_info.version)?;
-
-    if dp_info.min_dp_support == MinDpSupport::Implemented {
-        write!(dp_node, ", MINDP")?;
+    if isa.xlen.is_none() {
+        output.push_str(" (XLEN unknown)");
     }
 
-    if dp_info.version == DebugPortVersion::DPv2 {
-        let target_id = interface.read_raw_dp_register(dp, TARGETID::ADDRESS)?;
+    let mut modes = vec!["M"];
+    if isa.has_extension('S') {
+        modes.push("S");
+    }
+    if isa.has_extension('U') {
+        modes.push("U");
+    }
+    write!(output, ", Privilege modes: {}", modes.join(", ")).unwrap();
 
-        let target_id = TARGETID(target_id);
+    if isa.has_extension('X') {
+        output.push_str(", Non-standard extensions");
+    }
+
+    output
+}
+
+fn component_tree_to_termtree(node: &ComponentTreeNode) -> Tree<String> {
+    let mut tree = Tree::new(node.node.clone());
+
+    for child in node.children.iter() {
+        tree.push(component_tree_to_termtree(child));
+    }
+
+    tree
+}
+
+fn format_debug_port_info_node(node: &DebugPortInfoNode) -> String {
+    fn format_jep(jep: JEP106Code) -> String {
+        match jep.get() {
+            Some(name) => format!("Designer: {name}"),
+            None => format!(
+                "Designer: <unknown> (cc: {:#04x}, id: {:#04x})",
+                jep.cc, jep.id
+            ),
+        }
+    }
+
+    let mut output = String::new();
+    write!(
+        output,
+        "Debug Port: {}",
+        match node.dp_info.version {
+            DebugPortVersion::DPv0 => "DPv0".to_string(),
+            DebugPortVersion::DPv1 => "DPv1".to_string(),
+            DebugPortVersion::DPv2 => "DPv2".to_string(),
+            DebugPortVersion::DPv3 => "DPv3".to_string(),
+            DebugPortVersion::Unsupported(version) =>
+                format!("<unsupported Debugport Version {version}>"),
+        }
+    )
+    .unwrap();
+
+    if node.dp_info.min_dp_support == MinDpSupport::Implemented {
+        write!(output, ", MINDP").unwrap();
+    }
+
+    if matches!(
+        node.dp_info.version,
+        DebugPortVersion::DPv2 | DebugPortVersion::DPv3
+    ) {
+        let target_id = TARGETID(node.targetid);
+        let dlpidr = DLPIDR(node.dlpidr);
 
         let part_no = target_id.tpartno();
         let revision = target_id.trevision();
@@ -267,290 +475,184 @@ fn show_arm_info(interface: &mut dyn ArmProbeInterface, dp: DpAddress) -> Result
 
         let designer = jep106::JEP106Code::new(cc, id);
 
-        write!(
-            dp_node,
-            ", Designer: {}",
-            designer.get().unwrap_or("<unknown>")
-        )?;
-        write!(dp_node, ", Part: {part_no:#x}")?;
-        write!(dp_node, ", Revision: {revision:#x}")?;
-
-        // Read Instance ID
-        let dlpidr = DLPIDR(interface.read_raw_dp_register(dp, DLPIDR::ADDRESS)?);
+        write!(output, ", {}", format_jep(designer)).unwrap();
+        write!(output, ", Part: {part_no:#x}").unwrap();
+        write!(output, ", Revision: {revision:#x}").unwrap();
 
         let instance = dlpidr.tinstance();
 
-        write!(dp_node, ", Instance: {:#04x}", instance)?;
+        write!(output, ", Instance: {instance:#04x}").unwrap();
     } else {
         write!(
-            dp_node,
-            ", DP Designer: {}",
-            dp_info.designer.get().unwrap_or("<unknown>")
-        )?;
+            output,
+            ", {}",
+            format_jep(from_wire_jep106_code(node.dp_info.designer))
+        )
+        .unwrap();
     }
 
-    let mut tree = Tree::new(dp_node);
-
-    let num_access_ports = interface.num_access_ports(dp)?;
-
-    for ap_index in 0..num_access_ports {
-        let address = FullyQualifiedApAddress::v1_with_dp(dp, ap_index as u8);
-
-        let ap_information = interface.ap_information(&address)?;
-
-        match ap_information {
-            ApInformation::MemoryAp(MemoryApInformation {
-                debug_base_address,
-                device_enabled,
-                ..
-            }) => {
-                let mut ap_nodes = Tree::new(format!("{} MemoryAP", address.ap_v1()?));
-
-                if *device_enabled {
-                    match handle_memory_ap(&address, *debug_base_address, interface) {
-                        Ok(component_tree) => ap_nodes.push(component_tree),
-                        Err(e) => ap_nodes.push(format!("Error during access: {e}")),
-                    };
-                } else {
-                    ap_nodes.push("Access disabled".to_string());
-                }
-
-                tree.push(ap_nodes);
-            }
-
-            ApInformation::Other { address, idr } => {
-                let jep = idr.DESIGNER;
-
-                let ap_type = if idr.DESIGNER == JEP_ARM {
-                    format!("{:?}", idr.TYPE)
-                } else {
-                    format!("{:#x}", idr.TYPE as u8)
-                };
-
-                tree.push(format!(
-                    "{} Unknown AP (Designer: {}, Class: {:?}, Type: {}, Variant: {:#x}, Revision: {:#x})",
-                    address.ap_v1()?,
-                    jep.get().unwrap_or("<unknown>"),
-                    idr.CLASS,
-                    ap_type,
-                    idr.VARIANT,
-                    idr.REVISION
-                ));
-            }
-        }
-    }
-
-    println!("ARM Chip with debug port {:x?}:", dp);
-    println!("{tree}");
-
-    if num_access_ports == 0 {
-        println!("No access ports found on this chip.");
-    }
-    println!();
-
-    Ok(dp_info.version)
+    output
 }
 
-fn handle_memory_ap(
-    access_port: &FullyQualifiedApAddress,
-    base_address: u64,
-    interface: &mut dyn ArmProbeInterface,
-) -> Result<Tree<String>, anyhow::Error> {
-    let component = {
-        let mut memory = interface.memory_interface(access_port)?;
-        let mut demcr = Demcr(memory.read_word_32(Demcr::get_mmio_address())?);
-        demcr.set_dwtena(true);
-        memory.write_word_32(Demcr::get_mmio_address(), demcr.into())?;
-        Component::try_parse(&mut *memory, base_address)?
-    };
-    let component_tree = coresight_component_tree(interface, component, access_port)?;
-
-    Ok(component_tree)
-}
-
-fn coresight_component_tree(
-    interface: &mut dyn ArmProbeInterface,
-    component: Component,
-    access_port: &FullyQualifiedApAddress,
-) -> Result<Tree<String>> {
-    let tree = match &component {
-        Component::GenericVerificationComponent(_) => Tree::new("Generic".to_string()),
-        Component::Class1RomTable(id, table) => {
-            let peripheral_id = id.peripheral_id();
-
-            let root = if let Some(part) = peripheral_id.determine_part() {
-                format!("{} (ROM Table, Class 1)", part.name())
-            } else {
-                match peripheral_id.designer() {
-                    Some(designer) => format!("ROM Table (Class 1), Designer: {designer}"),
-                    None => "ROM Table (Class 1)".to_string(),
-                }
-            };
-
-            let mut tree = Tree::new(root);
-            process_vendor_rom_tables(interface, id, table, access_port, &mut tree)?;
-
-            for entry in table.entries() {
-                let component = entry.component().clone();
-
-                tree.push(coresight_component_tree(interface, component, access_port)?);
-            }
-
-            tree
-        }
-        Component::CoresightComponent(id) => {
-            let peripheral_id = id.peripheral_id();
-
-            let component_description = if let Some(part_info) = peripheral_id.determine_part() {
-                format!("{: <15} (Coresight Component)", part_info.name())
-            } else {
-                format!(
-                    "Coresight Component, Part: {:#06x}, Devtype: {:#04x}, Archid: {:#06x}, Designer: {}",
-                    peripheral_id.part(),
-                    peripheral_id.dev_type(),
-                    peripheral_id.arch_id(),
-                    peripheral_id.designer()
-                        .unwrap_or("<unknown>"),
-                )
-            };
-
-            let mut tree = Tree::new(component_description);
-            process_component_entry(&mut tree, interface, peripheral_id, &component, access_port)?;
-
-            tree
-        }
-
-        Component::PeripheralTestBlock(_) => Tree::new("Peripheral test block".to_string()),
-        Component::GenericIPComponent(id) => {
-            let peripheral_id = id.peripheral_id();
-
-            let desc = if let Some(part_desc) = peripheral_id.determine_part() {
-                format!("{: <15} (Generic IP component)", part_desc.name())
-            } else {
-                "Generic IP component".to_string()
-            };
-
-            let mut tree = Tree::new(desc);
-            process_component_entry(&mut tree, interface, peripheral_id, &component, access_port)?;
-
-            tree
-        }
-
-        Component::CoreLinkOrPrimeCellOrSystemComponent(_) => {
-            Tree::new("Core Link / Prime Cell / System component".to_string())
-        }
-    };
-
-    Ok(tree)
-}
-
-/// Processes information from/around manufacturer-specific ROM tables and adds them to the tree.
-///
-/// Some manufacturer-specific ROM tables contain more than just entries. This function tries
-/// to make sense of these tables.
-fn process_vendor_rom_tables(
-    interface: &mut dyn ArmProbeInterface,
-    id: &ComponentId,
-    _table: &RomTable,
-    access_port: &FullyQualifiedApAddress,
-    tree: &mut Tree<String>,
-) -> Result<()> {
-    let peripheral_id = id.peripheral_id();
-    let Some(part_info) = peripheral_id.determine_part() else {
-        return Ok(());
-    };
-
-    if part_info.peripheral_type() == PeripheralType::Custom && part_info.name() == "Atmel DSU" {
-        use probe_rs::vendor::microchip::sequences::atsam::DsuDid;
-
-        // Read and parse the DID register
-        let did = DsuDid(
-            interface
-                .memory_interface(access_port)?
-                .read_word_32(DsuDid::ADDRESS)?,
-        );
-
-        tree.push(format!("Atmel device (DID = {:#010x})", did.0));
-    }
-
-    Ok(())
-}
-
-/// Processes ROM table entries and adds them to the tree.
-fn process_component_entry(
-    tree: &mut Tree<String>,
-    interface: &mut dyn ArmProbeInterface,
-    peripheral_id: &PeripheralID,
-    component: &Component,
-    access_port: &FullyQualifiedApAddress,
-) -> Result<()> {
-    let Some(part) = peripheral_id.determine_part() else {
-        return Ok(());
-    };
-
-    if part.peripheral_type() == PeripheralType::Scs {
-        let cc = &CoresightComponent::new(component.clone(), access_port.clone());
-        let scs = &mut Scs::new(interface, cc);
-        let cpu_tree = cpu_info_tree(scs)?;
-
-        tree.push(cpu_tree);
-    }
-
-    Ok(())
-}
-
-fn cpu_info_tree(scs: &mut Scs) -> Result<Tree<String>> {
-    let mut tree = Tree::new("CPUID".into());
-
-    let cpuid = scs.cpuid()?;
-
-    tree.push(format!("IMPLEMENTER: {}", cpuid.implementer_name()));
-    tree.push(format!("VARIANT: {}", cpuid.variant()));
-    tree.push(format!("PARTNO: {}", cpuid.part_name()));
-    tree.push(format!("REVISION: {}", cpuid.revision()));
-
-    Ok(tree)
-}
-
-fn show_riscv_info(interface: &mut RiscvCommunicationInterface) -> Result<()> {
-    if let Some(idcode) = interface.read_idcode()? {
-        print_idcode_info("RISC-V", idcode);
+fn debug_port_info_tree(info: &DebugPortInfo) -> Tree<String> {
+    let mut tree = Tree::new(format_debug_port_info_node(&info.dp_info));
+    if info.aps.is_empty() {
+        tree.push(Tree::new("No access ports found on this chip.".to_string()));
     } else {
-        println!("No IDCODE info for this RISC-V chip.")
+        for ap in &info.aps {
+            match ap {
+                ApInfo::MemoryAp {
+                    ap_addr,
+                    component_tree,
+                } => {
+                    let mut ap_root = Tree::new(format!("{} MemoryAP", ap_addr.ap));
+
+                    ap_root.push(component_tree_to_termtree(component_tree));
+
+                    tree.push(ap_root);
+                }
+                ApInfo::ApV2Root { component_tree } => {
+                    for child in component_tree.children.iter() {
+                        tree.push(component_tree_to_termtree(child));
+                    }
+                }
+                ApInfo::Unknown { ap_addr, idr } => {
+                    let idr = IDR::from_raw(*idr);
+                    let jep = idr.DESIGNER();
+
+                    let ap_type = if jep == JEP_ARM {
+                        format!("{:?}", idr.TYPE())
+                    } else {
+                        format!("{:#x}", u32::from(idr) & 0xF)
+                    };
+
+                    let ap_node = Tree::new(format!(
+                        "{} Unknown AP (Designer: {}, Class: {:?}, Type: {}, Variant: {:#x}, Revision: {:#x})",
+                        ap_addr.ap,
+                        jep.get().unwrap_or("<unknown>"),
+                        idr.CLASS(),
+                        ap_type,
+                        idr.VARIANT(),
+                        idr.REVISION()
+                    ));
+
+                    tree.push(ap_node);
+                }
+            };
+        }
     }
 
-    Ok(())
-}
-
-fn show_xtensa_info(interface: &mut XtensaCommunicationInterface) -> Result<()> {
-    let idcode = interface.read_idcode()?;
-
-    print_idcode_info("Xtensa", idcode);
-
-    Ok(())
-}
-
-fn print_idcode_info(architecture: &str, idcode: u32) {
-    let version = (idcode >> 28) & 0xf;
-    let part_number = (idcode >> 12) & 0xffff;
-    let manufacturer_id = (idcode >> 1) & 0x7ff;
-
-    let jep_cc = (manufacturer_id >> 7) & 0xf;
-    let jep_id = manufacturer_id & 0x7f;
-
-    let jep_id = jep106::JEP106Code::new(jep_cc as u8, jep_id as u8);
-
-    println!("{architecture} Chip:");
-    println!("  IDCODE: {idcode:010x}");
-    println!("    Version:      {version}");
-    println!("    Part:         {part_number}");
-    println!("    Manufacturer: {manufacturer_id} ({jep_id})");
+    tree
 }
 
 #[cfg(test)]
 mod tests {
+    use probe_rs::architecture::riscv::communication_interface::HartIsa;
+
     #[test]
     fn jep_arm_is_arm() {
         assert_eq!(super::JEP_ARM.get(), Some("ARM Ltd"))
+    }
+
+    #[test]
+    fn rv32imac_isa_string() {
+        let isa = HartIsa::from_misa(0x4010_1105).unwrap();
+        assert_eq!(
+            super::format_riscv_isa(&isa),
+            "RV32IMAC, Privilege modes: M, U"
+        );
+    }
+
+    #[test]
+    fn rv64gc_isa_string() {
+        let isa = HartIsa::from_misa(0x8000_0000_0094_112d).unwrap();
+        assert_eq!(
+            super::format_riscv_isa(&isa),
+            "RV64IMAFDC, Privilege modes: M, S, U, Non-standard extensions"
+        );
+    }
+
+    #[test]
+    fn isa_string_without_xlen() {
+        let isa = HartIsa::from_misa(0x0000_0020_0000_1100).unwrap();
+        assert_eq!(
+            super::format_riscv_isa(&isa),
+            "RVIM (XLEN unknown), Privilege modes: M"
+        );
+    }
+
+    #[test]
+    fn dp_info_shows_targetid_on_dpv2_and_dpv3() {
+        use probe_rs_rpc::{
+            chip::JEP106Code,
+            info::{DebugPortId, DebugPortInfoNode, DebugPortVersion, MinDpSupport},
+        };
+
+        let node = |version| DebugPortInfoNode {
+            dp_info: DebugPortId {
+                revision: 0,
+                part_no: 0,
+                version,
+                min_dp_support: MinDpSupport::NotImplemented,
+                designer: JEP106Code { id: 0x3b, cc: 4 },
+            },
+            targetid: 0x0100_2927,
+            dlpidr: 0,
+        };
+
+        for version in [DebugPortVersion::DPv2, DebugPortVersion::DPv3] {
+            assert!(super::format_debug_port_info_node(&node(version)).contains("Part: "));
+        }
+        assert!(
+            !super::format_debug_port_info_node(&node(DebugPortVersion::DPv1)).contains("Part: ")
+        );
+    }
+
+    #[test]
+    fn shown_events_hide_errors_only_after_a_result() {
+        use probe_rs_rpc::info::{DpAddress, InfoEvent};
+
+        let message = || InfoEvent::Message("note".to_string());
+        let error = || InfoEvent::Error {
+            architecture: "Xtensa".to_string(),
+            error: "no".to_string(),
+        };
+        let wch = || InfoEvent::WchChip {
+            family: 1,
+            family_name: "CH32V103".to_string(),
+            chip_id: 0x2500_0410,
+        };
+        let arm_error = |dp_found| InfoEvent::ArmError {
+            dp_addr: DpAddress::Default,
+            error: "no".to_string(),
+            dp_found,
+        };
+        let not_riscv = || InfoEvent::Idcode {
+            architecture: "RISC-V".to_string(),
+            idcode: None,
+        };
+        let shown = |events: &[InfoEvent]| super::shown_events(events).count();
+
+        // Nothing answered: show everything, once each.
+        assert_eq!(shown(&[message(), error()]), 2);
+        // A message alone is not a result, and neither is a missing IDCODE.
+        assert!(!super::is_success(&message()));
+        assert!(!super::is_success(&not_riscv()));
+        // A result hides the wrong guesses, but not the messages.
+        assert_eq!(
+            shown(&[message(), arm_error(false), not_riscv(), error(), wch()]),
+            2
+        );
+        // A debug port that answered and then failed is not a wrong guess.
+        assert_eq!(shown(&[arm_error(true), wch()]), 2);
+    }
+
+    #[test]
+    fn idcode_format() {
+        assert_eq!(
+            super::format_idcode(Some(0x4ba0_0477)),
+            "IDCODE 0x4ba00477 (Designer: ARM Ltd, Part: 0xba00, Version: 4)"
+        );
+        assert_eq!(super::format_idcode(None), "No IDCODE");
     }
 }

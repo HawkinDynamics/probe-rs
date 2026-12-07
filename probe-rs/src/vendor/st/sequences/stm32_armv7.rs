@@ -8,30 +8,34 @@
 //! are ARMv8, or the STM32H7 which is ARMv7 but has a more complicated DBGMCU at a different
 //! address.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use probe_rs_target::CoreType;
 
 use crate::architecture::arm::{
+    ArmDebugInterface, ArmError, FullyQualifiedApAddress,
     component::TraceSink,
     memory::{ArmMemoryInterface, CoresightComponent},
     sequences::ArmDebugSequence,
-    ArmError, ArmProbeInterface, FullyQualifiedApAddress,
 };
 
 /// Marker structure for most ARMv7 STM32 devices.
 #[derive(Debug)]
-pub struct Stm32Armv7 {}
+pub struct Stm32Armv7 {
+    saved_cr_value: Mutex<Option<u32>>,
+}
 
 impl Stm32Armv7 {
     /// Create the sequencer for most ARMv7 STM32 families.
     pub fn create() -> Arc<Self> {
-        Arc::new(Self {})
+        Arc::new(Self {
+            saved_cr_value: Mutex::new(None),
+        })
     }
 }
 
 mod dbgmcu {
-    use crate::architecture::arm::{memory::ArmMemoryInterface, ArmError};
+    use crate::architecture::arm::{ArmError, memory::ArmMemoryInterface};
     use bitfield::bitfield;
 
     /// The base address of the DBGMCU component
@@ -40,7 +44,7 @@ mod dbgmcu {
     bitfield! {
         /// The control register (CR) of the DBGMCU. This register is described in "RM0090: STM32F7
         /// family reference manual" section 38.16.3
-        pub struct Control(u32);
+        pub struct Control(pub u32);
         impl Debug;
 
         pub u8, trace_mode, set_tracemode: 7, 6;
@@ -70,13 +74,14 @@ mod dbgmcu {
 impl ArmDebugSequence for Stm32Armv7 {
     fn debug_device_unlock(
         &self,
-        interface: &mut dyn ArmProbeInterface,
+        interface: &mut dyn ArmDebugInterface,
         default_ap: &FullyQualifiedApAddress,
         _permissions: &crate::Permissions,
     ) -> Result<(), ArmError> {
         let mut memory = interface.memory_interface(default_ap)?;
-
         let mut cr = dbgmcu::Control::read(&mut *memory)?;
+        self.saved_cr_value.lock().unwrap().replace(cr.0);
+
         cr.enable_standby_debug(true);
         cr.enable_sleep_debug(true);
         cr.enable_stop_debug(true);
@@ -88,20 +93,22 @@ impl ArmDebugSequence for Stm32Armv7 {
     fn debug_core_stop(
         &self,
         memory: &mut dyn ArmMemoryInterface,
-        _core_type: CoreType,
+        core_type: CoreType,
     ) -> Result<(), ArmError> {
-        let mut cr = dbgmcu::Control::read(&mut *memory)?;
-        cr.enable_standby_debug(false);
-        cr.enable_sleep_debug(false);
-        cr.enable_stop_debug(false);
-        cr.write(&mut *memory)?;
+        // The stock steps first: halting debug off and the vector catches cleared.
+        self.debug_core_stop_default(memory, core_type)?;
 
+        let mut saved_cr_value = self.saved_cr_value.lock().unwrap();
+        if let Some(crv) = saved_cr_value.take() {
+            let mut cr = dbgmcu::Control(crv);
+            cr.write(&mut *memory)?;
+        }
         Ok(())
     }
 
     fn trace_start(
         &self,
-        interface: &mut dyn ArmProbeInterface,
+        interface: &mut dyn ArmDebugInterface,
         components: &[CoresightComponent],
         sink: &TraceSink,
     ) -> Result<(), ArmError> {

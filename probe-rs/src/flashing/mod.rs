@@ -14,11 +14,13 @@
 //! and looks like this:
 //!
 //! ```no_run
-//! use probe_rs::{Session, flashing, Permissions};
+//! use probe_rs::{Session, SessionConfig, config::Registry, flashing, Permissions};
 //!
-//! let mut session = Session::auto_attach("nrf51822", Permissions::default())?;
+//! let session_config = SessionConfig::default();
+//! let mut session = Session::auto_attach("nrf51822", session_config)?;
+//! let registry = Registry::from_builtin_families();
 //!
-//! flashing::download_file(&mut session, "binary.hex", flashing::Format::Hex)?;
+//! flashing::download_file(&mut session, &registry, "binary.hex", flashing::HexLoader)?;
 //!
 //! # Ok::<(), anyhow::Error>(())
 //! ```
@@ -26,10 +28,10 @@
 //! ### Adding data manually
 //!
 //! ```no_run
-//! use probe_rs::{Session, flashing::{FlashLoader, DownloadOptions}, Permissions};
+//! use probe_rs::{Session, SessionConfig, flashing::{FlashLoader, DownloadOptions}, Permissions};
 //!
-//!
-//! let mut session = Session::auto_attach("nrf51822", Permissions::default())?;
+//! let session_config = SessionConfig::default();
+//! let mut session = Session::auto_attach("nrf51822", session_config)?;
 //!
 //! let mut loader = session.target().flash_loader();
 //!
@@ -40,28 +42,36 @@
 //!
 //! # Ok::<(), anyhow::Error>(())
 //! ```
-//!
-//!
 
 mod builder;
+mod compare;
 mod download;
 mod encoder;
 mod erase;
 mod error;
 mod flash_algorithm;
 mod flasher;
+mod host_flasher;
+pub mod host_sequence;
 mod loader;
 mod progress;
-mod visualizer;
+#[cfg(feature = "builtin-formats")]
+mod vector_table;
 
 use builder::*;
-use flasher::*;
 
 pub use builder::{FlashDataBlockSpan, FlashFill, FlashLayout, FlashPage, FlashSector};
+pub use compare::{
+    CompareContext, CompareCost, CompareOutcome, FlashCompare, Outside, SectorCheck,
+};
 pub use download::*;
 pub use erase::*;
 pub use error::*;
 pub use flash_algorithm::*;
+pub use flasher::{
+    ActiveFlasher, Erase, FlashData, Flasher, LoadedRegion, Operation, Program, Verify,
+};
+pub use host_flasher::HostSideFlasher;
+pub use host_sequence::DebugFlashSequence;
 pub use loader::*;
 pub use progress::*;
-pub use visualizer::*;

@@ -2,18 +2,23 @@
 
 use crate::MemoryInterface;
 
-#[derive(Debug)]
-pub(crate) struct MockMemory {
+/// A mock memory implementation that can be used for testing
+///
+/// It implements the `MemoryInterface` trait and allows the caller to add ranges of bytes that can be read back.
+#[derive(Debug, Default)]
+pub struct MockMemory {
     /// Sorted list of ranges
     values: Vec<(u64, Vec<u8>)>,
 }
 
 impl MockMemory {
-    pub(crate) fn new() -> Self {
+    /// Create a new empty mock memory
+    pub fn new() -> Self {
         MockMemory { values: Vec::new() }
     }
 
-    pub(crate) fn add_range(&mut self, address: u64, data: Vec<u8>) {
+    /// Add a range of bytes at the given address
+    pub fn add_range(&mut self, address: u64, data: Vec<u8>) {
         assert!(!data.is_empty());
 
         match self
@@ -21,7 +26,13 @@ impl MockMemory {
             .binary_search_by_key(&address, |(addr, _data)| *addr)
         {
             Ok(index) => {
-                panic!("Failed to add data at {:#010x} - {:#010x}, already exists at {:#010x} - {:#010x}", address, address + data.len() as u64, self.values[index].0, self.values[index].0 + self.values[index].1.len() as u64);
+                panic!(
+                    "Failed to add data at {:#010x} - {:#010x}, already exists at {:#010x} - {:#010x}",
+                    address,
+                    address + data.len() as u64,
+                    self.values[index].0,
+                    self.values[index].0 + self.values[index].1.len() as u64
+                );
             }
             Err(index) => {
                 // This is the index where the new entry should be inserted,
@@ -31,26 +42,26 @@ impl MockMemory {
                     let previous_entry = &self.values[index - 1];
 
                     assert!(
-                            previous_entry.0 + previous_entry.1.len() as u64 <= address,
-                            "Failed to add data at {:#010x} - {:#010x}, overlaps with existing entry at {:#010x} - {:#010x}",
-                            address,
-                            address + data.len() as u64,
-                            previous_entry.0,
-                            previous_entry.0 + previous_entry.1.len() as u64
-                        );
+                        previous_entry.0 + previous_entry.1.len() as u64 <= address,
+                        "Failed to add data at {:#010x} - {:#010x}, overlaps with existing entry at {:#010x} - {:#010x}",
+                        address,
+                        address + data.len() as u64,
+                        previous_entry.0,
+                        previous_entry.0 + previous_entry.1.len() as u64
+                    );
                 }
 
                 if index + 1 < self.values.len() {
                     let next_entry = &self.values[index + 1];
 
                     assert!(
-                            next_entry.0 >= address + data.len() as u64,
-                            "Failed to add data at {:#010x} - {:#010x}, overlaps with existing entry at {:#010x} - {:#010x}",
-                            address,
-                            address + data.len() as u64,
-                            next_entry.0,
-                            next_entry.0 + next_entry.1.len() as u64
-                        );
+                        next_entry.0 >= address + data.len() as u64,
+                        "Failed to add data at {:#010x} - {:#010x}, overlaps with existing entry at {:#010x} - {:#010x}",
+                        address,
+                        address + data.len() as u64,
+                        next_entry.0,
+                        next_entry.0 + next_entry.1.len() as u64
+                    );
                 }
 
                 self.values.insert(index, (address, data));
@@ -58,7 +69,8 @@ impl MockMemory {
         }
     }
 
-    pub(crate) fn add_word_range(&mut self, address: u64, data: &[u32]) {
+    /// Add a range of words at the given address
+    pub fn add_word_range(&mut self, address: u64, data: &[u32]) {
         let mut bytes = Vec::with_capacity(data.len() * 4);
 
         for word in data {
@@ -69,7 +81,7 @@ impl MockMemory {
     }
 
     fn missing_range(&self, start: u64, end: u64) -> ! {
-        panic!("No entry for range {:#010x} - {:#010x}", start, end);
+        panic!("No entry for range {start:#010x} - {end:#010x}");
     }
 }
 
@@ -106,8 +118,9 @@ impl MemoryInterface for MockMemory {
 
         self.read_8(address, &mut buff)?;
 
-        for (i, chunk) in buff.chunks_exact(4).enumerate() {
-            data[i] = u32::from_le_bytes(chunk.try_into().unwrap());
+        let (chunk, _rem) = buff.as_chunks::<4>();
+        for (i, chunk) in chunk.iter().enumerate() {
+            data[i] = u32::from_le_bytes(*chunk);
         }
 
         Ok(())
@@ -168,8 +181,17 @@ impl MemoryInterface for MockMemory {
         todo!()
     }
 
-    fn write_word_32(&mut self, _address: u64, _data: u32) -> Result<(), crate::Error> {
-        todo!()
+    fn write_word_32(&mut self, address: u64, data: u32) -> Result<(), crate::Error> {
+        let Some((start, values)) = self
+            .values
+            .iter_mut()
+            .find(|(start, values)| (*start..*start + values.len() as u64).contains(&address))
+        else {
+            self.missing_range(address, address + 4);
+        };
+        let offset = (address - *start) as usize;
+        values[offset..offset + 4].copy_from_slice(&data.to_le_bytes());
+        Ok(())
     }
 
     fn write_word_16(&mut self, _address: u64, _data: u16) -> Result<(), crate::Error> {

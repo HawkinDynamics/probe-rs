@@ -10,14 +10,26 @@ readme.workspace = true
 categories = ["embedded", "hardware-support", "development-tools::debugging"]
 keywords = ["embedded"]
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
-jep106 = "0.2.8"
+jep106 = "0.3.0"
 serde = { version = "1", features = ["derive"] }
-base64 = "0.22.1"
-url = { version = "2.5", features = ["serde"] }
+base64 = "0.23.0"
 indexmap = { version = "2.2", features = ["serde"] }
-serde_with = { version = "3.8", default-features = false, features = ["indexmap_2"] }
+serde_with = { version = "3.8", default-features = false, features = [
+    "indexmap_2",
+] }
+
+postcard = { version = "1.0", default-features = false, features = ["use-std"], optional = true }
+yaml_serde = { version = "0.10", optional = true }
+
+[dev-dependencies]
+proptest = "1"
+yaml_serde.workspace = true
+
+[features]
+postcard = ["dep:postcard", "dep:yaml_serde"]
 
 [lints]
 workspace = true

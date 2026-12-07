@@ -3,14 +3,14 @@
 use crate::architecture::arm::armv7m::{Aircr, Dhcsr, FpCtrl, FpRev1CompX, FpRev2CompX};
 use crate::architecture::arm::memory::ArmMemoryInterface;
 use crate::architecture::arm::sequences::{ArmDebugSequence, ArmDebugSequenceError};
-use crate::architecture::arm::ArmError;
+use crate::architecture::arm::{ArmDebugInterface, ArmError, FullyQualifiedApAddress};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::architecture::arm::communication_interface::DapProbe;
-use crate::{probe::DebugProbeError, MemoryMappedRegister};
+use crate::architecture::arm::traits::DebugPortWire;
+use crate::{MemoryMappedRegister, probe::DebugProbeError};
 
 /// An Infineon XMC4xxx MCU.
 #[derive(Debug)]
@@ -52,7 +52,7 @@ bitfield::bitfield! {
     /// SCU->STCON startup configuration register, as documented in XMC4700/XMC4800 reference
     /// manual v1.3 § 11-73.
     #[derive(Copy,Clone)]
-    pub struct Stcon(u32);
+    pub struct Stcon(pub u32);
     impl Debug;
 
     /// > HW Configuration
@@ -67,7 +67,7 @@ bitfield::bitfield! {
     pub hwcon, _: 1, 0;
 
     /// > SW Configuration
-    /// > Bit[9:8] is copy of Bit[1:0] after PORESET
+    /// > Bit `[9:8]` is copy of Bit `[1:0]` after PORESET
     /// > …
     /// > Note: Only reset with Power-on Reset
     pub swcon, set_swcon: 11, 8;
@@ -182,7 +182,7 @@ impl ArmDebugSequence for XMC4000 {
         // § 27.3.1 describes the normal boot mode, which happens after firmware initialization:
         //
         // > Firmware essentially reprograms the Cortex M4’s SCB.VTOR register with the start
-        // > address of flash (0C000000H) and passes control to user application by programing
+        // > address of flash (0C000000H) and passes control to user application by programming
         // > register R15 (Program Counter) with reset vector contents. The reset vector contents
         // > point to a routine that could be in either the cached or the uncached address space of
         // > the flash.
@@ -349,7 +349,7 @@ impl ArmDebugSequence for XMC4000 {
         Ok(())
     }
 
-    fn reset_hardware_assert(&self, interface: &mut dyn DapProbe) -> Result<(), ArmError> {
+    fn reset_hardware_assert(&self, interface: &mut dyn DebugPortWire) -> Result<(), ArmError> {
         tracing::trace!("performing XMC4000 ResetHardwareAssert");
 
         use crate::architecture::arm::Pins;
@@ -369,20 +369,22 @@ impl ArmDebugSequence for XMC4000 {
         pin_output.set_swdio_tms(true);
 
         loop {
-            match interface.swj_pins(pin_output.0 as u32, pin_select.0 as u32, 0) {
-                Err(DebugProbeError::CommandNotSupportedByProbe {
+            match interface.swj_pins(pin_output, pin_select, Duration::ZERO) {
+                Err(ArmError::Probe(DebugProbeError::CommandNotSupportedByProbe {
                     command_name: "swj_pins",
-                }) if pin_select.swdio_tms() => {
+                })) if pin_select.swdio_tms() => {
                     // J-Link probes return this error when we try to set pins besides nRST
                     // Settle for resetting, but warn the user that HWCON is uncontrolled
-                    tracing::debug!("swj_pins(nRST|TCK|TMS) unsupported by probe; falling back to swj_pins(nRST)");
+                    tracing::debug!(
+                        "swj_pins(nRST|TCK|TMS) unsupported by probe; falling back to swj_pins(nRST)"
+                    );
                     tracing::warn!(
                         "This probe cannot manipulate HWCON, so the boot mode after power on reset cannot be controlled"
                     );
                     pin_select = Pins(0);
                     pin_select.set_nreset(true);
                 }
-                Err(other) => return Err(other.into()),
+                Err(other) => return Err(other),
                 Ok(_) => break,
             }
         }
@@ -407,21 +409,27 @@ impl ArmDebugSequence for XMC4000 {
 
         // Deassert nRST
         pin_output.set_nreset(true);
-        interface.swj_pins(pin_output.0 as u32, pin_select.0 as u32, 0)?;
+        interface.swj_pins(pin_output, pin_select, Duration::ZERO)?;
 
         // Race! :(
 
         Ok(())
     }
 
-    fn reset_hardware_deassert(&self, memory: &mut dyn ArmMemoryInterface) -> Result<(), ArmError> {
+    fn reset_hardware_deassert(
+        &self,
+        probe: &mut dyn ArmDebugInterface,
+        default_ap: &FullyQualifiedApAddress,
+    ) -> Result<(), ArmError> {
         tracing::trace!("performing XMC4000 ResetHardwareDeassert");
+
+        let mut memory_interface = probe.memory_interface(default_ap)?;
 
         // We already deasserted nRST in ResetHardwareAssert, because that's how Cold Reset Halts
         // work on this platform.
 
         // We should however wait until the SSW is ready.
-        spin_until_dapsa_is_clear(memory)?;
+        spin_until_dapsa_is_clear(memory_interface.as_mut())?;
 
         Ok(())
     }

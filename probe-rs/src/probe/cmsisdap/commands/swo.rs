@@ -1,9 +1,9 @@
-use scroll::{Pread, LE};
+use scroll::{LE, Pread};
 
 use super::{CommandId, Request, SendError, Status};
 
 #[repr(u8)]
-#[allow(unused)]
+#[expect(unused)]
 #[derive(Copy, Clone, Debug)]
 pub enum TransportRequest {
     NoTransport = 0,
@@ -12,7 +12,9 @@ pub enum TransportRequest {
 }
 
 impl Request for TransportRequest {
-    const COMMAND_ID: CommandId = CommandId::SwoTransport;
+    fn command(&self) -> CommandId {
+        CommandId::SwoTransport
+    }
 
     type Response = TransportResponse;
 
@@ -22,15 +24,19 @@ impl Request for TransportRequest {
     }
 
     fn parse_response(&self, buffer: &[u8]) -> Result<Self::Response, SendError> {
-        Ok(TransportResponse(Status::from_byte(buffer[0])?))
+        Ok(TransportResponse {
+            status: Status::from_byte(buffer[0])?,
+        })
     }
 }
 
 #[derive(Debug)]
-pub struct TransportResponse(pub(crate) Status);
+pub struct TransportResponse {
+    pub(crate) status: Status,
+}
 
 #[repr(u8)]
-#[allow(unused)]
+#[expect(unused)]
 #[derive(Copy, Clone, Debug)]
 pub enum ModeRequest {
     Off = 0,
@@ -39,7 +45,9 @@ pub enum ModeRequest {
 }
 
 impl Request for ModeRequest {
-    const COMMAND_ID: CommandId = CommandId::SwoMode;
+    fn command(&self) -> CommandId {
+        CommandId::SwoMode
+    }
 
     type Response = ModeResponse;
 
@@ -49,18 +57,26 @@ impl Request for ModeRequest {
     }
 
     fn parse_response(&self, buffer: &[u8]) -> Result<Self::Response, SendError> {
-        Ok(ModeResponse(Status::from_byte(buffer[0])?))
+        Ok(ModeResponse {
+            status: Status::from_byte(buffer[0])?,
+        })
     }
 }
 
 #[derive(Debug)]
-pub struct ModeResponse(pub(crate) Status);
+pub struct ModeResponse {
+    pub(crate) status: Status,
+}
 
 #[derive(Copy, Clone, Debug)]
-pub struct BaudrateRequest(pub(crate) u32);
+pub struct BaudrateRequest {
+    pub(crate) baudrate: u32,
+}
 
 impl Request for BaudrateRequest {
-    const COMMAND_ID: CommandId = CommandId::SwoBaudrate;
+    fn command(&self) -> CommandId {
+        CommandId::SwoBaudrate
+    }
 
     type Response = u32;
 
@@ -69,7 +85,7 @@ impl Request for BaudrateRequest {
             buffer.len() >= 4,
             "Buffer for CMSIS-DAP command is too small. This is a bug, please report it."
         );
-        buffer[0..4].copy_from_slice(&self.0.to_le_bytes());
+        buffer[0..4].copy_from_slice(&self.baudrate.to_le_bytes());
         Ok(4)
     }
 
@@ -94,7 +110,9 @@ pub enum ControlRequest {
 }
 
 impl Request for ControlRequest {
-    const COMMAND_ID: CommandId = CommandId::SwoControl;
+    fn command(&self) -> CommandId {
+        CommandId::SwoControl
+    }
 
     type Response = ControlResponse;
 
@@ -104,18 +122,24 @@ impl Request for ControlRequest {
     }
 
     fn parse_response(&self, buffer: &[u8]) -> Result<Self::Response, SendError> {
-        Ok(ControlResponse(Status::from_byte(buffer[0])?))
+        Ok(ControlResponse {
+            status: Status::from_byte(buffer[0])?,
+        })
     }
 }
 
 #[derive(Debug)]
-pub struct ControlResponse(pub(crate) Status);
+pub struct ControlResponse {
+    pub(crate) status: Status,
+}
 
 #[derive(Debug)]
 pub struct StatusRequest;
 
 impl Request for StatusRequest {
-    const COMMAND_ID: CommandId = CommandId::SwoStatus;
+    fn command(&self) -> CommandId {
+        CommandId::SwoStatus
+    }
 
     type Response = StatusResponse;
 
@@ -168,7 +192,9 @@ pub struct ExtendedStatusRequest {
 }
 
 impl Request for ExtendedStatusRequest {
-    const COMMAND_ID: CommandId = CommandId::SwoExtendedStatus;
+    fn command(&self) -> CommandId {
+        CommandId::SwoExtendedStatus
+    }
 
     type Response = ExtendedStatusResponse;
 
@@ -224,7 +250,9 @@ pub struct DataRequest {
 }
 
 impl Request for DataRequest {
-    const COMMAND_ID: CommandId = CommandId::SwoData;
+    fn command(&self) -> CommandId {
+        CommandId::SwoData
+    }
 
     type Response = DataResponse;
 

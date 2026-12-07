@@ -1,13 +1,16 @@
 //! Debug sequences to operate special requirements RISC-V targets.
 
 use crate::architecture::riscv::communication_interface::RiscvError;
-use crate::architecture::riscv::Dmcontrol;
-use crate::Session;
+use crate::architecture::riscv::{Dmcontrol, Riscv32};
+use crate::config::MemoryRegion;
+use crate::semihosting::{SemihostingCommand, UnknownCommandDetails};
 
 use super::communication_interface::RiscvCommunicationInterface;
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::Duration;
+
+use crate::flashing::{DebugFlashSequence, FlashCompare, FlashError};
 
 /// A interface to operate debug sequences for RISC-V targets.
 ///
@@ -18,9 +21,9 @@ pub trait RiscvDebugSequence: Send + Sync + Debug {
         Ok(())
     }
 
-    /// Detects the flash size of the target.
-    fn detect_flash_size(&self, _session: &mut Session) -> Result<Option<usize>, crate::Error> {
-        Ok(None)
+    /// Executed when the target is halted.
+    fn on_halt(&self, _interface: &mut RiscvCommunicationInterface) -> Result<(), crate::Error> {
+        Ok(())
     }
 
     /// Configure the target to stop code execution after a reset. After this, the core will halt when it comes
@@ -69,6 +72,65 @@ pub trait RiscvDebugSequence: Send + Sync + Debug {
         timeout: Duration,
     ) -> Result<(), crate::Error> {
         interface.reset_hart_and_halt(timeout)?;
+        Ok(())
+    }
+
+    /// Attempts to handle target-dependent semihosting commands.
+    ///
+    /// Returns `Ok(Some(command))` if the command was not fully handled, `Ok(None)`
+    /// if the command was fully handled.
+    fn on_unknown_semihosting_command(
+        &self,
+        _interface: &mut Riscv32,
+        details: UnknownCommandDetails,
+    ) -> Result<Option<SemihostingCommand>, crate::Error> {
+        Ok(Some(SemihostingCommand::Unknown(details)))
+    }
+
+    /// Return the host-side flash sequence implementation, if any.
+    ///
+    /// Override this to enable host-side flashing for RISC-V targets.
+    /// The default returns `None`.
+    fn debug_flash_sequence(&self) -> Option<Arc<dyn DebugFlashSequence>> {
+        None
+    }
+
+    /// Return the flash compare method of this target, if it has one.
+    ///
+    /// See [`FlashCompare`] for the rules.
+    fn flash_compare(&self) -> Option<Arc<dyn FlashCompare>> {
+        None
+    }
+
+    /// This sequence is called if an image was flashed to RAM directly. It should perform the
+    /// necessary preparation to run that image on the core with the ID passed to the function.
+    ///
+    /// The core should already be `reset_and_halt`ed right before this call.
+    fn prepare_running_on_ram(
+        &self,
+        _session: &mut crate::Session,
+        _vector_table_addr: u64,
+        _core_id: usize,
+    ) -> Result<(), crate::Error> {
+        Err(crate::Error::NotImplemented(
+            "RAM running on RISC-V targets",
+        ))
+    }
+
+    /// This sequence is called before an image that boots from RAM is written, after the cores
+    /// that boot from it were reset and halted.
+    fn prepare_loading_to_ram(&self, _session: &mut crate::Session) -> Result<(), crate::Error> {
+        Ok(())
+    }
+
+    /// Called once per session, before the first flash loader is built. Changes to
+    /// `memory_map`, which starts as a copy of the session target's memory map, replace that
+    /// memory map.
+    fn detect_memory_map(
+        &self,
+        _session: &mut crate::Session,
+        _memory_map: &mut Vec<MemoryRegion>,
+    ) -> Result<(), FlashError> {
         Ok(())
     }
 }

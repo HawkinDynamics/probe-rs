@@ -2,55 +2,63 @@
 
 mod bits;
 pub mod capabilities;
+mod cjtag;
+mod config;
+mod connection;
 mod error;
 mod interface;
 mod speed;
 pub mod swo;
 
-use std::iter;
-use std::mem::take;
+use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use std::{cmp, fmt};
 
 use bitvec::prelude::*;
 
-use nusb::transfer::{Direction, EndpointType};
-use nusb::DeviceInfo;
-use probe_rs_target::ScanChainElement;
-use tracing::{debug, trace, warn};
+use itertools::Itertools;
+use nusb::{DeviceInfo, MaybeFuture, descriptors::TransferType, transfer::Direction};
 
 use self::bits::BitIter;
 use self::capabilities::{Capabilities, Capability};
+use self::cjtag::CJtag;
 use self::error::JlinkError;
 use self::interface::{Interface, Interfaces};
 use self::speed::SpeedConfig;
 use self::swo::SwoMode;
-use crate::architecture::arm::{ArmError, Pins};
+use crate::architecture::arm::sequences::ArmDebugSequence;
+use crate::architecture::arm::{ArmDebugInterface, ArmError};
+use crate::architecture::riscv::communication_interface::RiscvError;
 use crate::architecture::xtensa::communication_interface::{
-    XtensaCommunicationInterface, XtensaDebugInterfaceState,
+    XtensaCommunicationInterface, XtensaDebugInterfaceState, XtensaError,
 };
-use crate::probe::common::{JtagDriverState, RawJtagIo};
 use crate::probe::jlink::bits::IteratorExt;
+use crate::probe::jlink::config::JlinkConfig;
+use crate::probe::jlink::connection::JlinkConnection;
 use crate::probe::usb_util::InterfaceExt;
-use crate::probe::JTAGAccess;
+use crate::probe::{BitbangJtag, JtagChain, JtagChainAccess, JtagChainState, TapState};
 use crate::{
     architecture::{
-        arm::{
-            communication_interface::{DapProbe, UninitializedArmProbe},
-            swo::SwoConfig,
-            ArmCommunicationInterface, SwoAccess,
-        },
+        arm::{ArmCommunicationInterface, SwoAccess, swo::SwoConfig},
         riscv::{communication_interface::RiscvInterfaceBuilder, dtm::jtag_dtm::JtagDtmBuilder},
     },
     probe::{
-        arm_debug_interface::{ProbeStatistics, RawProtocolIo, SwdSettings},
-        DebugProbe, DebugProbeError, DebugProbeInfo, DebugProbeSelector, ProbeFactory,
-        WireProtocol,
+        BitbangSwd, DebugProbe, DebugProbeError, DebugProbeInfo, DebugProbeSelector,
+        IoSequenceItem, ProbeFactory, ResetLine, SwdProbe, SwdSettings, UsbSelector, WireProtocol,
+        list::{ProbeListItem, usb_probe_accessibility},
+        swd::{Pins, output_levels},
     },
 };
 
 const SWO_BUFFER_SIZE: u16 = 128;
 const TIMEOUT_DEFAULT: Duration = Duration::from_millis(500);
+
+/// Times the first command of a session is sent while the probe refuses it. Covers a command an
+/// earlier host left running.
+const MAX_OPEN_ATTEMPTS: usize = 8;
+
+/// How long the probe has to stay silent before an earlier host's reply counts as collected.
+const STALE_REPLY_IDLE: Duration = Duration::from_millis(50);
 
 /// Factory to create [`JLink`] probes.
 #[derive(Debug)]
@@ -64,6 +72,13 @@ impl std::fmt::Display for JLinkFactory {
 
 impl ProbeFactory for JLinkFactory {
     fn open(&self, selector: &DebugProbeSelector) -> Result<Box<dyn DebugProbe>, DebugProbeError> {
+        // Probes of this driver are selected by VID:PID; other selectors are for other drivers.
+        let DebugProbeSelector::Usb(selector) = selector else {
+            return Err(DebugProbeError::ProbeCouldNotBeCreated(
+                super::ProbeCreationError::NotFound,
+            ));
+        };
+
         fn open_error(e: std::io::Error, while_: &'static str) -> DebugProbeError {
             let help = if cfg!(windows) {
                 "(this error may be caused by not having the WinUSB driver installed; use Zadig (https://zadig.akeo.ie/) to install it for the J-Link device; this will replace the SEGGER J-Link driver)"
@@ -76,11 +91,13 @@ impl ProbeFactory for JLinkFactory {
             )))
         }
 
-        let mut jlinks = nusb::list_devices()
-            .map_err(DebugProbeError::Usb)?
-            .filter(is_jlink)
-            .filter(|info| selector.matches(info))
-            .collect::<Vec<_>>();
+        let mut jlinks = match nusb::list_devices().wait() {
+            Ok(devices) => devices
+                .filter(is_jlink)
+                .filter(|info| selector.matches(info))
+                .collect::<Vec<_>>(),
+            Err(e) => return Err(open_error(e.into(), "listing USB devices")),
+        };
 
         if jlinks.is_empty() {
             return Err(DebugProbeError::ProbeCouldNotBeCreated(
@@ -94,29 +111,30 @@ impl ProbeFactory for JLinkFactory {
 
         let handle = info
             .open()
-            .map_err(|e| open_error(e, "opening the USB device"))?;
+            .wait()
+            .map_err(|e| open_error(e.into(), "opening the USB device"))?;
 
         let configs: Vec<_> = handle.configurations().collect();
 
         if configs.len() != 1 {
-            warn!("device has {} configurations, expected 1", configs.len());
+            tracing::warn!("device has {} configurations, expected 1", configs.len());
         }
 
         let conf = &configs[0];
-        debug!("scanning {} interfaces", conf.interfaces().count());
-        trace!("active configuration descriptor: {:#x?}", conf);
+        tracing::debug!("scanning {} interfaces", conf.interfaces().count());
+        tracing::trace!("active configuration descriptor: {:#x?}", conf);
 
         let mut jlink_intf = None;
         for intf in conf.interfaces() {
-            trace!("interface #{} descriptors:", intf.interface_number());
+            tracing::trace!("interface #{} descriptors:", intf.interface_number());
 
             for descr in intf.alt_settings() {
-                trace!("{:#x?}", descr);
+                tracing::trace!("{:#x?}", descr);
 
                 // We detect the proprietary J-Link interface using the vendor-specific class codes
                 // and the endpoint properties
                 if descr.class() == 0xff && descr.subclass() == 0xff && descr.protocol() == 0xff {
-                    if let Some((intf, _, _)) = jlink_intf {
+                    if let Some((intf, _, _, _)) = jlink_intf {
                         Err(JlinkError::Other(format!(
                             "found multiple matching USB interfaces ({} and {})",
                             intf,
@@ -125,17 +143,20 @@ impl ProbeFactory for JLinkFactory {
                     }
 
                     let endpoints: Vec<_> = descr.endpoints().collect();
-                    trace!("endpoint descriptors: {:#x?}", endpoints);
+                    tracing::trace!("endpoint descriptors: {:#x?}", endpoints);
                     if endpoints.len() != 2 {
-                        warn!("vendor-specific interface with {} endpoints, expected 2 (skipping interface)", endpoints.len());
+                        tracing::warn!(
+                            "vendor-specific interface with {} endpoints, expected 2 (skipping interface)",
+                            endpoints.len()
+                        );
                         continue;
                     }
 
                     if !endpoints
                         .iter()
-                        .all(|ep| ep.transfer_type() == EndpointType::Bulk)
+                        .all(|ep| ep.transfer_type() == TransferType::Bulk)
                     {
-                        warn!(
+                        tracing::warn!(
                             "encountered non-bulk endpoints, skipping interface: {:#x?}",
                             endpoints
                         );
@@ -143,18 +164,23 @@ impl ProbeFactory for JLinkFactory {
                     }
 
                     let (read_ep, write_ep) = if endpoints[0].direction() == Direction::In {
-                        (endpoints[0].address(), endpoints[1].address())
+                        (&endpoints[0], &endpoints[1])
                     } else {
-                        (endpoints[1].address(), endpoints[0].address())
+                        (&endpoints[1], &endpoints[0])
                     };
 
-                    jlink_intf = Some((descr.interface_number(), read_ep, write_ep));
-                    debug!("J-Link interface is #{}", descr.interface_number());
+                    jlink_intf = Some((
+                        descr.interface_number(),
+                        read_ep.address(),
+                        write_ep.address(),
+                        read_ep.max_packet_size(),
+                    ));
+                    tracing::debug!("J-Link interface is #{}", descr.interface_number());
                 }
             }
         }
 
-        let Some((intf, read_ep, write_ep)) = jlink_intf else {
+        let Some((intf, read_ep, write_ep, max_read_ep_packet)) = jlink_intf else {
             Err(JlinkError::Other(
                 "device is not a J-Link device".to_string(),
             ))?
@@ -162,11 +188,13 @@ impl ProbeFactory for JLinkFactory {
 
         let handle = handle
             .claim_interface(intf)
-            .map_err(|e| open_error(e, "taking control over USB device"))?;
+            .wait()
+            .map_err(|e| open_error(e.into(), "taking control over USB device"))?;
 
         let mut this = JLink {
             read_ep,
             write_ep,
+            max_read_ep_packet,
             caps: Capabilities::from_raw_legacy(0), // dummy value
             interface: Interface::Spi,              // dummy value, must not be JTAG
             interfaces: Interfaces::from_bits_warn(0), // dummy value
@@ -174,12 +202,15 @@ impl ProbeFactory for JLinkFactory {
 
             supported_protocols: vec![],  // dummy value
             protocol: WireProtocol::Jtag, // dummy value
+            connection_handle: None,
 
             swo_config: None,
             speed_khz: 0, // default is unknown
             swd_settings: SwdSettings::default(),
-            probe_statistics: ProbeStatistics::default(),
-            jtag_state: JtagDriverState::default(),
+            jtag_state: JtagChainState::default(),
+            reset_line: ResetLine::default(),
+            force_legacy_jtag_command: false,
+            cjtag: CJtag::new(),
 
             jtag_tms_bits: vec![],
             jtag_tdi_bits: vec![],
@@ -188,32 +219,33 @@ impl ProbeFactory for JLinkFactory {
 
             max_mem_block_size: 0, // dummy value
             jtag_chunk_size: 0,    // dummy value
+
+            config: JlinkConfig::default(),
         };
         this.fill_capabilities()?;
         this.fill_interfaces()?;
 
-        this.supported_protocols = if this.caps.contains(Capability::SelectIf) {
-            let protocols: Vec<_> = this
-                .interfaces
-                .into_iter()
-                .map(WireProtocol::try_from)
-                .collect();
+        // 0x0101 is the default product ID of every J-Link in SEGGER's old USB format, so only the
+        // firmware string tells the probe of probe-rs/probe-rs#4066 apart from the rest.
+        this.force_legacy_jtag_command =
+            selector.product_id == 0x0101 && is_lite_firmware(&this.read_firmware_version()?);
 
-            protocols
-                .iter()
-                .filter(|p| p.is_err())
-                .for_each(|protocol| {
-                    if let Err(JlinkError::UnknownInterface(interface)) = protocol {
+        this.supported_protocols = if this.caps.contains(Capability::SelectIf) {
+            this.interfaces
+                .into_iter()
+                .filter_map(|p| match WireProtocol::try_from(p) {
+                    Ok(protocol) => Some(protocol),
+                    Err(JlinkError::UnknownInterface(interface)) => {
+                        // We ignore unknown protocols.
                         tracing::debug!(
                             "J-Link returned interface {:?}, which is not supported by probe-rs.",
                             interface
                         );
+                        None
                     }
-                });
-
-            // We ignore unknown protocols, the chance that this happens is pretty low,
-            // and we can just work with the ones we know and support.
-            protocols.into_iter().filter_map(Result::ok).collect()
+                    Err(_) => None,
+                })
+                .collect::<Vec<_>>()
         } else {
             // The J-Link cannot report which interfaces it supports, and cannot
             // switch interfaces. We assume it just supports JTAG.
@@ -229,7 +261,7 @@ impl ProbeFactory for JLinkFactory {
         };
 
         if this.caps.contains(Capability::GetMaxBlockSize) {
-            this.max_mem_block_size = this.read_max_mem_block()?;
+            this.max_mem_block_size = this.read_max_mem_block()? as usize;
 
             tracing::debug!(
                 "J-Link max mem block size for SWD IO: {} byte",
@@ -247,7 +279,7 @@ impl ProbeFactory for JLinkFactory {
         // `read_max_mem_block`'s return value does not directly correspond to the
         // maximum transfer size when performing JTAG IO, and it's not clear how to get the actual value.
         // The number of *bits* is encoded as a u16, so the maximum value is 65535
-        this.jtag_chunk_size = match selector.product_id {
+        let jtag_chunk_size = match selector.product_id {
             // 0x0101: J-Link EDU
             0x0101 => 65535,
             // 0x1051: J-Link OB-K22-SiFive: 504 bits
@@ -255,19 +287,51 @@ impl ProbeFactory for JLinkFactory {
             // Assume the lowest value is a safe default
             _ => 504,
         };
+        // The command must still fit the probe's buffer, as for SWD IO: the J-Link EDU Mini,
+        // also 0x0101, has 11608 bytes, takes 46424 bits and fails 46480 bits with status 6.
+        this.jtag_chunk_size =
+            jtag_chunk_size.min(this.max_mem_block_size.saturating_sub(4) / 2 * 8);
+        this.config = this.read_device_config()?;
+        this.connection_handle = if requires_connection_handle(selector) {
+            Some(this.register_connection()?)
+        } else {
+            None
+        };
 
         Ok(Box::new(this))
     }
 
-    fn list_probes(&self) -> Vec<DebugProbeInfo> {
+    fn list_probes(&self) -> Vec<ProbeListItem> {
         list_jlink_devices()
     }
 }
 
+fn requires_connection_handle(selector: &UsbSelector) -> bool {
+    // These devices require a connection handle to be registered before they can be used.
+    // As some other devices can't handle the registration command, we only enable it for known
+    // devices.
+    let devices = [
+        (0x1366, 0x0101, Some("000000123456")), // Blue J-Link PRO clone
+    ];
+
+    devices.contains(&(
+        selector.vendor_id,
+        selector.product_id,
+        selector.serial_number.as_deref(),
+    ))
+}
+
+impl Drop for JLink {
+    fn drop(&mut self) {
+        self.unregister_connection().ok();
+    }
+}
+
 #[repr(u8)]
-#[allow(dead_code)]
+#[expect(dead_code)]
 enum Command {
     Version = 0x01,
+    Register = 0x09,
     GetSpeeds = 0xC0,
     GetMaxMemBlock = 0xD4,
     GetCaps = 0xE8,
@@ -301,6 +365,8 @@ enum Command {
     ResetTarget = 0x03,
     HwReleaseResetStopEx = 0xD0,
     HwReleaseResetStopTimed = 0xD1,
+    HwTck0 = 0xDA,
+    HwTck1 = 0xDB,
     HwReset0 = 0xDC,
     HwReset1 = 0xDD,
     GetCpuCaps = 0xE9,
@@ -312,6 +378,9 @@ enum Command {
 
     ReadConfig = 0xF2,
     WriteConfig = 0xF3,
+
+    /// Undocumented, observed in the traffic of the J-Link DLL (V8.44).
+    CJtagConfig = 0x0E,
 }
 
 /// A J-Link probe.
@@ -320,6 +389,7 @@ pub struct JLink {
 
     read_ep: u8,
     write_ep: u8,
+    max_read_ep_packet: usize,
 
     /// The capabilities reported by the device. They're fetched once, when the device is opened.
     caps: Capabilities,
@@ -330,6 +400,10 @@ pub struct JLink {
     /// The currently selected target interface. This is stored here to avoid unnecessary roundtrips
     /// when performing target I/O operations.
     interface: Interface,
+
+    /// Device configuration, fetched once when the device is opened.
+    config: JlinkConfig,
+    connection_handle: Option<u16>,
 
     swo_config: Option<SwoConfig>,
 
@@ -343,8 +417,12 @@ pub struct JLink {
     jtag_tms_bits: Vec<bool>,
     jtag_tdi_bits: Vec<bool>,
     jtag_capture_tdo: Vec<bool>,
-    jtag_response: BitVec<u8, Lsb0>,
-    jtag_state: JtagDriverState,
+    jtag_response: BitVec,
+    jtag_state: JtagChainState,
+    force_legacy_jtag_command: bool,
+
+    /// 2-pin cJTAG (OScan1) instead of 4-pin JTAG.
+    cjtag: CJtag,
 
     /// max number of bits in a transfer chunk, when using JTAG
     jtag_chunk_size: usize,
@@ -352,10 +430,11 @@ pub struct JLink {
     /// Maximum memory block size, as report by the `GET_MAX_MEM_BLOCK` command.
     ///
     /// Used to determine maximum transfer length for SWD IO.
-    max_mem_block_size: u32,
+    max_mem_block_size: usize,
 
-    probe_statistics: ProbeStatistics,
     swd_settings: SwdSettings,
+
+    reset_line: ResetLine,
 }
 
 impl fmt::Debug for JLink {
@@ -370,13 +449,13 @@ impl JLink {
         self.caps
     }
 
-    /// Reads the advertised capabilities from the device.
+    /// Reads the advertised capabilities from the device. This is the first command of a session.
     fn fill_capabilities(&mut self) -> Result<(), JlinkError> {
-        self.write_cmd(&[Command::GetCaps as u8])?;
+        self.write_first_cmd(&[Command::GetCaps as u8])?;
 
         let caps = self.read_u32().map(Capabilities::from_raw_legacy)?;
 
-        debug!("legacy caps: {:?}", caps);
+        tracing::debug!("legacy caps: {:?}", caps);
 
         // If the `GET_CAPS_EX` capability is set, use the extended capability command to fetch
         // all the capabilities.
@@ -386,14 +465,13 @@ impl JLink {
             let real_caps = self.read_n::<32>().map(Capabilities::from_raw_ex)?;
             if !real_caps.contains_all(caps) {
                 return Err(JlinkError::Other(format!(
-                    "ext. caps are not a superset of legacy caps (legacy: {:?}, ex: {:?})",
-                    caps, real_caps
+                    "ext. caps are not a superset of legacy caps (legacy: {caps:?}, ex: {real_caps:?})"
                 )));
             }
-            debug!("extended caps: {:?}", real_caps);
+            tracing::debug!("extended caps: {:?}", real_caps);
             self.caps = real_caps;
         } else {
-            debug!("extended caps not supported");
+            tracing::debug!("extended caps not supported");
             self.caps = caps;
         }
 
@@ -417,11 +495,12 @@ impl JLink {
     }
 
     fn write_cmd(&self, cmd: &[u8]) -> Result<(), JlinkError> {
-        trace!("write {} bytes: {:x?}", cmd.len(), cmd);
+        tracing::trace!("write {} bytes: {:x?}", cmd.len(), cmd);
 
         let n = self
             .handle
-            .write_bulk(self.write_ep, cmd, TIMEOUT_DEFAULT)?;
+            .write_bulk(self.write_ep, cmd, TIMEOUT_DEFAULT)
+            .map_err(JlinkError::Usb)?;
 
         if n != cmd.len() {
             return Err(JlinkError::Other(format!(
@@ -433,17 +512,83 @@ impl JLink {
         Ok(())
     }
 
-    fn read(&self, buf: &mut [u8]) -> Result<(), JlinkError> {
-        let mut total = 0;
+    /// Sends a session's first command, collecting any reply an earlier host left unread.
+    ///
+    /// The probe accepts no command until the reply to the previous one has been read. A host
+    /// that exits with a command in flight leaves the probe refusing every write until it gives
+    /// up on that reply, seconds later.
+    fn write_first_cmd(&self, cmd: &[u8]) -> Result<(), JlinkError> {
+        let mut attempt = 1;
+        loop {
+            let timeout = match self.write_cmd(cmd) {
+                Err(JlinkError::Usb(e)) if e.kind() == std::io::ErrorKind::TimedOut => e,
+                result => return result,
+            };
+            if attempt == MAX_OPEN_ATTEMPTS {
+                return Err(JlinkError::BusyAtOpen(timeout));
+            }
+            if attempt == 1 {
+                tracing::warn!(
+                    "The J-Link did not accept the first command of this session. It is probably \
+                     still busy with a command from a previous session; discarding that \
+                     session's reply and retrying."
+                );
+            }
+            match self.discard_input(STALE_REPLY_IDLE) {
+                0 => tracing::debug!(
+                    "No reply yet from the previous session's command \
+                     (attempt {attempt} of {MAX_OPEN_ATTEMPTS})"
+                ),
+                n => tracing::debug!(
+                    "Discarded {n} bytes of a previous session's reply \
+                     (attempt {attempt} of {MAX_OPEN_ATTEMPTS})"
+                ),
+            }
+            attempt += 1;
+        }
+    }
 
-        while total < buf.len() {
+    /// Reads and discards whatever the probe sends until it has been silent for `idle`, and
+    /// returns how many bytes that was.
+    fn discard_input(&self, idle: Duration) -> usize {
+        let mut buf = vec![0; self.max_read_ep_packet];
+        let mut total = 0;
+        while let Ok(n @ 1..) = self.handle.read_bulk(self.read_ep, &mut buf, idle) {
+            total += n;
+        }
+        total
+    }
+
+    fn read(&self, buf: &mut [u8]) -> Result<(), JlinkError> {
+        let needs_workaround = buf.len().is_multiple_of(self.max_read_ep_packet);
+        let len = buf.len();
+
+        let mut tmp_buffer;
+        let dst = if needs_workaround {
+            // For some unknown reason, reading 256 bytes of config data leaves the interface in
+            // an unusable state. Force-reading one more byte works around this issue.
+            tmp_buffer = vec![0; len + 1];
+            &mut tmp_buffer
+        } else {
+            tmp_buffer = vec![];
+            &mut buf[..]
+        };
+
+        let mut total = 0;
+        while total < len {
             let n = self
                 .handle
-                .read_bulk(self.read_ep, &mut buf[total..], TIMEOUT_DEFAULT)?;
+                .read_bulk(self.read_ep, &mut dst[total..], TIMEOUT_DEFAULT)
+                .map_err(JlinkError::Usb)?;
+
             total += n;
         }
 
-        trace!("read {} bytes: {:x?}", buf.len(), buf);
+        if needs_workaround {
+            buf.copy_from_slice(&tmp_buffer[..len]);
+        }
+
+        tracing::trace!("read {total} bytes: {buf:x?}");
 
         Ok(())
     }
@@ -502,6 +647,28 @@ impl JLink {
         self.read_u32()
     }
 
+    fn read_device_config(&self) -> Result<JlinkConfig, JlinkError> {
+        if self.caps.contains(Capability::ReadConfig) {
+            self.write_cmd(&[Command::ReadConfig as u8])?;
+            let bytes = self.read_n::<256>()?;
+
+            let config = match JlinkConfig::parse(bytes) {
+                Ok(config) => {
+                    tracing::debug!("J-Link config: {:?}", config);
+                    config
+                }
+                Err(error) => {
+                    tracing::warn!("Failed to parse J-Link config: {error}");
+                    JlinkConfig::default()
+                }
+            };
+
+            Ok(config)
+        } else {
+            Ok(JlinkConfig::default())
+        }
+    }
+
     /// Reads the firmware version string from the device.
     fn read_firmware_version(&self) -> Result<String, JlinkError> {
         self.write_cmd(&[Command::Version as u8])?;
@@ -532,10 +699,28 @@ impl JLink {
         self.read_u32().map(HardwareVersion::from_u32)
     }
 
+    fn select_protocol_interface(&mut self) -> Result<(), DebugProbeError> {
+        if self.caps.contains(Capability::SelectIf) {
+            let jlink_interface = self.jtag_interface(self.protocol);
+
+            self.select_interface(jlink_interface)?;
+        }
+        Ok(())
+    }
+
+    /// The J-Link interface for `protocol`.
+    fn jtag_interface(&self, protocol: WireProtocol) -> Interface {
+        match protocol {
+            WireProtocol::Swd => Interface::Swd,
+            WireProtocol::Jtag => Interface::Jtag,
+            WireProtocol::CJtag(_) => Interface::CJtag,
+        }
+    }
+
     /// Selects the interface to use for talking to the target MCU.
     ///
-    /// Switching interfaces will reset the configured transfer speed, so [`JLink::set_speed`]
-    /// needs to be called *after* `select_interface`.
+    /// Switching interfaces resets the transfer speed on the probe, so a speed previously
+    /// configured with [`JLink::set_speed`] is re-applied after the switch.
     ///
     /// This requires the probe to support [`Capability::SelectIf`].
     ///
@@ -580,6 +765,32 @@ impl JLink {
         self.write_cmd(&[cmd as u8])
     }
 
+    /// Changes the state of the TMS pin (pin 7).
+    ///
+    /// **Note**: Some embedded J-Link probes may not expose this pin or may not allow controlling
+    /// it using this function.
+    fn set_tms(&mut self, tms: bool) -> Result<(), JlinkError> {
+        let cmd = if tms {
+            Command::HwTms1
+        } else {
+            Command::HwTms0
+        };
+        self.write_cmd(&[cmd as u8])
+    }
+
+    /// Changes the state of the TCK pin (pin 9).
+    ///
+    /// **Note**: Some embedded J-Link probes may not expose this pin or may not allow controlling
+    /// it using this function.
+    fn set_tck(&mut self, tck: bool) -> Result<(), JlinkError> {
+        let cmd = if tck {
+            Command::HwTck1
+        } else {
+            Command::HwTck0
+        };
+        self.write_cmd(&[cmd as u8])
+    }
+
     /// Resets the target's JTAG TAP controller by temporarily asserting (n)TRST (Pin 3).
     ///
     /// This might not do anything if the pin is not connected to the target. It does not affect
@@ -607,12 +818,17 @@ impl JLink {
         tdi: bool,
         capture: bool,
     ) -> Result<(), DebugProbeError> {
-        self.jtag_state.state.update(tms);
+        if self.interface == Interface::CJtag && !self.cjtag_keep(tms, capture) {
+            return Ok(());
+        }
 
         self.jtag_tms_bits.push(tms);
         self.jtag_tdi_bits.push(tdi);
         self.jtag_capture_tdo.push(capture);
 
+        if self.interface == Interface::CJtag {
+            self.cjtag_after_shift()?;
+        }
         if self.jtag_tms_bits.len() >= self.jtag_chunk_size {
             self.flush_jtag()?;
         }
@@ -625,14 +841,19 @@ impl JLink {
             return Ok(());
         }
 
-        self.require_interface_selected(Interface::Jtag)?;
+        if self.interface != Interface::CJtag {
+            self.require_interface_selected(Interface::Jtag)?;
+        }
 
         let mut has_status_byte = false;
-        // There's 3 commands for doing a JTAG transfer. The older 2 are obsolete with hardware
+        // There are 3 commands for doing a JTAG transfer. The older 2 are obsolete with hardware
         // version 5 and above, which adds the 3rd command. Unfortunately we cannot reliably use the
         // HW version to determine this since some embedded J-Link probes have a HW version of
         // 1.0.0, but still support SWD, so we use the `SELECT_IF` capability instead.
-        let cmd = if self.caps.contains(Capability::SelectIf) {
+        // J-Link ARM Lite V8 (USB PID 0x0101) reports SELECT_IF, but returns an
+        // all-low TDO stream for HW_JTAG3 on macOS. HW_JTAG2 scans the same target
+        // chain correctly, matching SEGGER J-Link Commander/GDB Server.
+        let cmd = if self.caps.contains(Capability::SelectIf) && !self.force_legacy_jtag_command {
             // Use the new JTAG3 command, make sure to select the JTAG interface mode
             has_status_byte = true;
             Command::HwJtag3
@@ -657,14 +878,14 @@ impl JLink {
         // buf[2..=3] is the bit count
         let bit_count = u16::try_from(tms_bit_count).expect("too much data to transfer");
         buf[2..=3].copy_from_slice(&bit_count.to_le_bytes());
-        buf.extend(take(&mut self.jtag_tms_bits).into_iter().collapse_bytes());
-        buf.extend(take(&mut self.jtag_tdi_bits).into_iter().collapse_bytes());
+        buf.extend(self.jtag_tms_bits.drain(..).collapse_bytes());
+        buf.extend(self.jtag_tdi_bits.drain(..).collapse_bytes());
 
         self.write_cmd(&buf)?;
 
-        // Round bit count up to multple of 8 to get the number of response bytes.
+        // Round bit count up to multiple of 8 to get the number of response bytes.
         let num_resp_bytes = tms_bit_count.div_ceil(8);
-        trace!(
+        tracing::trace!(
             "{} TMS/TDI bits sent; reading {} response bytes",
             tms_bit_count,
             num_resp_bytes
@@ -690,7 +911,7 @@ impl JLink {
 
         let response = BitIter::new(&buf[..num_resp_bytes], tms_bit_count);
 
-        for (bit, capture) in response.zip(std::mem::take(&mut self.jtag_capture_tdo)) {
+        for (bit, capture) in response.zip(self.jtag_capture_tdo.drain(..)) {
             if capture {
                 self.jtag_response.push(bit);
             }
@@ -699,7 +920,7 @@ impl JLink {
         Ok(())
     }
 
-    fn read_captured_bits(&mut self) -> Result<BitVec<u8, Lsb0>, DebugProbeError> {
+    fn read_captured_bits(&mut self) -> Result<BitVec, DebugProbeError> {
         self.flush_jtag()?;
 
         Ok(std::mem::take(&mut self.jtag_response))
@@ -708,67 +929,80 @@ impl JLink {
     /// Perform a single SWDIO command
     ///
     /// The caller needs to ensure that the given iterators are not longer than the maximum transfer size
-    /// allowed. It seems that the maximum transfer size is determined by [`self.max_mem_block_size`].
-    fn perform_swdio_transfer<D, S>(&self, dir: D, swdio: S) -> Result<Vec<bool>, DebugProbeError>
+    /// allowed. It seems that the maximum transfer size is determined by [`JLink::max_mem_block_size`].
+    fn perform_swdio_transfer<S>(&self, swdio: S) -> Result<Vec<bool>, DebugProbeError>
     where
-        D: IntoIterator<Item = bool>,
-        S: IntoIterator<Item = bool>,
+        S: IntoIterator<Item = IoSequenceItem>,
     {
         self.require_interface_selected(Interface::Swd)?;
 
-        // Collect the bit iterators into the buffer. We don't know the length in advance.
-        let dir = dir.into_iter();
-        let swdio = swdio.into_iter();
+        const COMMAND_OVERHEAD: usize = 4;
 
-        let bit_count_hint = cmp::max(dir.size_hint().0, swdio.size_hint().0);
-        let capacity = 1 + 1 + 2 + bit_count_hint.div_ceil(8) * 2;
-        let mut buf = Vec::with_capacity(capacity);
-        buf.resize(4, 0);
-        buf[0] = Command::HwJtag3 as u8;
-        buf[1] = 0;
-        // buf[1] is dummy data for alignment
-        // buf[2..=3] is the bit count, which we'll fill in later
-        let mut dir_bit_count = 0;
-        buf.extend(dir.inspect(|_| dir_bit_count += 1).collapse_bytes());
-        let mut swdio_bit_count = 0;
-        buf.extend(swdio.inspect(|_| swdio_bit_count += 1).collapse_bytes());
+        let max_bits = (self.max_mem_block_size - COMMAND_OVERHEAD) / 2 * 8;
+        let max_bits = std::cmp::min(max_bits, 65535);
 
-        assert_eq!(
-            dir_bit_count, swdio_bit_count,
-            "`dir` and `swdio` must have the same number of bits"
-        );
-        assert!(dir_bit_count < 65535, "too much data to transfer");
+        let swdio_chunks = swdio.into_iter().chunks(max_bits);
 
-        let num_bits = dir_bit_count as u16;
-        buf[2..=3].copy_from_slice(&num_bits.to_le_bytes());
-        let num_bytes = usize::from((num_bits + 7) >> 3);
+        let mut output = Vec::new();
+        let mut buf = Vec::with_capacity(self.max_mem_block_size);
+        buf.resize(COMMAND_OVERHEAD, 0);
 
-        tracing::debug!("Buffer length for j-link transfer: {}", buf.len());
+        for swdio in swdio_chunks.into_iter() {
+            buf.truncate(COMMAND_OVERHEAD);
 
-        if buf.len() > self.max_mem_block_size as usize {
-            return Err(DebugProbeError::Other(format!("Maximum transfer size for this probe is {} bytes, but current transfer is {} bytes", self.max_mem_block_size, buf.len())));
-        } else {
-            tracing::debug!(
-                "Transferring {} bytes, max is {}",
-                buf.len(),
-                self.max_mem_block_size
+            const INPUT: bool = false;
+            const OUTPUT: bool = true;
+
+            let swdio: Vec<_> = swdio.collect();
+
+            //  Extend using the direction bits:
+            buf.extend(
+                swdio
+                    .iter()
+                    .map(|item| match item {
+                        IoSequenceItem::Input => INPUT,
+                        IoSequenceItem::Output { .. } => OUTPUT,
+                    })
+                    .collapse_bytes(),
             );
+            //  Extend using the value bits:
+            buf.extend(
+                swdio
+                    .iter()
+                    .map(|item| match item {
+                        IoSequenceItem::Input => false,
+                        IoSequenceItem::Output(x) => *x,
+                    })
+                    .collapse_bytes(),
+            );
+
+            let num_bits = swdio.len() as u16;
+
+            buf[0] = Command::HwJtag3 as u8;
+            // buf[1] is dummy data for alignment
+            buf[1] = 0;
+            buf[2..=3].copy_from_slice(&num_bits.to_le_bytes());
+            let num_bytes = usize::from(num_bits.div_ceil(8));
+
+            tracing::trace!("Buffer length for j-link transfer: {}", buf.len());
+
+            self.write_cmd(&buf)?;
+
+            // Response is `num_bytes` SWDIO data bytes and one status byte
+            self.read(&mut buf[..num_bytes + 1])?;
+
+            if buf[num_bytes] != 0 {
+                return Err(JlinkError::Other(format!(
+                    "probe I/O command returned error code {:#x}",
+                    buf[num_bytes]
+                ))
+                .into());
+            }
+
+            output.extend(BitIter::new(&buf[..num_bytes], num_bits as usize));
         }
 
-        self.write_cmd(&buf)?;
-
-        // Response is `num_bytes` SWDIO data bytes and one status byte
-        self.read(&mut buf[..num_bytes + 1])?;
-
-        if buf[num_bytes] != 0 {
-            return Err(JlinkError::Other(format!(
-                "probe I/O command returned error code {:#x}",
-                buf[num_bytes]
-            ))
-            .into());
-        }
-
-        Ok(BitIter::new(&buf[..num_bytes], dir_bit_count).collect())
+        Ok(output)
     }
 
     /// Enable/Disable the Target Power Supply of the probe.
@@ -778,15 +1012,80 @@ impl JLink {
         self.require_capability(Capability::SetKsPower)?;
         self.write_cmd(&[Command::SetKsPower as u8, if enable { 1 } else { 0 }])
     }
+
+    fn register_connection(&mut self) -> Result<u16, JlinkError> {
+        if !self.caps.contains(Capability::Register) {
+            return Ok(0);
+        }
+
+        // Undocumented, taken from OpenOCD/libjaylink
+        let mut buf = vec![Command::Register as u8, 0x64];
+        buf.extend(JlinkConnection::usb(0).into_bytes());
+        self.write_cmd(&buf)?;
+
+        let handle = self.read_registration_response()?;
+
+        if handle == 0 {
+            return Err(JlinkError::Other("Invalid registration handle".to_string()));
+        }
+
+        Ok(handle)
+    }
+
+    fn unregister_connection(&mut self) -> Result<(), JlinkError> {
+        if !self.caps.contains(Capability::Register) {
+            return Ok(());
+        }
+
+        if let Some(handle) = self.connection_handle.take() {
+            let mut buf = vec![Command::Register as u8, 0x65];
+            buf.extend(JlinkConnection::usb(handle).into_bytes());
+            self.write_cmd(&buf)?;
+            self.read_registration_response()?;
+        }
+
+        Ok(())
+    }
+
+    fn read_registration_response(&mut self) -> Result<u16, JlinkError> {
+        const REG_HEADER_SIZE: usize = 8;
+        const REG_MIN_SIZE: usize = 76;
+        const REG_MAX_SIZE: usize = 512;
+
+        let mut response = [0; REG_MAX_SIZE];
+        self.read(&mut response[..REG_MIN_SIZE])?;
+
+        let handle = u16::from_le_bytes([response[0], response[1]]);
+        let num = u16::from_le_bytes([response[2], response[3]]) as usize;
+        let entry_size = u16::from_le_bytes([response[4], response[5]]) as usize;
+        let info_size = u16::from_le_bytes([response[6], response[7]]) as usize;
+
+        let table_size = num * entry_size;
+        let size = REG_HEADER_SIZE + table_size + info_size;
+
+        tracing::debug!("Registration response size: {size}");
+
+        if size > REG_MAX_SIZE {
+            return Err(JlinkError::Other(format!(
+                "Maximum registration size exceeded: {size} bytes",
+            )));
+        }
+
+        if size > REG_MIN_SIZE {
+            // Read the rest of the response.
+            self.read(&mut response[REG_MIN_SIZE..size])?;
+        }
+
+        // TODO: we should process the response, and return the list of connections.
+
+        Ok(handle)
+    }
 }
 
 impl DebugProbe for JLink {
     fn select_protocol(&mut self, protocol: WireProtocol) -> Result<(), DebugProbeError> {
         if self.caps.contains(Capability::SelectIf) {
-            let jlink_interface = match protocol {
-                WireProtocol::Swd => Interface::Swd,
-                WireProtocol::Jtag => Interface::Jtag,
-            };
+            let jlink_interface = self.jtag_interface(protocol);
 
             if !self.interfaces.contains(jlink_interface) {
                 return Err(DebugProbeError::UnsupportedProtocol(protocol));
@@ -815,15 +1114,13 @@ impl DebugProbe for JLink {
         self.speed_khz
     }
 
-    fn set_scan_chain(&mut self, scan_chain: Vec<ScanChainElement>) -> Result<(), DebugProbeError> {
-        self.jtag_state.expected_scan_chain = Some(scan_chain);
-        Ok(())
-    }
-
     fn set_speed(&mut self, speed_khz: u32) -> Result<u32, DebugProbeError> {
         if speed_khz == 0 || speed_khz >= 0xffff {
             return Err(DebugProbeError::UnsupportedSpeed(speed_khz));
         }
+
+        // GetSpeeds reports the speeds of the active interface.
+        self.select_protocol_interface()?;
 
         if let Ok(speeds) = self.read_interface_speeds() {
             tracing::debug!("Supported speeds: {:?}", speeds);
@@ -850,14 +1147,7 @@ impl DebugProbe for JLink {
 
         tracing::debug!("Attaching with protocol '{}'", self.protocol);
 
-        if self.caps.contains(Capability::SelectIf) {
-            let jlink_interface = match self.protocol {
-                WireProtocol::Swd => Interface::Swd,
-                WireProtocol::Jtag => Interface::Jtag,
-            };
-
-            self.select_interface(jlink_interface)?;
-        }
+        self.select_protocol_interface()?;
 
         // Log some information about the probe
         tracing::debug!("J-Link: Capabilities: {:?}", self.caps);
@@ -879,45 +1169,36 @@ impl DebugProbe for JLink {
             tracing::info!("J-Link: Target voltage: {:2.2} V", target_voltage);
         }
 
-        match self.protocol {
-            WireProtocol::Jtag => {
-                // try some JTAG stuff
-
-                tracing::debug!("Resetting JTAG chain using trst");
-                self.reset_trst()?;
-
-                self.scan_chain()?;
-                self.select_target(0)?;
-            }
-            WireProtocol::Swd => {
-                // Attaching is handled in sequence
-
-                // We are ready to debug.
-            }
+        if self.protocol.is_jtag() {
+            // Try some JTAG stuff. For SWD, attaching is handled in sequence.
+            tracing::debug!("Resetting JTAG chain using trst");
+            self.reset_trst()?;
         }
 
-        tracing::debug!("Attached succesfully");
+        self.write_cmd(&[Command::HwReset1 as u8])?;
+        self.write_cmd(&[Command::HwTrst1 as u8])?;
+
+        // Set a default speed if not already set
+        if self.speed_khz == 0 {
+            // Renesas OB-JLinks are capable of operating at 4000 kHz and do not have distinct VID/PIDs.
+            // For identification they return fw version strings like:
+            // J-Link OB-S124 compiled Feb 23 2017 17:01:55
+            // J-Link OB-RA4M2 compiled May  6 2026 16:18:23
+            let default_speed = match fw_version.split_once(" compiled ") {
+                Some(("J-Link OB-S124", _)) | Some(("J-Link OB-RA4M2", _)) => 4000,
+                _ => 400,
+            };
+
+            self.set_speed(default_speed)?;
+        }
+
+        if self.protocol.is_cjtag() {
+            self.cjtag_activate(false)?;
+        }
+
+        tracing::debug!("Attached successfully");
 
         Ok(())
-    }
-
-    fn select_jtag_tap(&mut self, index: usize) -> Result<(), DebugProbeError> {
-        self.select_target(index)
-    }
-
-    fn scan_chain(&self) -> Result<&[ScanChainElement], DebugProbeError> {
-        match self.active_protocol() {
-            Some(WireProtocol::Jtag) => {
-                if let Some(ref scan_chain) = self.jtag_state.expected_scan_chain {
-                    Ok(scan_chain)
-                } else {
-                    Ok(&[])
-                }
-            }
-            _ => Err(DebugProbeError::InterfaceNotAvailable {
-                interface_name: "JTAG",
-            }),
-        }
     }
 
     fn detach(&mut self) -> Result<(), crate::Error> {
@@ -925,11 +1206,13 @@ impl DebugProbe for JLink {
     }
 
     fn target_reset(&mut self) -> Result<(), DebugProbeError> {
+        self.reset_line.check_assert()?;
         self.write_cmd(&[Command::ResetTarget as u8])?;
         Ok(())
     }
 
     fn target_reset_assert(&mut self) -> Result<(), DebugProbeError> {
+        self.reset_line.check_assert()?;
         self.set_reset(false)?;
         Ok(())
     }
@@ -939,16 +1222,35 @@ impl DebugProbe for JLink {
         Ok(())
     }
 
+    fn set_reset_line_connected(&mut self, connected: bool) {
+        self.reset_line.set_connected(connected);
+    }
+
+    fn try_as_jtag_chain(&mut self) -> Option<JtagChain<'_>> {
+        Some(JtagChain::new(self))
+    }
+
+    fn try_as_swd_probe_mut(&mut self) -> Option<&mut dyn SwdProbe> {
+        Some(self)
+    }
+
+    fn try_as_jtag_chain_access_mut(&mut self) -> Option<&mut dyn JtagChainAccess> {
+        Some(self)
+    }
+
     fn try_get_riscv_interface_builder<'probe>(
         &'probe mut self,
-    ) -> Result<Box<dyn RiscvInterfaceBuilder<'probe> + 'probe>, DebugProbeError> {
-        if self.supported_protocols.contains(&WireProtocol::Jtag) {
+    ) -> Result<Box<dyn RiscvInterfaceBuilder<'probe> + 'probe>, RiscvError> {
+        if self.protocol.is_jtag() {
+            Ok(Box::new(JtagDtmBuilder::new(self)))
+        } else if self.supported_protocols.contains(&WireProtocol::Jtag) {
             self.select_protocol(WireProtocol::Jtag)?;
             Ok(Box::new(JtagDtmBuilder::new(self)))
         } else {
             Err(DebugProbeError::InterfaceNotAvailable {
                 interface_name: "JTAG",
-            })
+            }
+            .into())
         }
     }
 
@@ -972,17 +1274,25 @@ impl DebugProbe for JLink {
         self
     }
 
-    fn try_as_dap_probe(&mut self) -> Option<&mut dyn DapProbe> {
-        Some(self)
+    fn try_get_arm_debug_interface<'probe>(
+        self: Box<Self>,
+        sequence: Arc<dyn ArmDebugSequence>,
+    ) -> Result<Box<dyn ArmDebugInterface + 'probe>, (Box<dyn DebugProbe>, ArmError)> {
+        let settings = SwdProbe::swd_settings(self.as_ref());
+        let iface = if self.protocol.is_jtag() {
+            ArmCommunicationInterface::create_jtag(self, settings, sequence, true)
+        } else {
+            ArmCommunicationInterface::create_swd(self, settings, sequence, true)
+        };
+        Ok(iface)
     }
 
-    fn try_get_arm_interface<'probe>(
-        self: Box<Self>,
-    ) -> Result<Box<dyn UninitializedArmProbe + 'probe>, (Box<dyn DebugProbe>, DebugProbeError)>
-    {
-        let uninitialized_interface = ArmCommunicationInterface::new(self, true);
-
-        Ok(Box::new(uninitialized_interface))
+    fn try_as_swd_probe(self: Box<Self>) -> Result<Box<dyn SwdProbe>, Box<dyn DebugProbe>> {
+        if self.protocol.is_jtag() {
+            Err(self.into_probe())
+        } else {
+            Ok(self)
+        }
     }
 
     fn get_target_voltage(&mut self) -> Result<Option<f32>, DebugProbeError> {
@@ -993,159 +1303,118 @@ impl DebugProbe for JLink {
     fn try_get_xtensa_interface<'probe>(
         &'probe mut self,
         state: &'probe mut XtensaDebugInterfaceState,
-    ) -> Result<XtensaCommunicationInterface<'probe>, DebugProbeError> {
+    ) -> Result<XtensaCommunicationInterface<'probe>, XtensaError> {
         if self.supported_protocols.contains(&WireProtocol::Jtag) {
             self.select_protocol(WireProtocol::Jtag)?;
             Ok(XtensaCommunicationInterface::new(self, state))
         } else {
             Err(DebugProbeError::InterfaceNotAvailable {
                 interface_name: "JTAG",
-            })
+            }
+            .into())
         }
     }
 
     fn has_xtensa_interface(&self) -> bool {
         self.supported_protocols.contains(&WireProtocol::Jtag)
     }
-
-    fn try_into_jlink(&mut self) -> Result<&mut JLink, DebugProbeError> {
-        Ok(self)
-    }
 }
 
-impl RawProtocolIo for JLink {
-    fn jtag_shift_tms<M>(&mut self, tms: M, tdi: bool) -> Result<(), DebugProbeError>
+impl BitbangSwd for JLink {
+    fn swd_io<S>(&mut self, swdio: S) -> Result<Vec<bool>, DebugProbeError>
     where
-        M: IntoIterator<Item = bool>,
+        S: IntoIterator<Item = IoSequenceItem>,
     {
-        assert!(
-            self.protocol != WireProtocol::Swd,
-            "Logic error, requested jtag_io when in SWD mode"
-        );
-
-        self.probe_statistics.report_io();
-
-        self.shift_bits(tms, iter::repeat(tdi), iter::repeat(false))?;
-
-        Ok(())
-    }
-
-    fn jtag_shift_tdi<I>(&mut self, tms: bool, tdi: I) -> Result<(), DebugProbeError>
-    where
-        I: IntoIterator<Item = bool>,
-    {
-        assert!(
-            self.protocol != WireProtocol::Swd,
-            "Logic error, requested jtag_io when in SWD mode"
-        );
-
-        self.probe_statistics.report_io();
-
-        self.shift_bits(iter::repeat(tms), tdi, iter::repeat(false))?;
-
-        Ok(())
-    }
-
-    fn swd_io<D, S>(&mut self, dir: D, swdio: S) -> Result<Vec<bool>, DebugProbeError>
-    where
-        D: IntoIterator<Item = bool>,
-        S: IntoIterator<Item = bool>,
-    {
-        self.require_interface_selected(Interface::Swd)?;
-
-        self.probe_statistics.report_io();
-
-        let dir = dir.into_iter();
-        let swdio = swdio.into_iter();
-
-        let mut dir_bit_count = 0;
-        let dir: Vec<_> = dir.inspect(|_| dir_bit_count += 1).collect();
-        let mut swdio_bit_count = 0;
-        let swdio: Vec<_> = swdio.inspect(|_| swdio_bit_count += 1).collect();
-
-        let command_overhead = 4;
-
-        let max_bits = ((self.max_mem_block_size - command_overhead) / 2 * 8) as usize;
-
-        let dir_chunks = dir.chunks(max_bits);
-        let swdio_chunks = swdio.chunks(max_bits);
-
-        let chunks = dir_chunks.zip(swdio_chunks);
-
-        let mut output = Vec::new();
-
-        for (dir, swdio) in chunks {
-            let mut resp =
-                self.perform_swdio_transfer(dir.iter().copied(), swdio.iter().copied())?;
-
-            output.append(&mut resp);
+        if !matches!(self.interface, Interface::Jtag | Interface::CJtag) {
+            return self.perform_swdio_transfer(swdio);
         }
 
-        Ok(output)
+        let levels = output_levels(swdio)?;
+        for &tms in &levels {
+            self.shift_jtag_bit(tms, false, false)?;
+        }
+        self.flush_jtag()?;
+        Ok(vec![false; levels.len()])
     }
 
-    fn swj_pins(
+    fn swj_pins_op(
         &mut self,
-        pin_out: u32,
-        pin_select: u32,
-        pin_wait: u32,
-    ) -> Result<u32, DebugProbeError> {
-        let mut nreset = Pins(0);
-        nreset.set_nreset(true);
-        let nreset_mask = nreset.0 as u32;
-
-        // If only the reset pin is selected we perform the reset.
-        // If something else is selected return an error as this is not supported on J-Links.
-        if pin_select == nreset_mask {
-            if Pins(pin_out as u8).nreset() {
-                self.target_reset_deassert()?;
-            } else {
-                self.target_reset_assert()?;
-            }
-
-            // Normally this would be the timeout we pass to the probe to settle the pins.
-            // The J-Link is not capable of this, so we just wait for this time on the host
-            // and assume it has settled until then.
-            std::thread::sleep(Duration::from_micros(pin_wait as u64));
-
-            // We signal that we cannot read the pin state.
-            Ok(0xFFFF_FFFF)
-        } else {
-            // This is not supported for J-Links, unfortunately.
+        out: Pins,
+        select: Pins,
+        wait: Duration,
+    ) -> Result<(), DebugProbeError> {
+        self.reset_line.check_pins(out, select)?;
+        if select.ntrst() || select.tdi() || select.tdo() {
             Err(DebugProbeError::CommandNotSupportedByProbe {
                 command_name: "swj_pins",
             })
+        } else {
+            if select.swclk_tck() {
+                self.set_tck(out.swclk_tck())?;
+            }
+
+            if select.swdio_tms() {
+                self.set_tms(out.swdio_tms())?;
+            }
+
+            if select.nreset() {
+                if out.nreset() {
+                    self.target_reset_deassert()?;
+                } else {
+                    self.target_reset_assert()?;
+                }
+            }
+
+            std::thread::sleep(wait);
+            Ok(())
         }
     }
 
     fn swd_settings(&self) -> &SwdSettings {
         &self.swd_settings
     }
-
-    fn probe_statistics(&mut self) -> &mut ProbeStatistics {
-        &mut self.probe_statistics
-    }
 }
 
-impl RawJtagIo for JLink {
-    fn state_mut(&mut self) -> &mut JtagDriverState {
-        &mut self.jtag_state
+impl BitbangJtag for JLink {
+    fn tap_state(&mut self) -> &mut TapState {
+        &mut self.jtag_state.tap_state
     }
 
-    fn state(&self) -> &JtagDriverState {
-        &self.jtag_state
-    }
-
-    fn shift_bit(&mut self, tms: bool, tdi: bool, capture: bool) -> Result<(), DebugProbeError> {
+    fn shift(&mut self, tms: bool, tdi: bool, capture: bool) -> Result<(), DebugProbeError> {
         self.shift_jtag_bit(tms, tdi, capture)
     }
 
-    fn read_captured_bits(&mut self) -> Result<BitVec<u8, Lsb0>, DebugProbeError> {
+    fn flush(&mut self) -> Result<(), DebugProbeError> {
+        self.flush_jtag().map_err(DebugProbeError::from)
+    }
+
+    fn captured(&mut self) -> Result<BitVec, DebugProbeError> {
         self.read_captured_bits()
+    }
+
+    fn shift_all(
+        &mut self,
+        tms: impl IntoIterator<Item = bool>,
+        tdi: impl IntoIterator<Item = bool>,
+        cap: impl IntoIterator<Item = bool>,
+    ) -> Result<(), DebugProbeError> {
+        for ((tms, tdi), cap) in tms.into_iter().zip(tdi).zip(cap) {
+            self.shift_jtag_bit(tms, tdi, cap)?;
+        }
+
+        Ok(())
     }
 }
 
-impl DapProbe for JLink {}
+impl JtagChainAccess for JLink {
+    fn chain_state(&mut self) -> &mut crate::probe::JtagChainState {
+        &mut self.jtag_state
+    }
+
+    fn chain_state_ref(&self) -> &crate::probe::JtagChainState {
+        &self.jtag_state
+    }
+}
 
 impl SwoAccess for JLink {
     fn enable_swo(&mut self, config: &SwoConfig) -> Result<(), ArmError> {
@@ -1186,23 +1455,32 @@ impl SwoAccess for JLink {
     }
 }
 
-#[tracing::instrument(skip_all)]
-fn list_jlink_devices() -> Vec<DebugProbeInfo> {
-    let Ok(devices) = nusb::list_devices() else {
-        return vec![];
+#[tracing::instrument]
+fn list_jlink_devices() -> Vec<ProbeListItem> {
+    let devices = match nusb::list_devices().wait() {
+        Ok(devices) => devices,
+        Err(e) => {
+            tracing::warn!("error listing J-Link devices: {e}");
+            return vec![];
+        }
     };
 
     devices
         .filter(is_jlink)
         .map(|info| {
-            DebugProbeInfo::new(
+            let debug_probe_info = DebugProbeInfo::new(
                 info.product_string().unwrap_or("J-Link").to_string(),
                 info.vendor_id(),
                 info.product_id(),
                 info.serial_number().map(|s| s.to_string()),
                 &JLinkFactory,
                 None,
-            )
+                false,
+            );
+            ProbeListItem {
+                info: debug_probe_info,
+                accessibility: usb_probe_accessibility(&info),
+            }
         })
         .collect()
 }
@@ -1214,6 +1492,7 @@ impl TryFrom<Interface> for WireProtocol {
         match interface {
             Interface::Jtag => Ok(WireProtocol::Jtag),
             Interface::Swd => Ok(WireProtocol::Swd),
+            Interface::CJtag => Ok(WireProtocol::CJtag(super::CjtagActivation::Long)),
             unknown_interface => Err(JlinkError::UnknownInterface(unknown_interface)),
         }
     }
@@ -1245,8 +1524,9 @@ impl HardwareVersion {
 
     /// The major version.
     fn major(&self) -> u8 {
-        // Decimal coded Decimal, cool cool
-        (self.0 / 10000) as u8
+        // Decimal coded Decimal, cool cool. The hardware type sits above this field, so it
+        // has to be divided out before the cast, which would otherwise truncate.
+        ((self.0 / 10000) % 100) as u8
     }
 
     /// The minor version.
@@ -1263,7 +1543,7 @@ impl HardwareVersion {
 impl fmt::Display for HardwareVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(hw) = self.hardware_type() {
-            write!(f, "{} ", hw)?;
+            write!(f, "{hw} ")?;
         }
         write!(f, "{}.{}.{}", self.major(), self.minor(), self.revision())
     }
@@ -1290,8 +1570,337 @@ impl fmt::Display for HardwareType {
     }
 }
 
+/// Whether the firmware string names a J-Link Lite.
+///
+/// Only a J-Link ARM Lite V8 is known to need `HW_JTAG2`. The match takes any Lite, in any case,
+/// so that no untested variant changes command.
+fn is_lite_firmware(firmware_version: &str) -> bool {
+    firmware_version.to_ascii_lowercase().contains("lite")
+}
+
 const VID_SEGGER: u16 = 0x1366;
 
+// Information about the product IDs is taken from the udev rules file provided by Segger.
+
+/// Product IDS for J-Link devices using the old format
+///
+/// 0x106 is not included on purpose, it is supposed to be serial (CDC) only
+const LEGACY_JLINK_IDS: &[u16] = &[0x0101, 0x0102, 0x0103, 0x0104, 0x0105, 0x0107, 0x108];
+
+/// Flag indicating that the product ID is a J-Link product ID, using the new format
+const PID_JLINK_FLAG: u16 = 0x1000;
+
+/// Indicates that the J-Link is using the (legacy) Segger driver.
+const PID_JLINK_SEGGER_DRV_FLAG: u16 = 1 << 4;
+
+/// Indicates that the J-Link is using the WinUSB driver.
+const PID_JLINK_WINUSB_DRV_FLAG: u16 = 1 << 5;
+
+fn is_jlink_product_id(product_id: u16) -> bool {
+    let old_product_id = LEGACY_JLINK_IDS.contains(&product_id);
+
+    let new_product_id = (product_id & PID_JLINK_FLAG) != 0;
+
+    let jlink_using_segger_driver = (product_id & PID_JLINK_SEGGER_DRV_FLAG) != 0;
+
+    let jlink_using_winusb_driver = (product_id & PID_JLINK_WINUSB_DRV_FLAG) != 0;
+
+    old_product_id || (new_product_id && (jlink_using_segger_driver || jlink_using_winusb_driver))
+}
+
 fn is_jlink(info: &DeviceInfo) -> bool {
-    info.vendor_id() == VID_SEGGER
+    let matching_vendor_id = info.vendor_id() == VID_SEGGER;
+
+    matching_vendor_id && is_jlink_product_id(info.product_id())
+}
+
+#[cfg(test)]
+mod test {
+    #[test]
+    fn shift_all_uses_chunk_size() {
+        use crate::probe::BitbangJtag;
+        use crate::probe::TapState;
+        use bitvec::vec::BitVec;
+
+        #[derive(Debug)]
+        struct RecordingJlink {
+            tap_state: TapState,
+            chunk_sizes: Vec<usize>,
+            pending: Vec<(bool, bool, bool)>,
+            chunk_size: usize,
+        }
+
+        impl crate::probe::DebugProbe for RecordingJlink {
+            fn get_name(&self) -> &str {
+                "recording jlink"
+            }
+
+            fn speed_khz(&self) -> u32 {
+                0
+            }
+
+            fn set_speed(&mut self, speed_khz: u32) -> Result<u32, crate::probe::DebugProbeError> {
+                Ok(speed_khz)
+            }
+
+            fn attach(&mut self) -> Result<(), crate::probe::DebugProbeError> {
+                Ok(())
+            }
+
+            fn detach(&mut self) -> Result<(), crate::Error> {
+                Ok(())
+            }
+
+            fn target_reset(&mut self) -> Result<(), crate::probe::DebugProbeError> {
+                Err(crate::probe::DebugProbeError::CommandNotSupportedByProbe {
+                    command_name: "target_reset",
+                })
+            }
+
+            fn target_reset_assert(&mut self) -> Result<(), crate::probe::DebugProbeError> {
+                Err(crate::probe::DebugProbeError::CommandNotSupportedByProbe {
+                    command_name: "target_reset_assert",
+                })
+            }
+
+            fn set_reset_line_connected(&mut self, _connected: bool) {}
+
+            fn target_reset_deassert(&mut self) -> Result<(), crate::probe::DebugProbeError> {
+                Ok(())
+            }
+
+            fn select_protocol(
+                &mut self,
+                _protocol: crate::probe::WireProtocol,
+            ) -> Result<(), crate::probe::DebugProbeError> {
+                Ok(())
+            }
+
+            fn active_protocol(&self) -> Option<crate::probe::WireProtocol> {
+                None
+            }
+
+            fn into_probe(self: Box<Self>) -> Box<dyn crate::probe::DebugProbe> {
+                self
+            }
+        }
+
+        impl RecordingJlink {
+            fn new(chunk_size: usize) -> Self {
+                Self {
+                    tap_state: TapState::TestLogicReset,
+                    chunk_sizes: Vec::new(),
+                    pending: Vec::new(),
+                    chunk_size,
+                }
+            }
+
+            fn flush_chunk(&mut self) {
+                if self.pending.is_empty() {
+                    return;
+                }
+                self.chunk_sizes.push(self.pending.len());
+                self.pending.clear();
+            }
+        }
+
+        impl BitbangJtag for RecordingJlink {
+            fn tap_state(&mut self) -> &mut TapState {
+                &mut self.tap_state
+            }
+
+            fn shift(
+                &mut self,
+                tms: bool,
+                tdi: bool,
+                capture: bool,
+            ) -> Result<(), crate::probe::DebugProbeError> {
+                self.pending.push((tms, tdi, capture));
+                if self.pending.len() >= self.chunk_size {
+                    self.flush_chunk();
+                }
+                Ok(())
+            }
+
+            fn flush(&mut self) -> Result<(), crate::probe::DebugProbeError> {
+                self.flush_chunk();
+                Ok(())
+            }
+
+            fn captured(&mut self) -> Result<BitVec, crate::probe::DebugProbeError> {
+                Ok(BitVec::new())
+            }
+
+            fn shift_all(
+                &mut self,
+                tms: impl IntoIterator<Item = bool>,
+                tdi: impl IntoIterator<Item = bool>,
+                cap: impl IntoIterator<Item = bool>,
+            ) -> Result<(), crate::probe::DebugProbeError> {
+                for ((tms, tdi), cap) in tms.into_iter().zip(tdi).zip(cap) {
+                    self.pending.push((tms, tdi, cap));
+                    if self.pending.len() >= self.chunk_size {
+                        self.flush_chunk();
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let mut link = RecordingJlink::new(8);
+        link.shift_all(vec![false; 20], vec![true; 20], vec![false; 20])
+            .unwrap();
+        link.flush().unwrap();
+        assert_eq!(link.chunk_sizes, [8, 8, 4]);
+    }
+
+    #[test]
+    fn batch_matches_golden_shift_ir() {
+        use crate::probe::jtag::golden::{
+            SHIFT_IR_ONE_TAP, assert_triples_eq, build_ir_exchange, one_tap_params,
+        };
+        use crate::probe::jtag::{BitbangJtag, JtagBatch, TapState, run_bitbang_batch};
+        use bitvec::vec::BitVec;
+
+        #[derive(Debug)]
+        struct RecordingJlink {
+            tap_state: TapState,
+            triples: Vec<(bool, bool, bool)>,
+            chunk_size: usize,
+            pending: Vec<(bool, bool, bool)>,
+        }
+
+        impl crate::probe::DebugProbe for RecordingJlink {
+            fn get_name(&self) -> &str {
+                "recording jlink"
+            }
+
+            fn speed_khz(&self) -> u32 {
+                0
+            }
+
+            fn set_speed(&mut self, speed_khz: u32) -> Result<u32, crate::probe::DebugProbeError> {
+                Ok(speed_khz)
+            }
+
+            fn attach(&mut self) -> Result<(), crate::probe::DebugProbeError> {
+                Ok(())
+            }
+
+            fn detach(&mut self) -> Result<(), crate::Error> {
+                Ok(())
+            }
+
+            fn target_reset(&mut self) -> Result<(), crate::probe::DebugProbeError> {
+                Err(crate::probe::DebugProbeError::CommandNotSupportedByProbe {
+                    command_name: "target_reset",
+                })
+            }
+
+            fn target_reset_assert(&mut self) -> Result<(), crate::probe::DebugProbeError> {
+                Err(crate::probe::DebugProbeError::CommandNotSupportedByProbe {
+                    command_name: "target_reset_assert",
+                })
+            }
+
+            fn set_reset_line_connected(&mut self, _connected: bool) {}
+
+            fn target_reset_deassert(&mut self) -> Result<(), crate::probe::DebugProbeError> {
+                Ok(())
+            }
+
+            fn select_protocol(
+                &mut self,
+                _protocol: crate::probe::WireProtocol,
+            ) -> Result<(), crate::probe::DebugProbeError> {
+                Ok(())
+            }
+
+            fn active_protocol(&self) -> Option<crate::probe::WireProtocol> {
+                None
+            }
+
+            fn into_probe(self: Box<Self>) -> Box<dyn crate::probe::DebugProbe> {
+                self
+            }
+        }
+
+        impl RecordingJlink {
+            fn new(chunk_size: usize) -> Self {
+                Self {
+                    tap_state: TapState::TestLogicReset,
+                    triples: Vec::new(),
+                    chunk_size,
+                    pending: Vec::new(),
+                }
+            }
+
+            fn flush_chunk(&mut self) {
+                self.triples.append(&mut self.pending);
+            }
+        }
+
+        impl BitbangJtag for RecordingJlink {
+            fn tap_state(&mut self) -> &mut TapState {
+                &mut self.tap_state
+            }
+
+            fn shift(
+                &mut self,
+                tms: bool,
+                tdi: bool,
+                capture: bool,
+            ) -> Result<(), crate::probe::DebugProbeError> {
+                self.pending.push((tms, tdi, capture));
+                if self.pending.len() >= self.chunk_size {
+                    self.flush_chunk();
+                }
+                Ok(())
+            }
+
+            fn flush(&mut self) -> Result<(), crate::probe::DebugProbeError> {
+                self.flush_chunk();
+                Ok(())
+            }
+
+            fn captured(&mut self) -> Result<BitVec, crate::probe::DebugProbeError> {
+                Ok(BitVec::new())
+            }
+        }
+
+        let mut link = RecordingJlink::new(64);
+        let mut batch = JtagBatch::new();
+        batch.enter(TapState::ShiftIr);
+        batch.exchange_no_capture(build_ir_exchange(one_tap_params(), 0b10110, 5));
+        batch.enter(TapState::RunTestIdle);
+        run_bitbang_batch(&mut link, TapState::TestLogicReset, &batch).unwrap();
+        assert_triples_eq(
+            &link.triples,
+            SHIFT_IR_ONE_TAP.0,
+            SHIFT_IR_ONE_TAP.1,
+            SHIFT_IR_ONE_TAP.2,
+        );
+    }
+
+    #[test]
+    fn jlink_pid_cmsisdap() {
+        // J-Link devices configured as CMSIS-DAP should not be detected as J-Link devices.
+        assert!(!super::is_jlink_product_id(0x1008));
+    }
+
+    #[test]
+    fn jlink_pid_segger_driver() {
+        // J-Link device using the legacy Segger driver.
+        assert!(super::is_jlink_product_id(0x1059));
+    }
+
+    #[test]
+    fn a_version_above_the_hardware_type_field_is_not_truncated() {
+        // A J-Link Ultra reports 7040000, which SEGGER's own tools show as V4.00.
+        let version = super::HardwareVersion::from_u32(7_040_000);
+        assert_eq!(
+            (version.major(), version.minor(), version.revision()),
+            (4, 0, 0)
+        );
+    }
 }

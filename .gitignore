@@ -1,9 +1,17 @@
-target
-!/gdb-server/src/target
+/target
 **/*.rs.bk
 
 # It's a Mac Thing
-**/.DS_Store 
+**/.DS_Store
 
-# VSCode
+.cursor/
+
+# IDE settings
 .vscode/settings.json
+.idea/
+.zed/
+
+.cursor/
+
+# recorded profiles
+*.json.gz

@@ -1,14 +1,22 @@
 use super::CmsisDapDevice;
 use crate::probe::{
-    cmsisdap::CmsisDapFactory, DebugProbeInfo, DebugProbeSelector, ProbeCreationError,
+    BoxedProbeError, DebugProbeInfo, DebugProbeSelector, ProbeCreationError, ProbeTransport,
+    cmsisdap::{CmsisDapFactory, commands::CmsisDapError, commands::DEFAULT_USB_TIMEOUT},
+    list::{ProbeListItem, usb_probe_accessibility},
 };
-use hidapi::HidApi;
 use nusb::{
-    transfer::{Direction, EndpointType},
-    DeviceInfo,
+    DeviceInfo, MaybeFuture,
+    descriptors::TransferType,
+    transfer::{Bulk, Direction, In, Out},
 };
+use std::io;
+
+#[cfg(feature = "cmsisdap_v1")]
+mod v1;
 
 const USB_CLASS_HID: u8 = 0x03;
+const USB_CMSIS_DAP_CLASS: u8 = 0xFF;
+const USB_CMSIS_DAP_SUBCLASS: u8 = 0;
 
 /// Finds all CMSIS-DAP devices, either v1 (HID) or v2 (WinUSB Bulk).
 ///
@@ -16,47 +24,49 @@ const USB_CLASS_HID: u8 = 0x03;
 /// to permission or driver errors, so it falls back to listing only
 /// HID devices if it does not find any suitable devices.
 #[tracing::instrument(skip_all)]
-pub fn list_cmsisdap_devices() -> Vec<DebugProbeInfo> {
+pub fn list_cmsisdap_devices() -> Vec<ProbeListItem> {
     tracing::debug!("Searching for CMSIS-DAP probes using nusb");
 
-    let mut probes = match nusb::list_devices() {
+    #[cfg_attr(not(feature = "cmsisdap_v1"), expect(unused_mut))]
+    let mut probes: Vec<ProbeListItem> = match nusb::list_devices().wait() {
         Ok(devices) => devices
-            .filter_map(|device| get_cmsisdap_info(&device))
+            .flat_map(|device| {
+                // A single USB device can yield multiple entries (v1/v2 interfaces); give each
+                // entry the same accessibility for that device.
+                let accessibility = usb_probe_accessibility(&device);
+                get_cmsisdap_info(&device, false)
+                    .into_iter()
+                    .map(move |info| ProbeListItem {
+                        info,
+                        accessibility,
+                    })
+            })
             .collect(),
         Err(e) => {
-            tracing::warn!("error listing devices with nusb: {:?}", e);
+            tracing::warn!("error listing devices with nusb: {e}");
             vec![]
         }
     };
 
-    tracing::debug!(
-        "Found {} CMSIS-DAP probes using nusb, searching HID",
-        probes.len()
-    );
-
-    if let Ok(api) = hidapi::HidApi::new() {
-        for device in api.device_list() {
-            if let Some(info) = get_cmsisdap_hid_info(device) {
-                if !probes.iter().any(|p| {
-                    p.vendor_id == info.vendor_id
-                        && p.product_id == info.product_id
-                        && p.serial_number == info.serial_number
-                }) {
-                    tracing::trace!("Adding new HID-only probe {:?}", info);
-                    probes.push(info)
-                } else {
-                    tracing::trace!("Ignoring duplicate {:?}", info);
-                }
-            }
-        }
-    }
+    #[cfg(feature = "cmsisdap_v1")]
+    v1::list_hid_only_devices(&mut probes);
 
     tracing::debug!("Found {} CMSIS-DAP probes total", probes.len());
     probes
 }
 
 /// Checks if a given Device is a CMSIS-DAP probe, returning Some(DebugProbeInfo) if so.
-fn get_cmsisdap_info(device: &DeviceInfo) -> Option<DebugProbeInfo> {
+///
+/// If `list_both_versions` is true, both v1 and v2 interfaces will be returned.
+/// Otherwise, only v2 interfaces will be returned, unless there are no v2 interfaces,
+/// in which case v1 interfaces will be returned.
+///
+/// To list probes, this function should be called with `list_both_versions` set to false,
+/// so that devices with both v1 and v2 interfaces are listed only once.
+///
+/// To open a probe, this function should be called with `list_both_versions` set to true,
+/// so that the user can manually fall back to the v1 interface.
+fn get_cmsisdap_info(device: &DeviceInfo, list_both_versions: bool) -> Vec<DebugProbeInfo> {
     // Open device handle and read basic information
     let prod_str = device.product_string().unwrap_or("");
     let sn_str = device.serial_number();
@@ -64,92 +74,141 @@ fn get_cmsisdap_info(device: &DeviceInfo) -> Option<DebugProbeInfo> {
     // Most CMSIS-DAP probes say something like "CMSIS-DAP"
     let cmsis_dap_product = is_cmsis_dap(prod_str) || is_known_cmsis_dap_dev(device);
 
+    let mut v1_ifaces = vec![];
+    let mut v2_ifaces = vec![];
+
     // Iterate all interfaces, looking for:
     // 1. Any with CMSIS-DAP in their interface string
     // 2. Any that are HID, if the product string says CMSIS-DAP,
     //    to save for potential HID-only operation.
-    let mut cmsis_dap_interface = false;
-    let mut hid_interface = None;
     for interface in device.interfaces() {
-        let Some(interface_desc) = interface.interface_string() else {
+        let interface_desc = interface.interface_string().map(str::to_owned).or_else(|| {
+            // Windows may omit interface strings for devices bound directly to
+            // WinUSB, in which case nusb can fetch it from the device.
+            if (interface.class(), interface.subclass())
+                == (USB_CMSIS_DAP_CLASS, USB_CMSIS_DAP_SUBCLASS)
+            {
+                interface.get_interface_string().wait().ok().flatten()
+            } else {
+                None
+            }
+        });
+
+        // An interface qualifies by its own string. An interface with no string
+        // at all qualifies only for a device in the known list, because a
+        // stringless vendor-specific interface is not otherwise distinguishable
+        // from an unrelated one that happens to sit on the same device.
+        let qualifies = match interface_desc.as_deref() {
+            Some(desc) => is_cmsis_dap(desc),
+            None => {
+                is_known_cmsis_dap_dev(device)
+                    && (interface.class(), interface.subclass())
+                        == (USB_CMSIS_DAP_CLASS, USB_CMSIS_DAP_SUBCLASS)
+            }
+        };
+
+        if !qualifies {
             tracing::trace!(
-                "interface {} has no string, skipping",
-                interface.interface_number()
+                "interface {} ({:?}, class {:#04x}, subclass {:#04x}) is not CMSIS-DAP, skipping",
+                interface.interface_number(),
+                interface_desc,
+                interface.class(),
+                interface.subclass(),
             );
             continue;
-        };
-        if is_cmsis_dap(interface_desc) {
+        }
+
+        {
             tracing::trace!(
                 "  Interface {}: {}",
                 interface.interface_number(),
-                interface_desc
+                interface_desc.as_deref().unwrap_or("<no interface string>"),
             );
-            cmsis_dap_interface = true;
-            if interface.class() == USB_CLASS_HID {
+            let selected_interface = Some(interface.interface_number());
+            let is_hid_interface = if interface.class() == USB_CLASS_HID {
                 tracing::trace!("    HID interface found");
-                hid_interface = Some(interface.interface_number());
+                true
+            } else if (interface.class(), interface.subclass())
+                != (USB_CMSIS_DAP_CLASS, USB_CMSIS_DAP_SUBCLASS)
+            {
+                tracing::trace!(
+                    "Interface {} has a cmsis-dap description but wrong classes ({}, {}), skipping",
+                    interface.interface_number(),
+                    interface.class(),
+                    interface.subclass(),
+                );
+                // Not a CMSIS-DAP v2 interface, skip.
+                continue;
+            } else {
+                false
+            };
+
+            let info = DebugProbeInfo::new(
+                prod_str.to_string(),
+                device.vendor_id(),
+                device.product_id(),
+                sn_str.map(Into::into),
+                &CmsisDapFactory,
+                selected_interface,
+                is_hid_interface,
+            );
+
+            if is_hid_interface {
+                v1_ifaces.push(info);
+            } else {
+                v2_ifaces.push(info);
             }
         }
     }
 
-    if cmsis_dap_interface || cmsis_dap_product {
+    if cmsis_dap_product {
         tracing::trace!(
             "{}: CMSIS-DAP device with {} interfaces",
             prod_str,
             device.interfaces().count()
         );
-
-        if let Some(interface) = hid_interface {
-            tracing::trace!("Will use interface number {} for CMSIS-DAPv1", interface);
-        } else {
-            tracing::trace!("No HID interface for CMSIS-DAP found.")
+        if !v1_ifaces.is_empty() {
+            tracing::trace!("Device has {} CMSIS-DAPv1 interfaces", v1_ifaces.len());
         }
-
-        Some(DebugProbeInfo::new(
-            prod_str.to_string(),
-            device.vendor_id(),
-            device.product_id(),
-            sn_str.map(Into::into),
-            &CmsisDapFactory,
-            hid_interface,
-        ))
-    } else {
-        None
+        if !v2_ifaces.is_empty() {
+            tracing::trace!("Device has {} CMSIS-DAPv2 interfaces", v2_ifaces.len());
+        }
     }
-}
-
-/// Checks if a given HID device is a CMSIS-DAP v1 probe, returning Some(DebugProbeInfo) if so.
-fn get_cmsisdap_hid_info(device: &hidapi::DeviceInfo) -> Option<DebugProbeInfo> {
-    let prod_str = device.product_string().unwrap_or("");
-    let path = device.path().to_str().unwrap_or("");
-    if is_cmsis_dap(prod_str) || is_cmsis_dap(path) {
-        tracing::trace!("CMSIS-DAP device with USB path: {:?}", device.path());
-        tracing::trace!("                product_string: {:?}", prod_str);
-        tracing::trace!(
-            "                     interface: {}",
-            device.interface_number()
-        );
-
-        Some(DebugProbeInfo::new(
-            prod_str.to_owned(),
-            device.vendor_id(),
-            device.product_id(),
-            device.serial_number().map(|s| s.to_owned()),
-            &CmsisDapFactory,
-            Some(device.interface_number() as u8),
-        ))
-    } else {
-        None
+    // Make sure cmsis-dap v2 interfaces are tried first
+    let mut results = v2_ifaces;
+    if list_both_versions || results.is_empty() {
+        results.extend(v1_ifaces);
     }
+    results
 }
 
 /// Attempt to open the given device in CMSIS-DAP v2 mode
-pub fn open_v2_device(device_info: &DeviceInfo) -> Option<CmsisDapDevice> {
+pub fn open_v2_device(
+    device_info: &DeviceInfo,
+    selected_interface: Option<u8>,
+) -> Result<Option<CmsisDapDevice>, ProbeCreationError> {
     // Open device handle and read basic information
     let vid = device_info.vendor_id();
     let pid = device_info.product_id();
 
-    let device = device_info.open().ok()?;
+    tracing::trace!(
+        "Trying to open {:04x}:{:04x} in cmsis-dap v2 mode",
+        vid,
+        pid
+    );
+
+    let device = match device_info.open().wait() {
+        Ok(device) => device,
+        Err(e) => {
+            tracing::debug!(
+                vendor_id = %format!("{vid:04x}"),
+                product_id = %format!("{pid:04x}"),
+                error = %e,
+                "failed to open device for CMSIS-DAP v2"
+            );
+            return Ok(None);
+        }
+    };
 
     // Go through interfaces to try and find a v2 interface.
     // The CMSIS-DAPv2 spec says that v2 interfaces should use a specific
@@ -157,63 +216,130 @@ pub fn open_v2_device(device_info: &DeviceInfo) -> Option<CmsisDapDevice> {
     // official DAPLink firmware doesn't use it. Instead, we scan for an
     // interface whose string like "CMSIS-DAP" and has two or three
     // endpoints of the correct type and direction.
-    let c_desc = device.configurations().next()?;
+    let Some(c_desc) = device.configurations().next() else {
+        tracing::trace!("No cmsis-dap v2 interface found");
+        return Ok(None);
+    };
     for interface in c_desc.interfaces() {
+        tracing::trace!("Checking interface {}", interface.interface_number());
+        if let Some(iface) = selected_interface
+            && interface.interface_number() != iface
+        {
+            tracing::trace!(
+                "Interface number does not match selector {} != {}",
+                iface,
+                interface.interface_number()
+            );
+            continue;
+        }
         for i_desc in interface.alt_settings() {
-            // Skip interfaces without "CMSIS-DAP" like pattern in their string
-            let Some(interface_str) = device_info
+            // Skip interfaces without "CMSIS-DAP" like pattern in their string. An interface
+            // with no string at all is accepted only for a device in the known list; see
+            // `is_known_cmsis_dap_dev`. The endpoint checks below remain the real gate.
+            let interface_str = device_info
                 .interfaces()
                 .find(|i| i.interface_number() == interface.interface_number())
-                .and_then(|i| i.interface_string())
-            else {
-                continue;
-            };
-            if !is_cmsis_dap(interface_str) {
-                continue;
+                .and_then(|i| i.get_interface_string().wait().ok().flatten());
+
+            match interface_str.as_deref() {
+                Some(interface_str) if is_cmsis_dap(interface_str) => {}
+                Some(_) => {
+                    tracing::trace!("Interface does not have 'CMSIS-DAP' in string");
+                    continue;
+                }
+                None if is_known_cmsis_dap_dev(device_info) => {
+                    tracing::trace!("Interface has no string; accepting it as a known device");
+                }
+                None => {
+                    tracing::trace!("Interface does not have interface string");
+                    continue;
+                }
             }
 
             // Skip interfaces without 2 or 3 endpoints
             let n_ep = i_desc.num_endpoints();
             if !(2..=3).contains(&n_ep) {
+                tracing::trace!(
+                    "Interface does not have the correct number of endpoints ({})",
+                    n_ep
+                );
                 continue;
             }
 
             let eps: Vec<_> = i_desc.endpoints().collect();
 
             // Check the first endpoint is bulk out
-            if eps[0].transfer_type() != EndpointType::Bulk || eps[0].direction() != Direction::Out
+            if eps[0].transfer_type() != TransferType::Bulk || eps[0].direction() != Direction::Out
             {
+                tracing::trace!("First interface endpoint is not bulk out");
                 continue;
             }
 
             // Check the second endpoint is bulk in
-            if eps[1].transfer_type() != EndpointType::Bulk || eps[1].direction() != Direction::In {
+            if eps[1].transfer_type() != TransferType::Bulk || eps[1].direction() != Direction::In {
+                tracing::trace!("Second interface endpoint is not bulk in");
                 continue;
             }
 
             // Detect a third bulk EP which will be for SWO streaming
-            let mut swo_ep = None;
+            let mut swo_ep_addr = None;
 
             if eps.len() > 2
-                && eps[2].transfer_type() == EndpointType::Bulk
+                && eps[2].transfer_type() == TransferType::Bulk
                 && eps[2].direction() == Direction::In
             {
-                swo_ep = Some((eps[2].address(), eps[2].max_packet_size()));
+                swo_ep_addr = Some(eps[2].address());
             }
 
+            let out_ep_addr = eps[0].address();
+            let in_ep_addr = eps[1].address();
+            let max_packet_size = eps[1].max_packet_size();
+
             // Attempt to claim this interface
-            match device.claim_interface(interface.interface_number()) {
+            match device.claim_interface(interface.interface_number()).wait() {
                 Ok(handle) => {
                     tracing::debug!("Opening {:04x}:{:04x} in CMSIS-DAPv2 mode", vid, pid);
-                    return Some(CmsisDapDevice::V2 {
+                    reject_probe_by_version(
+                        device_info.vendor_id(),
+                        device_info.product_id(),
+                        device_info.device_version(),
+                    )?;
+
+                    // Claim the bulk endpoints once and keep them for the
+                    // lifetime of the device, so transfers don't pay the
+                    // per-call endpoint setup/teardown cost.
+                    let out_ep = handle
+                        .endpoint::<Bulk, Out>(out_ep_addr)
+                        .map_err(|e| ProbeCreationError::Usb(io::Error::from(e)))?;
+                    let in_ep = handle
+                        .endpoint::<Bulk, In>(in_ep_addr)
+                        .map_err(|e| ProbeCreationError::Usb(io::Error::from(e)))?;
+                    let swo_ep = match swo_ep_addr {
+                        Some(addr) => Some(
+                            handle
+                                .endpoint::<Bulk, In>(addr)
+                                .map_err(|e| ProbeCreationError::Usb(io::Error::from(e)))?,
+                        ),
+                        None => None,
+                    };
+
+                    return Ok(Some(CmsisDapDevice::V2 {
                         handle,
-                        out_ep: eps[0].address(),
-                        in_ep: eps[1].address(),
+                        out_ep,
+                        in_ep,
                         swo_ep,
-                        max_packet_size: eps[1].max_packet_size(),
-                    });
+                        max_packet_size,
+                        usb_timeout: DEFAULT_USB_TIMEOUT,
+                    }));
                 }
-                Err(_) => continue,
+                Err(e) => {
+                    tracing::debug!(
+                        interface = interface.interface_number(),
+                        error = %e,
+                        "failed to claim interface"
+                    );
+                    continue;
+                }
             }
         }
     }
@@ -224,14 +350,46 @@ pub fn open_v2_device(device_info: &DeviceInfo) -> Option<CmsisDapDevice> {
         vid,
         pid
     );
-    None
+    Ok(None)
+}
+
+fn reject_probe_by_version(
+    vendor_id: u16,
+    product_id: u16,
+    device_version: u16,
+) -> Result<(), ProbeCreationError> {
+    let denylist = [
+        |vid, pid, version| (vid == 0x2e8a && pid == 0x000c && version < 0x0220).then_some("2.2.0"), // Old RPi debugprobe
+    ];
+
+    tracing::debug!(
+        "Checking against denylist: {:04x}:{:04x} v{:04x}",
+        vendor_id,
+        product_id,
+        device_version
+    );
+    for deny in denylist {
+        if let Some(min_version) = deny(vendor_id, product_id, device_version) {
+            return Err(ProbeCreationError::ProbeSpecific(BoxedProbeError::from(
+                CmsisDapError::ProbeFirmwareOutdated(min_version),
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 /// Attempt to open the given DebugProbeInfo in CMSIS-DAP v2 mode if possible,
 /// otherwise in v1 mode.
+///
+/// Also returns the USB product string of the device.
 pub fn open_device_from_selector(
     selector: &DebugProbeSelector,
-) -> Result<CmsisDapDevice, ProbeCreationError> {
+) -> Result<(CmsisDapDevice, Option<String>), ProbeCreationError> {
+    // A CMSIS-DAP probe over TCP is opened in `CmsisDapFactory::open`.
+    let DebugProbeSelector::Usb(selector) = selector else {
+        return Err(ProbeCreationError::NotFound);
+    };
     tracing::trace!("Attempting to open device matching {}", selector);
 
     // We need to use nusb to detect the proper HID interface to use
@@ -241,89 +399,79 @@ pub fn open_device_from_selector(
     //
     // If nusb cannot be used, we will just use the first HID interface and
     // try to open that.
+    #[cfg(feature = "cmsisdap_v1")]
     let mut hid_device_info = None;
+
+    #[cfg(feature = "cmsisdap_v1")]
+    let mut hid_may_find = true;
 
     // Try using nusb to open a v2 device. This might fail if
     // the device does not support v2 operation or due to driver
     // or permission issues with opening bulk devices.
-    if let Ok(devices) = nusb::list_devices() {
-        for device in devices {
-            tracing::trace!("Trying device {:?}", device);
+    match nusb::list_devices().wait() {
+        Ok(devices) => {
+            let devices: Vec<_> = devices.collect();
 
-            if selector.matches(&device) {
-                hid_device_info = get_cmsisdap_info(&device);
+            #[cfg(feature = "cmsisdap_v1")]
+            {
+                hid_may_find = v1::may_find_device(selector, &devices);
+            }
 
-                if hid_device_info.is_some() {
+            for device in devices {
+                tracing::trace!("Trying device {:?}", device);
+
+                if selector.matches(&device)
+                    && let Some(device_info) =
+                        get_cmsisdap_info(&device, true).into_iter().find(|dpi| {
+                            tracing::trace!("DebugProbeInfo: {:?}", dpi);
+                            let ProbeTransport::Usb(dpi) = &dpi.transport else {
+                                return false;
+                            };
+                            // Only compare if the selector has an interface to compare to
+                            selector.interface.is_none_or(|i| Some(i) == dpi.interface)
+                        })
+                {
                     // If the VID, PID, and potentially SN all match,
                     // and the device is a valid CMSIS-DAP probe,
                     // attempt to open the device in v2 mode.
-                    if let Some(device) = open_v2_device(&device) {
-                        return Ok(device);
+                    let ProbeTransport::Usb(usb_info) = &device_info.transport else {
+                        continue;
+                    };
+                    if let Some(opened) = open_v2_device(&device, usb_info.interface)? {
+                        return Ok((opened, device.product_string().map(str::to_owned)));
+                    } else {
+                        #[cfg(feature = "cmsisdap_v1")]
+                        {
+                            // Otherwise, save as a potential CMSIS-DAP v1 HID device and continue.
+                            hid_device_info = Some(device_info);
+                        }
                     }
                 }
+
+                tracing::trace!("Device did not match");
             }
         }
-    } else {
-        tracing::debug!("No devices matched using nusb");
-    }
-
-    // If nusb failed or the device didn't support v2, try using hidapi to open in v1 mode.
-    let vid = selector.vendor_id;
-    let pid = selector.product_id;
-    let sn = selector.serial_number.as_deref();
-
-    tracing::debug!(
-        "Attempting to open {:04x}:{:04x} in CMSIS-DAP v1 mode",
-        vid,
-        pid
-    );
-
-    // Attempt to open provided VID/PID/SN with hidapi
-
-    let hid_api = HidApi::new()?;
-
-    let mut device_list = hid_api.device_list();
-
-    // We have to filter manually so that we can check the correct HID interface number.
-    // Using HidApi::open() will return the first device which matches PID and VID,
-    // which is not always what we want.
-    let device_info = device_list
-        .find(|info| {
-            let mut device_match = info.vendor_id() == vid && info.product_id() == pid;
-
-            if let Some(sn) = sn {
-                device_match &= Some(sn) == info.serial_number();
-            }
-
-            if let Some(hid_interface) =
-                hid_device_info.as_ref().and_then(|info| info.hid_interface)
-            {
-                device_match &= info.interface_number() == hid_interface as i32;
-            }
-
-            device_match
-        })
-        .ok_or(ProbeCreationError::NotFound)?;
-
-    let device = device_info.open_device(&hid_api)?;
-
-    match device.get_product_string() {
-        Ok(Some(s)) if is_cmsis_dap(&s) => {
-            Ok(CmsisDapDevice::V1 {
-                handle: device,
-                // Start with a default 64-byte report size, which is the most
-                // common size for CMSIS-DAPv1 HID devices. We'll request the
-                // actual size to use from the probe later.
-                report_size: 64,
-            })
-        }
-        _ => {
-            // Return NotFound if this VID:PID was not a valid CMSIS-DAP probe,
-            // or if it couldn't be opened, so that other probe modules can
-            // attempt to open it instead.
-            Err(ProbeCreationError::NotFound)
+        Err(e) => {
+            tracing::debug!("No devices matched using nusb: {e}");
         }
     }
+
+    #[cfg(not(feature = "cmsisdap_v1"))]
+    return Err(ProbeCreationError::NotFound);
+
+    // hidapi cannot open a device without a HID interface, and enumerating HID devices is slow.
+    #[cfg(feature = "cmsisdap_v1")]
+    if !hid_may_find {
+        tracing::debug!(
+            "No HID interface on {:04x}:{:04x}",
+            selector.vendor_id,
+            selector.product_id
+        );
+        return Err(ProbeCreationError::NotFound);
+    }
+
+    #[cfg(feature = "cmsisdap_v1")]
+    v1::open_device(selector, hid_device_info)
 }
 
 /// We recognise cmsis dap interfaces if they have string like "CMSIS-DAP"
@@ -338,9 +486,52 @@ fn is_cmsis_dap(id: &str) -> bool {
 fn is_known_cmsis_dap_dev(device: &DeviceInfo) -> bool {
     // - 1a86:8012 WCH-Link in DAP mode, This shares the same description string as the
     //   WCH-Link in RV mode, so we have to check by vendor ID and product ID.
-    const KNOWN_DAPS: &[(u16, u16)] = &[(0x1a86, 0x8012)];
+    // - 1366:1080 SEGGER J-Link in CMSIS-DAP mode. It names itself "J-Link CMSIS-DAP"
+    //   but omits the interface string that the CMSIS-DAP v2 spec recommends.
+    const KNOWN_DAPS: &[(u16, u16)] = &[(0x1a86, 0x8012), (0x1366, 0x1080)];
 
     KNOWN_DAPS
         .iter()
         .any(|&(vid, pid)| device.vendor_id() == vid && device.product_id() == pid)
+}
+
+const MICROBIT: &str = "BBC micro:bit CMSIS-DAP";
+
+/// Start of the XDS110 product string, for example "XDS110 (03.00.00.45) Embed with CMSIS-DAP".
+const XDS110: &str = "XDS110 (";
+
+/// Whether newer firmware can make a probe that loses replies faster.
+///
+/// A deeper queue does not make the micro:bit faster, and no DAPLink release changes this. No
+/// XDS110 firmware release fixes it either.
+pub(super) fn firmware_update_helps(product: &str) -> bool {
+    product != MICROBIT && !product.starts_with(XDS110)
+}
+
+/// Whether the probe loses replies when it gets more than one request at a time.
+///
+/// The XDS110 reports 64 packet buffers, but drops or holds back replies to parallel requests.
+/// Firmware 3.0.0.43 and 3.0.0.45 do this alike, over HID and over bulk.
+///
+/// The micro:bit V2.21 with DAPLink 0257 reports 8 packet buffers, but drops replies with 3 or more
+/// requests in flight.
+pub(super) fn loses_pipelined_replies(product: &str) -> bool {
+    product == "IFMCU CMSIS-DAP" || product == MICROBIT || product.starts_with(XDS110)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{firmware_update_helps, loses_pipelined_replies};
+
+    #[test]
+    fn every_xds110_firmware_loses_pipelined_replies() {
+        for product in [
+            "XDS110 (03.00.00.22) Embed with CMSIS-DAP",
+            "XDS110 (03.00.00.45) Embed with CMSIS-DAP",
+        ] {
+            assert!(loses_pipelined_replies(product));
+            assert!(!firmware_update_helps(product));
+        }
+        assert!(!loses_pipelined_replies("DAPLink CMSIS-DAP"));
+    }
 }

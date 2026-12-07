@@ -1,29 +1,70 @@
 mod cmd;
 mod report;
+mod rpc;
 mod util;
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::str::FromStr;
+use std::process::ExitCode;
+use std::sync::Arc;
 use std::{ffi::OsString, path::PathBuf};
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{ArgMatches, CommandFactory, FromArgMatches};
 use colored::Colorize;
+use figment2::Figment;
+use figment2::providers::{Data, Format as _, Json, Toml, Yaml};
+use figment2::value::Value;
 use itertools::Itertools;
-use probe_rs::flashing::{BinOptions, Format, FormatKind, IdfOptions};
-use probe_rs::{probe::list::Lister, Target};
+use probe_rs::config::Registry;
+use probe_rs::probe::list::{AllProbesLister, Lister};
 use report::Report;
-use serde::Deserialize;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, UtcOffset};
 
+use crate::rpc::functions::RpcApp;
+use crate::rpc::probe_broker::ProbeBroker;
+use crate::util::cli::FirmwareExited;
 use crate::util::logging::setup_logging;
-use crate::util::parse_u32;
-use crate::util::parse_u64;
+use crate::util::probe_config::{ConfiguredLister, ProbeConfigs};
+use probe_rs_rpc_client::{RemoteParams, RpcClient};
 
 const MAX_LOG_FILES: usize = 20;
+
+#[cfg(feature = "remote")]
+pub(crate) const HOST_LONG_HELP: &str = r"Remote host to connect to.
+
+Accepted URL prefixes:
+  ws://, wss://   a probe-rs serve websocket
+  ssh://          a probe-rs serve websocket, tunnelled through ssh
+  socket://       a probe-rs serve unix socket (Unix only)
+
+A ws:// or wss:// URL can have a path, for example the prefix of a reverse
+proxy.
+
+The ssh:// form takes [user@]destination[:port] and runs
+`ssh <destination> -W 127.0.0.1:<port>`, so the server must listen on the
+loopback interface of the remote host. The port defaults to 3000.
+
+probe-rs gives ssh no other options. Name the destination in your ssh
+configuration file to select an identity file, a jump host, or an ssh port
+other than 22.";
+
+type ConfigPreset = HashMap<String, Value>;
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub(crate) struct Config {
+    #[cfg(feature = "remote")]
+    pub server: cmd::serve::ServerConfig,
+
+    /// A named set of `--key=value` pairs.
+    pub presets: HashMap<String, ConfigPreset>,
+
+    /// Settings for each probe, keyed by probe selector.
+    pub probes: ProbeConfigs,
+}
 
 #[derive(clap::Parser)]
 #[clap(
@@ -33,13 +74,13 @@ const MAX_LOG_FILES: usize = 20;
     long_version = env!("PROBE_RS_LONG_VERSION")
 )]
 struct Cli {
-    /// Location for log file
+    /// Location for log file for probe-rs's own debug output
     ///
     /// If no location is specified, the behaviour depends on `--log-to-folder`.
-    #[clap(long, global = true, help_heading = "LOG CONFIGURATION")]
+    #[clap(long, global = true, help_heading = "DEBUG LOG CONFIGURATION")]
     log_file: Option<PathBuf>,
-    /// Enable logging to the default folder. This option is ignored if `--log-file` is specified.
-    #[clap(long, global = true, help_heading = "LOG CONFIGURATION")]
+    /// Enable logging of probe-rs's own debug data to the default folder. This option is ignored if `--log-file` is specified.
+    #[clap(long, global = true, help_heading = "DEBUG LOG CONFIGURATION")]
     log_to_folder: bool,
     #[clap(
         long,
@@ -52,8 +93,89 @@ struct Cli {
         default_missing_value = "./report.zip"
     )]
     report: Option<PathBuf>,
+
+    /// Remote host to connect to
+    #[cfg(feature = "remote")]
+    #[arg(
+        long,
+        global = true,
+        env = "PROBE_RS_REMOTE_HOST",
+        help_heading = "REMOTE CONFIGURATION",
+        long_help = HOST_LONG_HELP
+    )]
+    host: Option<String>,
+
+    /// Authentication token for remote connections
+    #[cfg(feature = "remote")]
+    #[arg(
+        long,
+        global = true,
+        env = "PROBE_RS_REMOTE_TOKEN",
+        help_heading = "REMOTE CONFIGURATION"
+    )]
+    token: Option<String>,
+
     #[clap(subcommand)]
     subcommand: Subcommand,
+
+    /// A configuration preset to apply.
+    ///
+    /// A preset is a list of command line arguments, that can be defined in the configuration file.
+    /// Presets can be used as a shortcut to specify any number of options, e.g. they can be used to
+    /// assign a name to a specific probe-chip pair.
+    ///
+    /// Manually specified command line arguments take overwrite presets, but presets
+    /// take precedence over environment variables.
+    #[arg(long, global = true, env = "PROBE_RS_CONFIG_PRESET")]
+    preset: Option<String>,
+}
+
+impl Cli {
+    async fn run(self, client: RpcClient, config: Config, utc_offset: UtcOffset) -> Result<()> {
+        let lister = Lister::with_lister(Box::new(ConfiguredLister::new(
+            AllProbesLister::new(),
+            config.probes.clone(),
+        )));
+        let mut registry = Registry::from_builtin_families();
+        match self.subcommand {
+            Subcommand::DapServer(cmd) => {
+                let log_path = self.log_file.as_deref();
+                cmd::dap_server::run(cmd, Some(client), None, config.probes, utc_offset, log_path)
+                    .await
+            }
+            #[cfg(feature = "remote")]
+            Subcommand::Serve(cmd) => cmd.run(config.server, config.probes).await,
+            Subcommand::List(cmd) => cmd.run(client).await,
+            Subcommand::Info(cmd) => cmd.run(client).await,
+            Subcommand::Gdb(cmd) => cmd.run(client).await,
+            Subcommand::Reset(cmd) => cmd.run(client).await,
+            Subcommand::Debug(cmd) => cmd.run(client, utc_offset).await,
+            Subcommand::Download(cmd) => cmd.run(client).await,
+            Subcommand::Run(cmd) => cmd.run(client, utc_offset).await,
+            Subcommand::Attach(cmd) => cmd.run(client, utc_offset).await,
+            Subcommand::Verify(cmd) => cmd.run(client).await,
+            Subcommand::Erase(cmd) => cmd.run(client).await,
+            Subcommand::Trace(cmd) => cmd.run(&mut registry, &lister),
+            Subcommand::Itm(cmd) => cmd.run(&mut registry, &lister),
+            Subcommand::Chip(cmd) => cmd.run(client).await,
+            Subcommand::Benchmark(cmd) => cmd.run(&mut registry, &lister),
+            Subcommand::Profile(cmd) => cmd.run(&mut registry, &lister),
+            Subcommand::Read(cmd) => cmd.run(client).await,
+            Subcommand::Write(cmd) => cmd.run(client).await,
+            Subcommand::Complete(cmd) => cmd.run(&lister),
+            Subcommand::Mi(cmd) => cmd.run(client).await,
+        }
+    }
+
+    fn elf(&self) -> Option<PathBuf> {
+        match self.subcommand {
+            Subcommand::Download(ref cmd) => Some(cmd.path.clone()),
+            Subcommand::Run(ref cmd) => Some(cmd.path.clone()),
+            Subcommand::Attach(ref cmd) => cmd.path.clone(),
+            Subcommand::Verify(ref cmd) => Some(cmd.path.clone()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(clap::Subcommand)]
@@ -67,11 +189,13 @@ enum Subcommand {
     /// Resets the target attached to the selected debug probe
     Reset(cmd::reset::Cmd),
     /// Run a GDB server
-    Gdb(cmd::gdb::Cmd),
+    Gdb(cmd::gdb_server::Cmd),
     /// Basic command line debugger
     Debug(cmd::debug::Cmd),
     /// Download memory to attached target
     Download(cmd::download::Cmd),
+    /// Compare memory to attached target
+    Verify(cmd::verify::Cmd),
     /// Erase all nonvolatile memory of attached target
     Erase(cmd::erase::Cmd),
     /// Flash and run an ELF program
@@ -91,86 +215,44 @@ enum Subcommand {
     Benchmark(cmd::benchmark::Cmd),
     /// Profile on-target runtime performance of target ELF program
     Profile(cmd::profile::ProfileCmd),
+    /// Start a server that accepts remote connections
+    #[cfg(feature = "remote")]
+    Serve(cmd::serve::Cmd),
     Read(cmd::read::Cmd),
     Write(cmd::write::Cmd),
     Complete(cmd::complete::Cmd),
     Mi(cmd::mi::Cmd),
 }
 
+impl Subcommand {
+    fn is_remote_cmd(&self) -> bool {
+        // Commands that are implemented via a series of RPC calls.
+        // TODO: refactor other commands
+        match self {
+            Self::List(_)
+            | Self::Read(_)
+            | Self::Write(_)
+            | Self::Reset(_)
+            | Self::Chip(_)
+            | Self::Info(_)
+            | Self::Download(_)
+            | Self::Attach(_)
+            | Self::Run(_)
+            | Self::Erase(_)
+            | Self::Verify(_)
+            | Self::Debug(_)
+            | Self::DapServer(_) => true,
+            Self::Mi(mi) => mi.is_remote_cmd(),
+            _ => false,
+        }
+    }
+}
+
 /// Shared options for core selection, shared between commands
-#[derive(clap::Parser)]
+#[derive(clap::Parser, Serialize, Deserialize)]
 pub(crate) struct CoreOptions {
     #[clap(long, default_value = "0")]
     core: usize,
-}
-
-#[derive(clap::Parser, Clone, Serialize, Deserialize, Debug, Default)]
-#[serde(default)]
-pub struct BinaryCliOptions {
-    /// The address in memory where the binary will be put at. This is only considered when `bin` is selected as the format.
-    #[clap(long, value_parser = parse_u64, help_heading = "DOWNLOAD CONFIGURATION")]
-    base_address: Option<u64>,
-    /// The number of bytes to skip at the start of the binary file. This is only considered when `bin` is selected as the format.
-    #[clap(long, value_parser = parse_u32, default_value = "0", help_heading = "DOWNLOAD CONFIGURATION")]
-    skip: u32,
-}
-
-#[derive(clap::Parser, Clone, Serialize, Deserialize, Debug, Default)]
-#[serde(default)]
-pub struct IdfCliOptions {
-    /// The idf bootloader path
-    #[clap(long, help_heading = "DOWNLOAD CONFIGURATION")]
-    idf_bootloader: Option<PathBuf>,
-    /// The idf partition table path
-    #[clap(long, help_heading = "DOWNLOAD CONFIGURATION")]
-    idf_partition_table: Option<PathBuf>,
-}
-
-#[derive(clap::Parser, Clone, Serialize, Deserialize, Debug, Default)]
-#[serde(default)]
-pub struct FormatOptions {
-    /// If a format is provided, use it.
-    /// If a target has a preferred format, we use that.
-    /// Finally, if neither of the above cases are true, we default to ELF.
-    #[clap(
-        value_enum,
-        ignore_case = true,
-        long,
-        help_heading = "DOWNLOAD CONFIGURATION"
-    )]
-    binary_format: Option<FormatKind>,
-
-    #[clap(flatten)]
-    bin_options: BinaryCliOptions,
-
-    #[clap(flatten)]
-    idf_options: IdfCliOptions,
-}
-
-impl FormatOptions {
-    /// If a format is provided, use it.
-    /// If a target has a preferred format, we use that.
-    /// Finally, if neither of the above cases are true, we default to [`Format::default()`].
-    pub fn into_format(self, target: &Target) -> Format {
-        let format = self.binary_format.unwrap_or_else(|| {
-            FormatKind::from_optional(target.default_format.as_deref())
-                .expect("Failed to parse a default binary format. This shouldn't happen.")
-        });
-
-        match format {
-            FormatKind::Bin => Format::Bin(BinOptions {
-                base_address: self.bin_options.base_address,
-                skip: self.bin_options.skip,
-            }),
-            FormatKind::Hex => Format::Hex,
-            FormatKind::Elf => Format::Elf,
-            FormatKind::Uf2 => Format::Uf2,
-            FormatKind::Idf => Format::Idf(IdfOptions {
-                bootloader: self.idf_options.idf_bootloader,
-                partition_table: self.idf_options.idf_partition_table,
-            }),
-        }
-    }
 }
 
 /// Determine the default location for the logfile
@@ -191,7 +273,8 @@ fn default_logfile_location() -> Result<PathBuf> {
             ..Default::default()
         },
     );
-    fs::create_dir_all(directory).context(format!("{directory:?} could not be created"))?;
+    fs::create_dir_all(directory)
+        .with_context(|| format!("{} could not be created", directory.display()))?;
 
     let log_path = directory.join(logname);
 
@@ -206,7 +289,7 @@ fn prune_logs(directory: &Path) -> Result<(), anyhow::Error> {
         .filter_map(|entry| {
             let entry = entry.ok()?;
             let path = entry.path();
-            if path.extension().map_or(false, |e| e == "log") {
+            if path.extension().is_some_and(|e| e == "log") {
                 let metadata = fs::metadata(&path).ok()?;
                 let last_modified = metadata.created().ok()?;
                 Some((path, last_modified))
@@ -228,24 +311,46 @@ fn prune_logs(directory: &Path) -> Result<(), anyhow::Error> {
 
 /// Returns the cleaned arguments for the handler of the respective end binary
 /// (cli, cargo-flash, cargo-embed, etc.)
-fn multicall_check<'list>(args: &'list [OsString], want: &str) -> Option<&'list [OsString]> {
+fn multicall_check(args: &[OsString], want: &str) -> Option<Vec<OsString>> {
     let argv0 = Path::new(&args[0]);
-    if let Some(command) = argv0.file_stem().and_then(|f| f.to_str()) {
-        if command == want {
-            return Some(args);
-        }
+    if let Some(command) = argv0.file_stem().and_then(|f| f.to_str())
+        && command == want
+    {
+        return Some(args.to_vec());
     }
 
-    if let Some(command) = args.get(1).and_then(|f| f.to_str()) {
-        if command == want {
-            return Some(&args[1..]);
-        }
+    if let Some(command) = args.get(1).and_then(|f| f.to_str())
+        && command == want
+    {
+        return Some(args[1..].to_vec());
     }
 
     None
 }
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            if let Some(error) = error.downcast_ref::<FirmwareExited>() {
+                // not a probe-rs error, don't print "Error:"
+                eprintln!("{error}");
+                let code = error.exit_code();
+                ExitCode::from(code)
+            } else {
+                eprintln!("Error: {error:?}");
+                ExitCode::from(1)
+            }
+        }
+    }
+}
+
+async fn run() -> Result<()> {
+    probe_rs_espressif::register_plugin();
+    #[cfg(target_os = "linux")]
+    probe_rs_linux::register_plugin();
+
     // Determine the local offset as early as possible to avoid potential
     // issues with multiple threads and getting the offset.
     // FIXME: we should probably let the user know if we can't determine the offset. However,
@@ -253,34 +358,22 @@ fn main() -> Result<()> {
     let utc_offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
 
     let args: Vec<_> = std::env::args_os().collect();
+
+    let config = load_config().context("Failed to load configuration.")?;
+
+    // Special-case `cargo-embed` and `cargo-flash`.
     if let Some(args) = multicall_check(&args, "cargo-flash") {
-        cmd::cargo_flash::main(args);
-        return Ok(());
+        return cmd::cargo_flash::main(args, config).await;
     }
     if let Some(args) = multicall_check(&args, "cargo-embed") {
-        cmd::cargo_embed::main(args, utc_offset);
+        cmd::cargo_embed::main(args, config, utc_offset).await;
         return Ok(());
     }
 
-    if let Some(format_arg_pos) = args.iter().position(|arg| arg == "--format") {
-        if let Some(format_arg) = args.get(format_arg_pos + 1) {
-            if let Some(format_arg) = format_arg.to_str() {
-                if FormatKind::from_str(format_arg).is_ok() {
-                    anyhow::bail!("--format has been renamed to --binary-format. Please use --binary-format {0} instead of --format {0}", format_arg);
-                }
-            }
-        }
-    }
+    let mut cli = parse_and_resolve_cli_args::<Cli>(args, &config)?;
 
-    // Parse the commandline options.
-    let matches = Cli::parse_from(args);
-
-    // Setup the probe lister, list all probes normally
-    let lister = Lister::new();
-
-    let log_path = if let Some(location) = matches.log_file {
-        Some(location)
-    } else if matches.log_to_folder || matches.report.is_some() {
+    // If the user has not specified a log file, we will try to create one in the default location.
+    if cli.log_file.is_none() && (cli.log_to_folder || cli.report.is_some()) {
         // We always log if we create a report.
         let location =
             default_logfile_location().context("Unable to determine default log file location.")?;
@@ -289,50 +382,195 @@ fn main() -> Result<()> {
                 .parent()
                 .expect("A file parent directory. Please report this as a bug."),
         )?;
-        Some(location)
-    } else {
-        None
+        cli.log_file = Some(location);
     };
-    let log_path = log_path.as_deref();
+    let log_path = cli.log_file.clone();
 
-    // the DAP server has special logging requirements. Run it before initializing logging,
-    // so it can do its own special init.
-    if let Subcommand::DapServer(cmd) = matches.subcommand {
-        return cmd::dap_server::run(cmd, &lister, utc_offset, log_path);
+    let _logger_guard = if matches!(cli.subcommand, Subcommand::DapServer(_)) {
+        // The DAP server has special logging requirements, so skip initializing the logger for it.
+        Ok(None)
+    } else {
+        setup_logging(log_path.as_deref(), None)
+    };
+
+    let elf = cli.elf();
+    let report_path = cli.report.clone();
+
+    #[cfg(feature = "remote")]
+    let connection_params: RemoteParams = cli
+        .host
+        .as_ref()
+        .map(|host| (host.clone(), cli.token.clone()));
+
+    #[cfg(not(feature = "remote"))]
+    let connection_params: RemoteParams = None;
+
+    let is_local = connection_params.is_none();
+
+    let is_tcp_dap = matches!(&cli.subcommand, Subcommand::DapServer(cmd) if cmd.is_tcp_mode());
+
+    let result = if is_tcp_dap {
+        let Subcommand::DapServer(cmd) = cli.subcommand else {
+            unreachable!("checked DapServer above");
+        };
+        let log_path = log_path.as_deref();
+        cmd::dap_server::run(
+            cmd,
+            None,
+            connection_params,
+            config.probes,
+            utc_offset,
+            log_path,
+        )
+        .await
+    } else {
+        run_app(connection_params, config.probes.clone(), async |client| {
+            anyhow::ensure!(
+                client.is_local_session() || cli.subcommand.is_remote_cmd(),
+                "The subcommand is not supported in remote mode."
+            );
+
+            cli.run(client, config, utc_offset).await
+        })
+        .await
+    };
+
+    if is_local {
+        // TODO: do something with remote crashes
+        compile_report(result, report_path, elf, log_path.as_deref())
+    } else {
+        result
+    }
+}
+
+/// Runs the callback using either a local or remote RPC client.
+async fn run_app<R>(
+    #[cfg_attr(not(feature = "remote"), expect(unused_variables))] connection_params: RemoteParams,
+    probe_configs: ProbeConfigs,
+    cb: impl AsyncFnOnce(RpcClient) -> Result<R>,
+) -> Result<R> {
+    #[cfg(feature = "remote")]
+    if let Some((host, token)) = connection_params {
+        // Run the command remotely.
+        let client = probe_rs_rpc_client::connect(
+            &host,
+            token.as_deref(),
+            &crate::util::meta::rpc_user_agent(),
+        )
+        .await?;
+
+        let result = cb(client.clone()).await;
+        client.close().await;
+        return result;
     }
 
-    let _logger_guard = setup_logging(log_path, None);
+    // Create a local server to run commands against.
+    let probe_broker = Arc::new(ProbeBroker::new_with_config(probe_configs));
+    let (local_server, tx, rx) = RpcApp::create_server(
+        16,
+        rpc::functions::ProbeAccess::All,
+        probe_broker,
+        rpc::functions::HostFiles::Allow,
+    );
+    let handle = tokio::spawn(async move { local_server.run().await });
 
-    let mut elf = None;
-    let result = match matches.subcommand {
-        Subcommand::DapServer { .. } => unreachable!(), // handled above.
-        Subcommand::List(cmd) => cmd.run(&lister),
-        Subcommand::Info(cmd) => cmd.run(&lister),
-        Subcommand::Gdb(cmd) => cmd.run(&lister),
-        Subcommand::Reset(cmd) => cmd.run(&lister),
-        Subcommand::Debug(cmd) => cmd.run(&lister),
-        Subcommand::Download(cmd) => cmd.run(&lister),
-        Subcommand::Run(cmd) => {
-            elf = Some(cmd.shared_options.path.clone());
-            cmd.run(&lister, true, utc_offset)
-        }
-        Subcommand::Attach(cmd) => {
-            elf = Some(cmd.run.shared_options.path.clone());
-            cmd.run(&lister, utc_offset)
-        }
-        Subcommand::Erase(cmd) => cmd.run(&lister),
-        Subcommand::Trace(cmd) => cmd.run(&lister),
-        Subcommand::Itm(cmd) => cmd.run(&lister),
-        Subcommand::Chip(cmd) => cmd.run(),
-        Subcommand::Benchmark(cmd) => cmd.run(&lister),
-        Subcommand::Profile(cmd) => cmd.run(&lister),
-        Subcommand::Read(cmd) => cmd.run(&lister),
-        Subcommand::Write(cmd) => cmd.run(&lister),
-        Subcommand::Complete(cmd) => cmd.run(&lister),
-        Subcommand::Mi(cmd) => cmd.run(),
+    // Run the command locally.
+    let client = RpcClient::new_local_from_wire(tx, rx);
+    let result = cb(client).await;
+
+    // Wait for the server to shut down
+    if let Err(e) = handle.await {
+        tracing::error!("local RPC server task failed: {e}");
+    }
+
+    result
+}
+
+fn parse_and_resolve_cli_args<T: FromArgMatches + CommandFactory>(
+    mut args: Vec<OsString>,
+    config: &Config,
+) -> Result<T> {
+    // Parse the commandline options.
+    let mut matches = T::command().get_matches_from(&args);
+
+    // Apply the configuration preset if one is specified.
+    if apply_config_preset::<T>(config, &matches, &mut args)? {
+        // Re-parse the modified CLI input.
+        matches = T::command().get_matches_from(args);
+    }
+
+    Ok(T::from_arg_matches(&matches)?)
+}
+
+fn apply_config_preset<T: FromArgMatches + CommandFactory>(
+    config: &Config,
+    matches: &ArgMatches,
+    args: &mut Vec<OsString>,
+) -> anyhow::Result<bool> {
+    const DEFAULT_PRESET_NAME: &str = "default";
+
+    let preset_name = if let Some(preset) = matches.get_one::<String>("preset") {
+        preset.as_str()
+    } else if config.presets.contains_key(DEFAULT_PRESET_NAME) {
+        DEFAULT_PRESET_NAME
+    } else {
+        // No --preset in the CLI arguments or environment variables, and no default preset configured.
+        return Ok(false);
     };
 
-    compile_report(result, matches.report, elf, log_path)
+    let Some(preset) = config.presets.get(preset_name) else {
+        anyhow::bail!("Config preset '{preset_name}' not found.");
+    };
+
+    let mut args_modified = false;
+    for (arg, value) in preset {
+        let flag = format!("--{arg}");
+        let flag_os = OsString::from(&flag);
+        if args.iter().any(|arg| arg == &flag_os) {
+            continue;
+        }
+
+        if let Value::Bool(_, false) = value {
+            continue;
+        }
+
+        // Append --flag. For booleans, this is all we do. For strings and
+        // numbers, we'll append a value as well.
+        args_modified = true;
+
+        let kv = match value {
+            Value::String(_, value) => format!("{flag}={value}"),
+            Value::Num(_, num) => {
+                if let Some(uint) = num.to_u128() {
+                    format!("{flag}={uint}")
+                } else if let Some(int) = num.to_i128() {
+                    format!("{flag}={int}")
+                } else if let Some(float) = num.to_f64() {
+                    format!("{flag}={float}")
+                } else {
+                    unreachable!()
+                }
+            }
+            Value::Bool(_, _) => flag.clone(),
+            _ => anyhow::bail!("Unsupported value: {value:?}"),
+        };
+        let kv_os = OsString::from(kv);
+
+        // Filter out any args that are no longer valid after applying the preset.
+        //
+        // TODO: because we walk one argument at a time, we may reject valid combinations.
+        // Unfortunately, even with `ignore_errors(true)`, clap discards unparsed arguments
+        // when it finds one that doesn't match, so we can't just pass the unfiltered list
+        // to `try_get_matches_from`.
+        if T::command()
+            .try_get_matches_from(args.iter().chain([&kv_os]))
+            .is_ok()
+        {
+            args.push(kv_os);
+        }
+    }
+
+    Ok(args_modified)
 }
 
 fn compile_report(
@@ -379,9 +617,54 @@ fn compile_report(
     Ok(())
 }
 
+fn load_config() -> anyhow::Result<Config> {
+    // Paths to search for the configuration file, lowest priority first.
+    let mut paths = vec![];
+    // home directory
+    if let Some(home) = directories::UserDirs::new().map(|user| user.home_dir().to_path_buf()) {
+        paths.push(home);
+    }
+    // path to executable
+    if let Ok(exe) = std::env::current_exe() {
+        paths.push(exe.parent().unwrap().to_path_buf());
+    }
+    // cwd and its parents, so a project file wins.
+    paths.push(PathBuf::from("."));
+
+    // Files to search for, without extension.
+    let files = [".probe-rs"];
+
+    let default_config = serde_json::to_string_pretty(&Config::default()).unwrap();
+    let mut figment = Figment::from(Data::<Json>::string(&default_config));
+    for path in paths {
+        for file in files {
+            figment = figment
+                .merge(Toml::file(path.join(format!("{file}.toml"))))
+                .merge(Json::file(path.join(format!("{file}.json"))))
+                .merge(Yaml::file(path.join(format!("{file}.yaml"))))
+                .merge(Yaml::file(path.join(format!("{file}.yml"))));
+        }
+    }
+
+    let config = figment.extract::<Config>()?;
+
+    Ok(config)
+}
+
 #[cfg(test)]
 mod test {
+    use crate::Cli;
     use crate::multicall_check;
+
+    /// clap finds duplicate argument names only in a debug build, and only when it
+    /// builds the command. Release builds accept a duplicate and give one of the
+    /// two arguments to both fields.
+    #[test]
+    fn cli_is_valid() {
+        use clap::CommandFactory;
+
+        Cli::command().debug_assert();
+    }
 
     #[test]
     fn argument_preprocessing() {

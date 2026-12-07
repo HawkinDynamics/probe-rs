@@ -19,6 +19,9 @@ concurrency:
 
 name: Run CI
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   check:
     name: Check
@@ -27,7 +30,7 @@ jobs:
         os:
           - ubuntu-latest
           - windows-latest
-          - macos-14
+          - macos-latest
 
     runs-on: ${{ matrix.os }}
 
@@ -36,22 +39,18 @@ jobs:
 
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v4
-
-      - name: Install libudev (linux)
-        run: |
-          sudo apt update
-          sudo apt install -y libudev-dev
-        # Only install on Ubuntu
-        if: (matrix.os == 'ubuntu-latest') || (matrix.os == 'ubuntu-20.04')
+        uses: actions/checkout@v7
 
       - name: Cache Dependencies
-        uses: Swatinem/rust-cache@v2.7.3
+        uses: Swatinem/rust-cache@v2.9.3
 
       - name: cargo check for probe-rs, --no-default-features
         run: cargo check -p probe-rs --no-default-features --locked
 
       - name: Run cargo check
+        run: cargo check --locked
+
+      - name: Run cargo check with all features
         run: cargo check --all-features --locked
 
   test:
@@ -72,30 +71,25 @@ jobs:
 
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v4
-
-      - name: Install libudev (linux)
-        run: |
-          sudo apt update
-          sudo apt install -y libudev-dev
-        # Only install on Ubuntu
-        if: matrix.os == 'ubuntu-latest'
+        uses: actions/checkout@v7
 
       - name: "Install thumbv7m-none-eabi target for tests"
         run: rustup target add thumbv7m-none-eabi
 
       - name: Cache Dependencies
-        uses: Swatinem/rust-cache@v2.7.3
+        uses: Swatinem/rust-cache@v2.9.3
+
+      - uses: taiki-e/install-action@nextest
 
       - name: Run cargo test
-        run: cargo test --all-features --locked
+        run: cargo nextest run --all-features --locked --profile ci-unit
 
   fmt:
     name: Rustfmt
     runs-on: ubuntu-latest
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Run cargo fmt
         run: cargo fmt --all -- --check
@@ -105,41 +99,77 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v4
-
-      - name: Install libudev
-        run: |
-          sudo apt update
-          sudo apt install -y libudev-dev
+        uses: actions/checkout@v7
 
       - name: Cache Dependencies
-        uses: Swatinem/rust-cache@v2.7.3
+        uses: Swatinem/rust-cache@v2.9.3
 
       - name: Run cargo clippy
         run: cargo clippy --all-features --all-targets --locked -- -D warnings
 
+  target-descriptions:
+    name: Target descriptions
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+
+      - name: Cache Dependencies
+        uses: Swatinem/rust-cache@v2.9.3
+
+      - name: Check that the target descriptions are formatted
+        run: |
+          cargo run --locked -p target-gen -- reformat --check probe-rs/targets
+          cargo run --locked -p target-gen -- reformat --check probe-rs-espressif/targets
+
   cargo-deny:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
-    - uses: EmbarkStudios/cargo-deny-action@v1
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  typos:
+    name: Typos
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: crate-ci/typos@main
+
+  machete:
+    name: Unused dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@cargo-machete
+      # The unwind test firmware crates are standalone, and their dependencies stay as they are.
+      - run: rm -r probe-rs-debug/tests/debug-unwind-tests/firmware && cargo machete
 
   doc:
     name: Check docs
     runs-on: ubuntu-latest
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v4
-
-      - name: Install libudev
-        run: |
-          sudo apt update
-          sudo apt install -y libudev-dev
+        uses: actions/checkout@v7
 
       - name: Cache Dependencies
-        uses: Swatinem/rust-cache@v2.7.3
+        uses: Swatinem/rust-cache@v2.9.3
 
       - name: Run cargo doc
         run: cargo doc -p probe-rs --no-deps --all-features --locked
         env:
-          RUSTDOCFLAGS: '-D warnings'
+          RUSTDOCFLAGS: "-D warnings"
+
+  min-version:
+    name: Minimum Rust Version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+
+      - name: Cache Dependencies
+        uses: Swatinem/rust-cache@v2.9.3
+
+      - uses: taiki-e/install-action@cargo-hack
+
+      - name: Check minimum Rust version
+        run: cargo hack check --rust-version --workspace --all-targets --ignore-private

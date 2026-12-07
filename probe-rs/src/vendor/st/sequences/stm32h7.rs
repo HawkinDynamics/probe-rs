@@ -5,11 +5,25 @@ use std::sync::Arc;
 use probe_rs_target::CoreType;
 
 use crate::architecture::arm::{
+    ArmDebugInterface, ArmError, FullyQualifiedApAddress,
+    ap::{ApClass, ApRegister, IDR},
     component::{TraceFunnel, TraceSink},
-    memory::{romtable::RomTableError, ArmMemoryInterface, CoresightComponent, PeripheralType},
-    sequences::ArmDebugSequence,
-    ArmError, ArmProbeInterface, FullyQualifiedApAddress,
+    memory::{ArmMemoryInterface, CoresightComponent, PeripheralType, romtable::RomTableError},
+    sequences::{ArmDebugSequence, DefaultArmSequence},
 };
+
+/// Supported lines for custom sequences on STM32H7xx devices.
+#[derive(Debug)]
+pub enum Stm32h7Line {
+    /// STM32H72x, STM32H73x, STM32H7Ax, STM32H7Bx
+    H7,
+
+    /// STM32H74x, STM32H75x
+    H74,
+
+    /// STM32H7Rx, STM32H7Sx
+    H7S,
+}
 
 // Base address of the trace funnel that directs trace data to the SWO peripheral.
 const SWTF_BASE_ADDRESS: u64 = 0xE00E_4000;
@@ -33,12 +47,22 @@ enum TraceFunnelId {
 
 /// Marker struct indicating initialization sequencing for STM32H7 family parts.
 #[derive(Debug)]
-pub struct Stm32h7 {}
+pub struct Stm32h7 {
+    ap: u8,
+    swtf: bool,
+}
 
 impl Stm32h7 {
     /// Create the sequencer for the H7 family of parts.
-    pub fn create() -> Arc<Self> {
-        Arc::new(Self {})
+    pub fn create(family: Stm32h7Line) -> Arc<Self> {
+        let ap = match family {
+            // Most H7 variants have the debug unit on AP2.
+            Stm32h7Line::H7 | Stm32h7Line::H74 => 2,
+            // The H7S/R lack power domain 3 and the third AP; their debug unit is on AP1.
+            Stm32h7Line::H7S => 1,
+        };
+        let swtf = matches!(family, Stm32h7Line::H74);
+        Arc::new(Self { ap, swtf })
     }
 
     /// Configure all debug components on the chip.
@@ -64,9 +88,12 @@ impl Stm32h7 {
         control.enable_traceck(enable);
 
         // Configure debug connection in all power modes.
-        control.enable_standby_debug(enable);
-        control.enable_sleep_debug(enable);
-        control.enable_stop_debug(enable);
+        control.enable_d1_standby_debug(enable);
+        control.enable_d1_sleep_debug(enable);
+        control.enable_d1_stop_debug(enable);
+        control.enable_d2_standby_debug(enable);
+        control.enable_d2_sleep_debug(enable);
+        control.enable_d2_stop_debug(enable);
 
         control.write(memory)?;
 
@@ -75,7 +102,8 @@ impl Stm32h7 {
 }
 
 mod dbgmcu {
-    use crate::architecture::arm::{memory::ArmMemoryInterface, ArmError};
+    use crate::architecture::arm::ArmError;
+    use crate::architecture::arm::memory::ArmMemoryInterface;
     use bitfield::bitfield;
 
     /// The base address of the DBGMCU component
@@ -84,12 +112,15 @@ mod dbgmcu {
     bitfield! {
         /// The control register (CR) of the DBGMCU. This register is described in "RM0433: STM32H7
         /// family reference manual" section 60.5.8
-        pub struct Control(u32);
+        pub struct Control(pub u32);
         impl Debug;
 
-        pub u8, dbgsleep_d1, enable_sleep_debug: 0;
-        pub u8, dbgstop_d1, enable_stop_debug: 1;
-        pub u8, dbgstby_d1, enable_standby_debug: 2;
+        pub u8, dbgsleep_d1, enable_d1_sleep_debug: 0;
+        pub u8, dbgstop_d1, enable_d1_stop_debug: 1;
+        pub u8, dbgstby_d1, enable_d1_standby_debug: 2;
+        pub u8, dbgsleep_d2, enable_d2_sleep_debug: 3;
+        pub u8, dbgstop_d2, enable_d2_stop_debug: 4;
+        pub u8, dbgstby_d2, enable_d2_standby_debug: 5;
 
         pub u8, d3dbgcken, enable_d3_clock: 22;
         pub u8, d1dbgcken, enable_d1_clock: 21;
@@ -144,15 +175,55 @@ fn find_trace_funnel(
         })
 }
 
+/// Whether `core_ap` is a memory AP. The AP of the CM4 of the dual-core parts is missing while the
+/// CM4 is not booted, for example with the BCM4 option bit cleared.
+fn core_ap_present(
+    interface: &mut dyn ArmDebugInterface,
+    core_ap: &FullyQualifiedApAddress,
+) -> bool {
+    let idr = interface.read_raw_ap_register(core_ap, IDR::ADDRESS);
+    matches!(idr.map(IDR::try_from), Ok(Ok(idr)) if idr.CLASS() == ApClass::MemAp)
+}
+
 impl ArmDebugSequence for Stm32h7 {
+    fn on_attach(
+        &self,
+        interface: &mut dyn ArmDebugInterface,
+        core_ap: &FullyQualifiedApAddress,
+        core_type: CoreType,
+        target: &mut crate::Target,
+    ) -> Result<(), ArmError> {
+        if !core_ap_present(interface, core_ap) {
+            return Err(ArmError::CoreDisabled);
+        }
+
+        DefaultArmSequence(()).on_attach(interface, core_ap, core_type, target)
+    }
+
+    fn debug_core_start(
+        &self,
+        interface: &mut dyn ArmDebugInterface,
+        core_ap: &FullyQualifiedApAddress,
+        core_type: CoreType,
+        debug_base: Option<u64>,
+        cti_base: Option<u64>,
+    ) -> Result<(), ArmError> {
+        if !core_ap_present(interface, core_ap) {
+            tracing::debug!("STM32H7: no AP at {core_ap:?}, the core is not booted");
+            return Ok(());
+        }
+
+        DefaultArmSequence(()).debug_core_start(interface, core_ap, core_type, debug_base, cti_base)
+    }
+
     fn debug_device_unlock(
         &self,
-        interface: &mut dyn ArmProbeInterface,
+        interface: &mut dyn ArmDebugInterface,
         _default_ap: &FullyQualifiedApAddress,
         _permissions: &crate::Permissions,
     ) -> Result<(), ArmError> {
-        // Power up the debug components through AP2, which is the default AP debug port.
-        let ap = &FullyQualifiedApAddress::v1_with_default_dp(2);
+        // Power up the debug components through selected AP.
+        let ap = &FullyQualifiedApAddress::v1_with_default_dp(self.ap);
 
         let mut memory = interface.memory_interface(ap)?;
         self.enable_debug_components(&mut *memory, true)?;
@@ -163,9 +234,12 @@ impl ArmDebugSequence for Stm32h7 {
     fn debug_core_stop(
         &self,
         memory: &mut dyn ArmMemoryInterface,
-        _core_type: CoreType,
+        core_type: CoreType,
     ) -> Result<(), ArmError> {
-        // Power down the debug components through AP2, which is the default AP debug port.
+        // The stock steps first: halting debug off and the vector catches cleared.
+        self.debug_core_stop_default(memory, core_type)?;
+
+        // Power down the debug components through selected AP.
 
         self.enable_debug_components(&mut *memory, false)?;
 
@@ -174,7 +248,7 @@ impl ArmDebugSequence for Stm32h7 {
 
     fn trace_start(
         &self,
-        interface: &mut dyn ArmProbeInterface,
+        interface: &mut dyn ArmDebugInterface,
         components: &[CoresightComponent],
         sink: &TraceSink,
     ) -> Result<(), ArmError> {
@@ -192,18 +266,20 @@ impl ArmDebugSequence for Stm32h7 {
             TraceSink::Tpiu(_) | TraceSink::TraceMemory => cstf.enable_port(0b10)?,
         }
 
-        // The SWTF needs to be configured to route traffic to SWO. When not in use, it needs to be
-        // disabled so that the SWO peripheral does not propogate buffer overflows through the
-        // trace bus via busy signalling.
-        let mut swtf = TraceFunnel::new(
-            interface,
-            find_trace_funnel(components, TraceFunnelId::SerialWire)?,
-        );
-        swtf.unlock()?;
-        if matches!(sink, TraceSink::Swo(_)) {
-            swtf.enable_port(0b01)?;
-        } else {
-            swtf.enable_port(0b00)?;
+        if self.swtf {
+            // The SWTF needs to be configured to route traffic to SWO. When not in use, it needs to be
+            // disabled so that the SWO peripheral does not propagate buffer overflows through the
+            // trace bus via busy signalling.
+            let mut swtf = TraceFunnel::new(
+                interface,
+                find_trace_funnel(components, TraceFunnelId::SerialWire)?,
+            );
+            swtf.unlock()?;
+            if matches!(sink, TraceSink::Swo(_)) {
+                swtf.enable_port(0b01)?;
+            } else {
+                swtf.enable_port(0b00)?;
+            }
         }
 
         Ok(())

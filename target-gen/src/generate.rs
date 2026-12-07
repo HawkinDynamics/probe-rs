@@ -1,15 +1,18 @@
-use anyhow::{anyhow, bail, Context, Error, Result};
+use anyhow::{Context, Error, Result, anyhow, bail};
 use cmsis_pack::pdsc::{AccessPort, Algorithm, Core, Device, Package, Processor};
 use cmsis_pack::{pack_index::PdscRef, utils::FromElem};
 use futures::StreamExt;
 use jep106::JEP106Code;
+use probe_rs::config::Registry;
 use probe_rs::flashing::FlashAlgorithm;
 use probe_rs_target::{
     Architecture, ArmCoreAccessOptions, Chip, ChipFamily, Core as ProbeCore, CoreAccessOptions,
     CoreType, GenericRegion, MemoryAccess, MemoryRegion, NvmRegion, RamRegion, RawFlashAlgorithm,
-    RiscvCoreAccessOptions, TargetDescriptionSource, XtensaCoreAccessOptions,
+    RiscvCoreAccessOptions, TargetDescriptionSource, XtensaCoreAccessOptions, XtensaCoreProperties,
+    XtensaWindowProperties,
 };
 use std::collections::HashMap;
+use std::io::BufReader;
 use std::{fs, io::Read, path::Path};
 
 pub enum Kind<'a, T>
@@ -20,7 +23,7 @@ where
     Directory(&'a Path),
 }
 
-impl<'a, T> Kind<'a, T>
+impl<T> Kind<'_, T>
 where
     T: std::io::Seek + std::io::Read,
 {
@@ -28,7 +31,7 @@ where
     fn read_bytes(&mut self, path: &Path) -> Result<Vec<u8>> {
         let buffer = match self {
             Kind::Archive(archive) => {
-                let reader = archive.by_name(&path.to_string_lossy())?;
+                let reader = BufReader::new(archive.by_name(&path.to_string_lossy())?);
                 reader.bytes().collect::<std::io::Result<Vec<u8>>>()?
             }
             Kind::Directory(dir) => fs::read(dir.join(path))?,
@@ -47,6 +50,7 @@ where
 {
     let algo_bytes = kind.read_bytes(&flash_algorithm.file_name)?;
     let mut algo = crate::parser::extract_flash_algo(
+        None,
         &algo_bytes,
         &flash_algorithm.file_name,
         flash_algorithm.default,
@@ -69,7 +73,7 @@ pub(crate) fn extract_families<T>(
     pdsc: Package,
     mut kind: Kind<T>,
     families: &mut Vec<ChipFamily>,
-    only_supported_familes: bool,
+    only_supported_families: bool,
 ) -> Result<()>
 where
     T: std::io::Seek + std::io::Read,
@@ -79,16 +83,17 @@ where
     devices.sort_by(|a, b| a.0.cmp(&b.0));
 
     // Only process this, if this belongs to a supported family.
-    let currently_supported_chip_families = probe_rs::config::families();
+    let registry = Registry::from_builtin_families();
+    let currently_supported_chip_families = registry.families();
 
     for (device_name, device) in devices {
-        if only_supported_familes
+        if only_supported_families
             && !currently_supported_chip_families
                 .iter()
                 .any(|supported_family| supported_family.name == device.family)
         {
             // We only want to continue if the chip family is already represented as supported probe_rs target chip family.
-            log::debug!("Unsupprted chip family {}. Skipping ...", device.family);
+            log::debug!("Unsupported chip family {}. Skipping ...", device.family);
             return Ok(());
         }
 
@@ -135,7 +140,7 @@ where
                             "Failed to process flash algorithm {}.",
                             flash_algorithm.file_name.display()
                         );
-                        log::warn!("Reason: {:?}", e);
+                        log::warn!("Reason: {e:?}");
                         None
                     }
                 }
@@ -165,12 +170,15 @@ where
             part: None,
             svd: None,
             documentation: HashMap::new(),
+            package_variants: vec![],
+            memory_ports: vec![],
             cores,
             memory_map,
             flash_algorithms: flash_algorithm_names,
             rtt_scan_ranges: None,
             jtag: None, // TODO, parse scan chain from sdf
             default_binary_format: None,
+            skip_reset_on_ram_boot: false,
         });
     }
 
@@ -200,20 +208,30 @@ fn create_core(processor: &Processor) -> Result<ProbeCore> {
         core_access_options: match core_type.architecture() {
             Architecture::Arm => CoreAccessOptions::Arm(ArmCoreAccessOptions {
                 ap: match processor.ap {
-                    AccessPort::Index(id) => id,
-                    AccessPort::Address(_) => todo!(),
+                    AccessPort::Index(id) => probe_rs_target::ApAddress::V1(id),
+                    AccessPort::Address(addr) => probe_rs_target::ApAddress::V2(addr),
                 },
-                psel: 0,
+                targetsel: None,
                 debug_base: None,
                 cti_base: None,
+                jtag_tap: None,
             }),
             Architecture::Riscv => CoreAccessOptions::Riscv(RiscvCoreAccessOptions {
                 hart_id: None,
                 jtag_tap: None,
+                mem_ap: None,
+                memory_access: vec![],
             }),
-            Architecture::Xtensa => {
-                CoreAccessOptions::Xtensa(XtensaCoreAccessOptions { jtag_tap: None })
-            }
+            Architecture::Xtensa => CoreAccessOptions::Xtensa(XtensaCoreAccessOptions {
+                jtag_tap: None,
+                core_properties: XtensaCoreProperties {
+                    debug_level: 6,
+                    hw_breakpoint_num: 2,
+                    fpu: None,
+                    window_properties: Some(XtensaWindowProperties { num_aregs: 64 }),
+                },
+                skip_bulk_write_status: false,
+            }),
         },
     })
 }
@@ -236,15 +254,18 @@ fn core_to_probe_core(value: &Core) -> Result<CoreType, Error> {
 
 // Process all `.pdsc` files in the given directory.
 pub fn visit_dirs(path: &Path, families: &mut Vec<ChipFamily>) -> Result<()> {
-    walk_files(path, &mut |path| {
-        if has_extension(path, "pack") {
-            log::info!("Found .pdsc file: {}", path.display());
+    walk_files(path, &mut |file_path| {
+        if has_extension(file_path, "pdsc") {
+            log::info!("Found .pdsc file: {}", file_path.display());
 
-            let package = Package::from_path(path)
-                .context(format!("Failed to open .pdsc file {}.", path.display()))?;
+            let package = Package::from_path(file_path).context(format!(
+                "Failed to open .pdsc file {}.",
+                file_path.display()
+            ))?;
 
-            extract_families::<fs::File>(package, Kind::Directory(path), families, false)
-                .context(format!("Failed to process .pdsc file {}.", path.display()))?;
+            extract_families::<fs::File>(package, Kind::Directory(path), families, false).context(
+                format!("Failed to process .pdsc file {}.", file_path.display()),
+            )?;
         }
 
         Ok(())
@@ -266,7 +287,7 @@ fn walk_files(path: &Path, callback: &mut impl FnMut(&Path) -> Result<()>) -> Re
 }
 
 fn has_extension(path: &Path, ext: &str) -> bool {
-    path.extension().map_or(false, |e| e == ext)
+    path.extension().is_some_and(|e| e == ext)
 }
 
 pub fn visit_file(path: &Path, families: &mut Vec<ChipFamily>) -> Result<()> {
@@ -284,7 +305,7 @@ pub fn visit_file(path: &Path, families: &mut Vec<ChipFamily>) -> Result<()> {
     let package = Package::from_string(&pdsc).map_err(|e| {
         anyhow!(
             "Failed to parse pdsc file '{}' in CMSIS Pack {}: {}",
-            pdsc_file.name(),
+            String::from_utf8_lossy(pdsc_file.name_raw()),
             path.display(),
             e
         )
@@ -296,12 +317,12 @@ pub fn visit_file(path: &Path, families: &mut Vec<ChipFamily>) -> Result<()> {
 }
 
 pub async fn visit_arm_files(families: &mut Vec<ChipFamily>, filter: Option<String>) -> Result<()> {
-    //TODO: The multi-threaded logging makes it very difficult to track which errors/warnings belong where - needs some rework.
+    // TODO: The multi-threaded logging makes it very difficult to track which errors/warnings belong where - needs some rework.
     let packs = crate::fetch::get_vidx().await?;
 
     let mut stream =
         futures::stream::iter(packs.pdsc_index.iter().enumerate().filter_map(|(i, pack)| {
-            let only_supported_familes = if let Some(ref filter) = filter {
+            let only_supported_families = if let Some(ref filter) = filter {
                 // If we are filtering for specific filter patterns, then skip all the ones we don't want.
                 if !pack.name.contains(filter) {
                     log::debug!("Ignoring filtered {} ...", pack.name);
@@ -319,7 +340,7 @@ pub async fn visit_arm_files(families: &mut Vec<ChipFamily>, filter: Option<Stri
             if pack.deprecated.is_none() {
                 // We only want to download the pack if it is not deprecated.
                 log::info!("Working PACK {}/{} ...", i, packs.pdsc_index.len());
-                Some(visit_arm_file(pack, only_supported_familes))
+                Some(visit_arm_file(pack, only_supported_families))
             } else {
                 log::warn!("Ignoring deprecated {} ...", pack.name);
                 None
@@ -335,7 +356,7 @@ pub async fn visit_arm_files(families: &mut Vec<ChipFamily>, filter: Option<Stri
 
 pub(crate) async fn visit_arm_file(
     pack: &PdscRef,
-    only_supported_familes: bool,
+    only_supported_families: bool,
 ) -> Vec<ChipFamily> {
     let url = format!(
         "{url}/{vendor}.{name}.{version}.pack",
@@ -362,7 +383,7 @@ pub(crate) async fn visit_arm_file(
         }
     };
 
-    log::info!("Trying to open pack file: {}.", url);
+    log::info!("Trying to open pack file: {url}.");
     let zip = std::io::Cursor::new(bytes);
     let mut archive = match zip::ZipArchive::new(zip) {
         Ok(archive) => archive,
@@ -395,13 +416,13 @@ pub(crate) async fn visit_arm_file(
         Err(error) => {
             log::error!(
                 "Failed to parse pdsc file '{}' in CMSIS Pack {url}: {error}",
-                pdsc_file.name(),
+                String::from_utf8_lossy(pdsc_file.name_raw()),
             );
             return vec![];
         }
     };
 
-    let pdsc_name = pdsc_file.name().to_owned();
+    let pdsc_name = String::from_utf8_lossy(pdsc_file.name_raw()).into_owned();
 
     drop(pdsc_file);
 
@@ -411,7 +432,7 @@ pub(crate) async fn visit_arm_file(
         package,
         Kind::Archive(&mut archive),
         &mut families,
-        only_supported_familes,
+        only_supported_families,
     ) {
         Ok(_) => log::info!("Processed package {pdsc_name}"),
         Err(error) => log::error!("Something went wrong while handling pack {url}: {error}"),
@@ -423,7 +444,7 @@ pub(crate) async fn visit_arm_file(
 /// Extracts the pdsc out of a ZIP archive.
 pub(crate) fn find_pdsc_in_archive<T>(
     archive: &mut zip::ZipArchive<T>,
-) -> Result<Option<zip::read::ZipFile>>
+) -> Result<Option<zip::read::ZipFile<'_, T>>>
 where
     T: std::io::Seek + std::io::Read,
 {
@@ -433,7 +454,7 @@ where
         let outpath = file.enclosed_name().ok_or_else(|| {
             anyhow!(
                 "Error handling the ZIP file content with path '{}': Path seems to be malformed",
-                file.name()
+                String::from_utf8_lossy(file.name_raw())
             )
         })?;
 
@@ -540,11 +561,15 @@ pub(crate) fn get_mem_map(device: &Device, cores: &[probe_rs_target::Core]) -> V
 
     let is_multi_core = cores.len() > 1;
 
-    // Convert DeviceMemory's to MemoryRegion's, and assign cores to shared reqions.
+    // Convert DeviceMemory's to MemoryRegion's, and assign cores to shared regions.
     let mut mem_map = vec![];
     for region in device_memories {
         if is_multi_core && region.p_name.is_none() {
-            log::warn!("Device {}, memory region {} has no processor name, but this is required for a multicore device. Assigning memory to all cores!", device.name, region.name);
+            log::warn!(
+                "Device {}, memory region {} has no processor name, but this is required for a multicore device. Assigning memory to all cores!",
+                device.name,
+                region.name
+            );
         }
 
         let cores = region
@@ -566,6 +591,8 @@ pub(crate) fn get_mem_map(device: &Device, cores: &[probe_rs_target::Core]) -> V
                         name: Some(region.name),
                         range: region.memory_start..region.memory_end,
                         cores,
+                        memory_ports: vec![],
+                        is_alias: false,
                     }));
                 }
             },
@@ -581,6 +608,7 @@ pub(crate) fn get_mem_map(device: &Device, cores: &[probe_rs_target::Core]) -> V
                         name: Some(region.name),
                         range: region.memory_start..region.memory_end,
                         cores,
+                        memory_ports: vec![],
                         is_alias: false,
                     }));
                 }
@@ -597,6 +625,7 @@ pub(crate) fn get_mem_map(device: &Device, cores: &[probe_rs_target::Core]) -> V
                         name: Some(region.name),
                         range: region.memory_start..region.memory_end,
                         cores,
+                        memory_ports: vec![]
                     }));
                 }
             },
@@ -620,14 +649,12 @@ fn ensure_single_ram_region_is_executable(mem_map: &mut [MemoryRegion]) {
         .filter_map(MemoryRegion::as_ram_region)
         .count();
 
-    if ram_regions == 1 {
-        if let Some(MemoryRegion::Ram(ram_region)) = mem_map
+    if ram_regions == 1
+        && let Some(MemoryRegion::Ram(ram_region)) = mem_map
             .iter_mut()
             .find(|region| matches!(region, MemoryRegion::Ram(_)))
-        {
-            if let Some(ref mut access) = ram_region.access {
-                access.execute = true;
-            }
-        }
+        && let Some(ref mut access) = ram_region.access
+    {
+        access.execute = true;
     }
 }

@@ -1,6 +1,7 @@
+#![allow(dead_code)]
 use super::super::{CommandId, Request, SendError};
 
-use scroll::{Pread, LE};
+use scroll::{LE, Pread};
 
 macro_rules! info_command {
     ($id:expr, $name:ident, $response_type:ty) => {
@@ -8,7 +9,9 @@ macro_rules! info_command {
         pub struct $name {}
 
         impl Request for $name {
-            const COMMAND_ID: CommandId = CommandId::Info;
+            fn command(&self) -> CommandId {
+                CommandId::Info
+            }
 
             type Response = $response_type;
 
@@ -40,13 +43,17 @@ info_command!(0x07, TargetBoardVendorCommand, Option<String>);
 
 info_command!(0x08, TargetBoardNameCommand, Option<String>);
 
+info_command!(0x09, ProductFirmwareVersionCommand, Option<String>);
+
 info_command!(0xF0, CapabilitiesCommand, Capabilities);
 
 #[derive(Copy, Clone, Debug)]
 pub struct TestDomainTimeCommand {}
 
 impl Request for TestDomainTimeCommand {
-    const COMMAND_ID: CommandId = CommandId::Info;
+    fn command(&self) -> CommandId {
+        CommandId::Info
+    }
 
     type Response = u32;
 
@@ -66,7 +73,7 @@ impl Request for TestDomainTimeCommand {
     }
 }
 
-info_command!(0xFE, UartReceiveBufferSizeCommand, u32);
+info_command!(0xFB, UartReceiveBufferSizeCommand, u32);
 info_command!(0xFC, UartTransmitBufferSizeCommand, u32);
 info_command!(0xFD, SWOTraceBufferSizeCommand, u32);
 info_command!(0xFE, PacketCountCommand, u8);
@@ -77,90 +84,140 @@ trait ParseFromResponse: Sized {
 }
 
 impl ParseFromResponse for Option<String> {
-    /// Create a String out of the received buffer.
-    ///
-    /// The length of the buffer is read from the first byte of the buffer.
-    /// If the length is zero, no string is returned.
-    fn from_response(buffer: &[u8]) -> Result<Self, SendError> {
-        let string_len = buffer[0] as usize; // including the zero terminator
-
-        match string_len {
-            0 => Ok(None),
-            n => {
-                let res = std::str::from_utf8(&buffer[1..1 + n])?;
-                Ok(Some(res.to_owned()))
-            }
+    /// The string after the length byte. The length counts the zero terminator, which is dropped.
+    /// A length of zero means the probe has no such information, which is not an empty string: that
+    /// has a length of one.
+    fn from_response(mut buffer: &[u8]) -> Result<Self, SendError> {
+        let len = usize::from(*buffer.split_off_first().ok_or(SendError::NotEnoughData)?);
+        if len == 0 {
+            return Ok(None);
         }
+        let bytes = buffer.get(..len).ok_or(SendError::NotEnoughData)?;
+        let string = std::str::from_utf8(bytes)?.trim_end_matches('\0');
+        Ok(Some(string.to_owned()))
     }
 }
 
 impl ParseFromResponse for u8 {
     fn from_response(buffer: &[u8]) -> Result<Self, SendError> {
-        if buffer[0] != 1 {
+        if buffer.first() != Some(&1) {
             Err(SendError::UnexpectedAnswer)
         } else {
-            Ok(buffer.pread_with(1, LE).unwrap())
+            buffer
+                .pread_with(1, LE)
+                .map_err(|_| SendError::NotEnoughData)
         }
     }
 }
 
 impl ParseFromResponse for u16 {
     fn from_response(buffer: &[u8]) -> Result<Self, SendError> {
-        if buffer[0] != 2 {
+        if buffer.first() != Some(&2) {
             Err(SendError::UnexpectedAnswer)
         } else {
-            Ok(buffer.pread_with(1, LE).unwrap())
+            buffer
+                .pread_with(1, LE)
+                .map_err(|_| SendError::NotEnoughData)
         }
     }
 }
 
 impl ParseFromResponse for u32 {
     fn from_response(buffer: &[u8]) -> Result<Self, SendError> {
-        if buffer[0] != 4 {
+        if buffer.first() != Some(&4) {
             Err(SendError::UnexpectedAnswer)
         } else {
-            Ok(buffer.pread_with(1, LE).unwrap())
+            buffer
+                .pread_with(1, LE)
+                .map_err(|_| SendError::NotEnoughData)
         }
     }
 }
 
+/// What the probe implements, from `DAP_Info` Capabilities (0xF0).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Capabilities {
-    pub(crate) _swd_implemented: bool,
-    pub(crate) _jtag_implemented: bool,
-    pub(crate) swo_uart_implemented: bool,
-    pub(crate) swo_manchester_implemented: bool,
-    pub(crate) _atomic_commands_implemented: bool,
-    pub(crate) _test_domain_timer_implemented: bool,
-    pub(crate) swo_streaming_trace_implemented: bool,
-    pub(crate) _uart_communication_port_implemented: bool,
-    pub(crate) uart_com_port_implemented: bool,
+    /// The Serial Wire Debug commands.
+    pub swd_implemented: bool,
+    /// The JTAG commands.
+    pub jtag_implemented: bool,
+    /// SWO capture in UART mode.
+    pub swo_uart_implemented: bool,
+    /// SWO capture in Manchester mode.
+    pub swo_manchester_implemented: bool,
+    /// `DAP_ExecuteCommands` and `DAP_QueueCommands`.
+    pub atomic_commands_implemented: bool,
+    /// The test domain timer.
+    pub test_domain_timer_implemented: bool,
+    /// SWO streaming trace.
+    pub swo_streaming_trace_implemented: bool,
+    /// A UART communication port, through the `DAP_UART_*` commands.
+    pub uart_communication_port_implemented: bool,
+    /// A UART communication port as a USB COM port.
+    pub usb_com_port_implemented: bool,
 }
 
 impl ParseFromResponse for Capabilities {
     fn from_response(buffer: &[u8]) -> Result<Self, SendError> {
         // This response can contain two info bytes.
-        // In the docs only the first byte is described, so for now we always will only parse that specific byte.
+        // As described by https://arm-software.github.io/CMSIS-DAP/latest/group__DAP__Info.html
         if buffer[0] > 0 {
-            let mut capabilites = Capabilities {
-                _swd_implemented: buffer[1] & 0x01 > 0,
-                _jtag_implemented: buffer[1] & 0x02 > 0,
+            let capabilities = Capabilities {
+                swd_implemented: buffer[1] & 0x01 > 0,
+                jtag_implemented: buffer[1] & 0x02 > 0,
                 swo_uart_implemented: buffer[1] & 0x04 > 0,
                 swo_manchester_implemented: buffer[1] & 0x08 > 0,
-                _atomic_commands_implemented: buffer[1] & 0x10 > 0,
-                _test_domain_timer_implemented: buffer[1] & 0x20 > 0,
+                atomic_commands_implemented: buffer[1] & 0x10 > 0,
+                test_domain_timer_implemented: buffer[1] & 0x20 > 0,
                 swo_streaming_trace_implemented: buffer[1] & 0x40 > 0,
-                _uart_communication_port_implemented: buffer[1] & 0x80 > 0,
-                uart_com_port_implemented: false,
+                uart_communication_port_implemented: buffer[1] & 0x80 > 0,
+                usb_com_port_implemented: if buffer[0] >= 2 {
+                    buffer[2] & (1 << 0) != 0
+                } else {
+                    false
+                },
             };
 
-            if buffer[0] >= 2 {
-                capabilites.uart_com_port_implemented = buffer[2] & (1 << 0) != 0
-            }
-
-            Ok(capabilites)
+            Ok(capabilities)
         } else {
             Err(SendError::UnexpectedAnswer)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_string_loses_its_terminator() {
+        let vendor = VendorCommand {};
+        assert_eq!(
+            vendor.parse_response(b"\x04ARM\0").unwrap().as_deref(),
+            Some("ARM")
+        );
+        assert_eq!(vendor.parse_response(&[0]).unwrap(), None);
+        assert_eq!(vendor.parse_response(&[1, 0]).unwrap().as_deref(), Some(""));
+        assert!(matches!(
+            vendor.parse_response(b"\x09ARM\0"),
+            Err(SendError::NotEnoughData)
+        ));
+        assert!(matches!(
+            vendor.parse_response(&[]),
+            Err(SendError::NotEnoughData)
+        ));
+    }
+
+    #[test]
+    fn a_short_reply_is_an_error() {
+        let packet_size = PacketSizeCommand {};
+        assert!(matches!(
+            packet_size.parse_response(&[]),
+            Err(SendError::UnexpectedAnswer)
+        ));
+        assert!(matches!(
+            packet_size.parse_response(&[0x02, 0x40]),
+            Err(SendError::NotEnoughData)
+        ));
     }
 }

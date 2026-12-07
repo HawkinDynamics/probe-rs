@@ -17,8 +17,14 @@ pub enum Error {
     Riscv(#[source] RiscvError),
     /// An Xtensa specific error occurred.
     Xtensa(#[source] XtensaError),
-    /// Core {0} does not exist
+    /// Core {0} is not enabled.
+    CoreDisabled(usize),
+    /// Core {0} does not exist.
     CoreNotFound(usize),
+    /// No core of {0} has a TAP on the JTAG scan chain. Connect over SWD instead.
+    NoCoreOnJtagScanChain(String),
+    /// Memory access port {0} does not exist.
+    MemoryAccessPortNotFound(usize),
     /// Unable to load specification for chip
     ChipNotFound(#[from] RegistryError),
     /// An operation was not performed because the required permissions were not given: {0}.
@@ -41,6 +47,7 @@ pub enum Error {
     /// a contributor to implement functionality for all of them. This allows us to
     /// implement new functionality on selected architectures first, and then add support for
     /// the other architectures later.
+    #[ignore_extra_doc_attributes]
     NotImplemented(&'static str),
     /// Some uncategorized error occurred.
     #[display("{0}")]
@@ -68,6 +75,16 @@ pub enum Error {
         /// The source error of this error.
         source: Box<dyn std::error::Error + 'static + Send + Sync>,
     },
+
+    /// Error during breakpoint configuration
+    BreakpointOperation(#[from] BreakpointError),
+}
+
+/// Errors that occur during breakpoint configuration
+#[derive(thiserror::Error, Debug, docsplay::Display)]
+pub enum BreakpointError {
+    /// No breakpoint found at address {0:#010x}
+    NotFound(u64),
 }
 
 impl From<ArmError> for Error {

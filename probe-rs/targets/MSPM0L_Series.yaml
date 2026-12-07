@@ -1,4 +1,7 @@
 name: MSPM0L Series
+manufacturer:
+  id: 0x17
+  cc: 0x0
 generated_from_pack: true
 pack_file_release: 1.1.0
 variants:
@@ -7,8 +10,7 @@ variants:
   - name: main
     type: armv6m
     core_access_options: !Arm
-      ap: 0
-      psel: 0x0
+      ap: !v1 0
   memory_map:
   - !Nvm
     name: IROM1
@@ -48,8 +50,7 @@ variants:
   - name: main
     type: armv6m
     core_access_options: !Arm
-      ap: 0
-      psel: 0x0
+      ap: !v1 0
   memory_map:
   - !Nvm
     name: IROM1
@@ -89,8 +90,7 @@ variants:
   - name: main
     type: armv6m
     core_access_options: !Arm
-      ap: 0
-      psel: 0x0
+      ap: !v1 0
   memory_map:
   - !Nvm
     name: IROM1
@@ -124,14 +124,12 @@ variants:
     - main
   flash_algorithms:
   - mspm0l_main_16kb
-  - mspm0l_nonmain
 - name: MSPM0L1304
   cores:
   - name: main
     type: armv6m
     core_access_options: !Arm
-      ap: 0
-      psel: 0x0
+      ap: !v1 0
   memory_map:
   - !Nvm
     name: IROM1
@@ -165,14 +163,12 @@ variants:
     - main
   flash_algorithms:
   - mspm0l_main_16kb
-  - mspm0l_nonmain
 - name: MSPM0L1305
   cores:
   - name: main
     type: armv6m
     core_access_options: !Arm
-      ap: 0
-      psel: 0x0
+      ap: !v1 0
   memory_map:
   - !Nvm
     name: IROM1
@@ -212,8 +208,7 @@ variants:
   - name: main
     type: armv6m
     core_access_options: !Arm
-      ap: 0
-      psel: 0x0
+      ap: !v1 0
   memory_map:
   - !Nvm
     name: IROM1
@@ -253,8 +248,7 @@ variants:
   - name: main
     type: armv6m
     core_access_options: !Arm
-      ap: 0
-      psel: 0x0
+      ap: !v1 0
   memory_map:
   - !Nvm
     name: IROM1
@@ -288,14 +282,12 @@ variants:
     - main
   flash_algorithms:
   - mspm0l_main_16kb
-  - mspm0l_nonmain
 - name: MSPM0L1344
   cores:
   - name: main
     type: armv6m
     core_access_options: !Arm
-      ap: 0
-      psel: 0x0
+      ap: !v1 0
   memory_map:
   - !Nvm
     name: IROM1
@@ -329,14 +321,12 @@ variants:
     - main
   flash_algorithms:
   - mspm0l_main_16kb
-  - mspm0l_nonmain
 - name: MSPM0L1345
   cores:
   - name: main
     type: armv6m
     core_access_options: !Arm
-      ap: 0
-      psel: 0x0
+      ap: !v1 0
   memory_map:
   - !Nvm
     name: IROM1
@@ -376,8 +366,7 @@ variants:
   - name: main
     type: armv6m
     core_access_options: !Arm
-      ap: 0
-      psel: 0x0
+      ap: !v1 0
   memory_map:
   - !Nvm
     name: IROM1
@@ -426,7 +415,7 @@ flash_algorithms:
     address_range:
       start: 0x0
       end: 0x10000
-    page_size: 0x100
+    page_size: 0x400
     erased_byte_value: 0xff
     program_page_timeout: 500
     erase_sector_timeout: 3000

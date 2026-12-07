@@ -2,25 +2,34 @@
 name = "smoke_tester"
 version.workspace = true
 authors = ["Dominik Boehi <dominik.boehi@gmail.com>"]
-edition = "2021"
+edition.workspace = true
 publish = false
 
+autobins = false
+
+[[test]]
+name = "smoke_tester"
+path = "src/main.rs"
+harness = false
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+probe-rs.workspace = true
+probe-rs-espressif.workspace = true
 
+anyhow = { version = "1.0" }
 serde = { version = "1", features = ["derive"] }
-probe-rs = { workspace = true }
-probe-rs-target = { workspace = true }
-toml = "0.8.12"
-pretty_env_logger = "0.5.0"
+serde_json = "1"
+toml = "1.0.0"
 log = "0.4.21"
-clap = { version = "4.5", features = ["derive"] }
-colored = "2.1.0"
+clap = { version = "4.5", features = ["derive", "env"] }
 linkme = "0.3.25"
-miette = { version = "7.2.0", features = ["fancy"] }
-thiserror.workspace = true
+tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
+tracing = "0.1.44"
+nusb.workspace = true
+libtest-mimic = "0.8.1"
+smoke_tester_macros = { version = "0.32.0", path = "../smoke-tester-macros" }
 
 [lints]
 workspace = true

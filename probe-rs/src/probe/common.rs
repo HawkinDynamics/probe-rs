@@ -1,15 +1,8 @@
 //! Crate-public structures and utilities to be shared between probes.
 
-use std::iter;
-
 use bitfield::bitfield;
 use bitvec::prelude::*;
-use probe_rs_target::ScanChainElement;
-
-use crate::probe::{
-    BatchExecutionError, ChainParams, DebugProbe, DebugProbeError, DeferredResultSet, JTAGAccess,
-    JtagChainItem, JtagCommand, JtagCommandQueue,
-};
+use bitvec::vec::BitVec;
 
 pub(crate) fn bits_to_byte(bits: impl IntoIterator<Item = bool>) -> u32 {
     let mut bit_val = 0u32;
@@ -27,7 +20,7 @@ bitfield! {
     /// A JTAG IDCODE.
     /// Identifies a particular Test Access Port (TAP) on the JTAG scan chain.
     #[derive(Copy, Clone, Eq, PartialEq)]
-    pub struct IdCode(u32);
+    pub struct IdCode(pub u32);
     impl Debug;
 
     u8;
@@ -64,6 +57,12 @@ impl std::fmt::Display for IdCode {
     }
 }
 
+impl From<IdCode> for u32 {
+    fn from(idcode: IdCode) -> Self {
+        idcode.0
+    }
+}
+
 impl IdCode {
     /// Returns `true` iff the IDCODE's least significant bit is `1`
     /// and the 7-bit `manufacturer_identity` is set to one of the non-reserved values in the range `[1,126]`.
@@ -77,6 +76,17 @@ impl IdCode {
         let id = self.manufacturer_identity();
         jep106::JEP106Code::new(cc, id).get()
     }
+}
+
+/// Interpret a raw 32-bit capture of the IDCODE instruction, returning `None` if it is not an
+/// IDCODE.
+///
+/// Per IEEE 1149.1, bit 0 of an IDCODE is always 1. The 1-bit BYPASS register and a bus that
+/// reads low give 0, and a bus that floats high gives all ones.
+///
+/// Unlike [`IdCode::valid`], this accepts any manufacturer code.
+pub(crate) fn valid_idcode(value: u32) -> Option<u32> {
+    (value & 1 == 1 && value != u32::MAX).then_some(value)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -106,10 +116,11 @@ fn starts_to_lengths(starts: &[usize], total: usize) -> Vec<usize> {
 /// a 32-bit IDCODE of all 1s, which comes after the last TAP in the chain.
 ///
 /// Returns `Vec<Option<IdCode>>`, with None for TAPs in BYPASS.
-pub(crate) fn extract_idcodes(
-    mut dr: &BitSlice<u8>,
+pub(crate) fn extract_idcodes<T: BitStore>(
+    mut dr: &BitSlice<T>,
 ) -> Result<Vec<Option<IdCode>>, ScanChainError> {
     let mut idcodes = Vec::new();
+    let mut accumulated_bypass_taps = 0;
 
     while !dr.is_empty() {
         if dr[0] {
@@ -130,12 +141,19 @@ pub(crate) fn extract_idcodes(
                 tracing::error!("Invalid IDCODE: {:08X}", idcode.0);
                 return Err(ScanChainError::InvalidIdCode);
             }
+
+            if accumulated_bypass_taps != 0 {
+                tracing::info!("Appending {accumulated_bypass_taps} bypass taps");
+                for _ in 0..accumulated_bypass_taps {
+                    idcodes.push(None);
+                }
+                accumulated_bypass_taps = 0;
+            }
             tracing::info!("Found IDCODE: {idcode}");
             idcodes.push(Some(idcode));
             dr = &dr[32..];
         } else {
-            idcodes.push(None);
-            tracing::info!("Found bypass TAP");
+            accumulated_bypass_taps += 1;
             dr = &dr[1..];
         }
     }
@@ -167,8 +185,8 @@ pub(crate) fn common_sequence<'a, S: BitStore>(
 /// <https://github.com/GlasgowEmbedded/glasgow/blob/30dc11b2/software/glasgow/applet/interface/jtag_probe/__init__.py#L712>
 ///
 /// Returns `Vec<usize>`, with an entry for each TAP.
-pub(crate) fn extract_ir_lengths(
-    ir: &BitSlice<u8>,
+pub(crate) fn extract_ir_lengths<T: BitStore>(
+    ir: &BitSlice<T>,
     n_taps: usize,
     expected: Option<&[usize]>,
 ) -> Result<Vec<usize>, ScanChainError> {
@@ -182,7 +200,7 @@ pub(crate) fn extract_ir_lengths(
     tracing::trace!("Possible IR start positions: {starts:?}");
 
     if n_taps == 0 {
-        tracing::error!("Cannot scan IR without at least one TAP");
+        tracing::debug!("Cannot scan IR without at least one TAP");
         Err(ScanChainError::InvalidIR)
     } else if n_taps > starts.len() {
         // We must have at least as many `10` patterns as TAPs.
@@ -243,577 +261,37 @@ pub(crate) fn extract_ir_lengths(
         tracing::info!("IR lengths are unambiguous: {irlens:?}");
         Ok(irlens)
     } else {
+        if n_taps < starts.len() {
+            // We have more possible starts than TAPs. This may be because some devices start the
+            // IR scan with 101xx. Try to merge length 2 IRs with their neighbours.
+            let mut irlens = starts_to_lengths(&starts, ir.len()).into_iter();
+            let mut merged = Vec::new();
+            while let Some(len) = irlens.next() {
+                if len == 2
+                    && let Some(next) = irlens.next()
+                {
+                    merged.push(len + next);
+                    continue;
+                }
+                merged.push(len);
+            }
+
+            // Only succeed if we end up with the expected number of IRs.
+            if merged.len() == n_taps {
+                tracing::info!("IR lengths after merging 101xx prefixes: {merged:?}");
+                return Ok(merged);
+            }
+        }
+
         tracing::error!("IR lengths are ambiguous and must be explicitly configured.");
         Err(ScanChainError::InvalidIR)
     }
 }
 
-/// Inner states of the parallel arms (IR-Scan and DR-Scan) of the JTAG state machine.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum RegisterState {
-    Select,
-    Capture,
-    Shift,
-    Exit1,
-    Pause,
-    Exit2,
-    Update,
-}
-
-impl RegisterState {
-    fn step_toward(self, target: Self) -> bool {
-        match self {
-            Self::Select => false,
-            Self::Capture if matches!(target, Self::Shift) => false,
-            Self::Exit1 if matches!(target, Self::Pause | Self::Exit2) => false,
-            Self::Exit2 if matches!(target, Self::Shift | Self::Exit1 | Self::Pause) => false,
-            Self::Update => {
-                unreachable!("This is a bug, this case should have been handled by JtagState.")
-            }
-            _ => true,
-        }
-    }
-
-    fn update(self, tms: bool) -> Self {
-        if tms {
-            match self {
-                Self::Capture | Self::Shift => Self::Exit1,
-                Self::Exit1 | Self::Exit2 => Self::Update,
-                Self::Pause => Self::Exit2,
-                Self::Select | Self::Update => {
-                    unreachable!("This is a bug, this case should have been handled by JtagState.")
-                }
-            }
-        } else {
-            match self {
-                Self::Select => Self::Capture,
-                Self::Capture | Self::Shift => Self::Shift,
-                Self::Exit1 | Self::Pause => Self::Pause,
-                Self::Exit2 => Self::Shift,
-                Self::Update => {
-                    unreachable!("This is a bug, this case should have been handled by JtagState.")
-                }
-            }
-        }
-    }
-}
-
-/// JTAG State Machine representation.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum JtagState {
-    Reset,
-    Idle,
-    Dr(RegisterState),
-    Ir(RegisterState),
-}
-
-impl JtagState {
-    /// Returns the TMS value that takes a step from the current state toward the target state.
-    ///
-    /// Returns `None` if the state machine is already in the target state.
-    pub fn step_toward(self, target: Self) -> Option<bool> {
-        let tms = match self {
-            state if target == state => return None,
-            Self::Reset => false,
-            Self::Idle => true,
-            Self::Dr(RegisterState::Select) => !matches!(target, Self::Dr(_)),
-            Self::Ir(RegisterState::Select) => !matches!(target, Self::Ir(_)),
-            Self::Dr(RegisterState::Update) | Self::Ir(RegisterState::Update) => {
-                matches!(target, Self::Ir(_) | Self::Dr(_))
-            }
-            Self::Dr(state) => {
-                // Decide if we need to stay in the current arm or not.
-                // The inner state machine will handle the case where we need to loop back
-                // through Run-Test/Idle.
-                let next = if let Self::Dr(target) = target {
-                    target
-                } else {
-                    // Let's aim for the inner state that can exit the scan arm.
-                    RegisterState::Update
-                };
-                state.step_toward(next)
-            }
-            Self::Ir(state) => {
-                // Decide if we need to stay in the current arm or not.
-                // The inner state machine will handle the case where we need to loop back
-                // through Run-Test/Idle.
-                let next = if let Self::Ir(target) = target {
-                    target
-                } else {
-                    // Let's aim for the inner state that can exit the scan arm.
-                    RegisterState::Update
-                };
-                state.step_toward(next)
-            }
-        };
-        Some(tms)
-    }
-
-    /// Updates the state machine from the given TMS bit.
-    pub fn update(&mut self, tms: bool) {
-        *self = match *self {
-            Self::Reset if tms => Self::Reset,
-            Self::Reset => Self::Idle,
-            Self::Idle if tms => Self::Dr(RegisterState::Select),
-            Self::Idle => Self::Idle,
-            Self::Dr(RegisterState::Select) if tms => Self::Ir(RegisterState::Select),
-            Self::Ir(RegisterState::Select) if tms => Self::Reset,
-            Self::Dr(RegisterState::Update) | Self::Ir(RegisterState::Update) => {
-                if tms {
-                    Self::Dr(RegisterState::Select)
-                } else {
-                    Self::Idle
-                }
-            }
-            Self::Dr(state) => Self::Dr(state.update(tms)),
-            Self::Ir(state) => Self::Ir(state.update(tms)),
-        };
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct JtagDriverState {
-    pub state: JtagState,
-    // The maximum IR address
-    pub max_ir_address: u32,
-    pub expected_scan_chain: Option<Vec<ScanChainElement>>,
-    pub scan_chain: Vec<JtagChainItem>,
-    pub chain_params: ChainParams,
-    /// Idle cycles necessary between consecutive
-    /// accesses to the DMI register
-    pub jtag_idle_cycles: usize,
-}
-
-impl Default for JtagDriverState {
-    fn default() -> Self {
-        Self {
-            state: JtagState::Reset,
-            max_ir_address: 0x0F,
-            expected_scan_chain: None,
-            scan_chain: Vec::new(),
-            chain_params: ChainParams::default(),
-            jtag_idle_cycles: 0,
-        }
-    }
-}
-
-/// A trait for implementing low-level JTAG interface operations.
-pub(crate) trait RawJtagIo {
-    /// Returns a mutable reference to the current state.
-    fn state_mut(&mut self) -> &mut JtagDriverState;
-
-    /// Returns the current state.
-    fn state(&self) -> &JtagDriverState;
-
-    /// Shifts a number of bits through the TAP.
-    fn shift_bits(
-        &mut self,
-        tms: impl IntoIterator<Item = bool>,
-        tdi: impl IntoIterator<Item = bool>,
-        cap: impl IntoIterator<Item = bool>,
-    ) -> Result<(), DebugProbeError> {
-        for ((tms, tdi), cap) in tms.into_iter().zip(tdi.into_iter()).zip(cap.into_iter()) {
-            self.shift_bit(tms, tdi, cap)?;
-        }
-
-        Ok(())
-    }
-
-    /// Shifts a single bit through the TAP.
-    ///
-    /// Drivers may choose, and are encouraged, to buffer bits and flush them
-    /// in batches for performance reasons.
-    fn shift_bit(&mut self, tms: bool, tdi: bool, capture: bool) -> Result<(), DebugProbeError>;
-
-    /// Returns the bits captured from TDO and clears the capture buffer.
-    fn read_captured_bits(&mut self) -> Result<BitVec<u8, Lsb0>, DebugProbeError>;
-
-    /// Resets the JTAG state machine by shifting out a number of high TMS bits.
-    fn reset_jtag_state_machine(&mut self) -> Result<(), DebugProbeError> {
-        tracing::debug!("Resetting JTAG chain by setting tms high for 5 bits");
-
-        // Reset JTAG chain (5 times TMS high), and enter idle state afterwards
-        let tms = [true, true, true, true, true, false];
-        let tdi = iter::repeat(true);
-
-        self.shift_bits(tms, tdi, iter::repeat(false))?;
-        let response = self.read_captured_bits()?;
-
-        tracing::debug!("Response to reset: {}", response);
-
-        Ok(())
-    }
-
-    /// Configures the probe to address the given target.
-    fn select_target(&mut self, target: usize) -> Result<(), DebugProbeError> {
-        let state = self.state_mut();
-
-        let Some(params) = ChainParams::from_jtag_chain(&state.scan_chain, target) else {
-            return Err(DebugProbeError::TargetNotFound);
-        };
-
-        let max_ir_address = (1 << params.irlen) - 1;
-
-        tracing::debug!("Setting chain params: {:?}", params);
-        tracing::debug!("Setting max_ir_address to {}", max_ir_address);
-
-        let state = self.state_mut();
-        state.max_ir_address = max_ir_address;
-        state.chain_params = params;
-
-        Ok(())
-    }
-}
-
-fn jtag_move_to_state(
-    protocol: &mut impl RawJtagIo,
-    target: JtagState,
-) -> Result<(), DebugProbeError> {
-    tracing::trace!(
-        "Changing state: {:?} -> {:?}",
-        protocol.state_mut().state,
-        target
-    );
-
-    while let Some(tms) = protocol.state().state.step_toward(target) {
-        protocol.shift_bit(tms, false, false)?;
-    }
-
-    tracing::trace!("In state: {:?}", protocol.state_mut().state);
-    Ok(())
-}
-
-fn shift_ir(
-    protocol: &mut impl RawJtagIo,
-    data: &[u8],
-    len: usize,
-    capture_data: bool,
-) -> Result<(), DebugProbeError> {
-    tracing::debug!("Write IR: {:?}, len={}", data, len);
-
-    // Check the bit length, enough data has to be available
-    if data.len() * 8 < len || len == 0 {
-        return Err(DebugProbeError::Other(format!(
-            "Invalid data length. IR bits: {}, expected: {}",
-            data.len(),
-            len
-        )));
-    }
-
-    // BYPASS commands before and after shifting out data where required
-    let pre_bits = protocol.state().chain_params.irpre;
-    let post_bits = protocol.state().chain_params.irpost;
-
-    // The last bit will be transmitted when exiting the shift state,
-    // so we need to stay in the shift state for one period less than
-    // we have bits to transmit.
-    let tms_data = iter::repeat(false).take(len - 1);
-
-    // Enter IR shift
-    jtag_move_to_state(protocol, JtagState::Ir(RegisterState::Shift))?;
-
-    let tms = iter::repeat(false)
-        .take(pre_bits)
-        .chain(tms_data)
-        .chain(iter::repeat(false).take(post_bits))
-        .chain(iter::once(true));
-
-    let tdi = iter::repeat(true)
-        .take(pre_bits)
-        .chain(data.as_bits::<Lsb0>()[..len].iter().map(|b| *b))
-        .chain(iter::repeat(true).take(post_bits));
-
-    let capture = iter::repeat(false)
-        .take(pre_bits)
-        .chain(iter::repeat(capture_data).take(len))
-        .chain(iter::repeat(false));
-
-    tracing::trace!("tms: {:?}", tms.clone());
-    tracing::trace!("tdi: {:?}", tdi.clone());
-
-    protocol.shift_bits(tms, tdi, capture)?;
-    jtag_move_to_state(protocol, JtagState::Ir(RegisterState::Update))?;
-
-    Ok(())
-}
-
-fn shift_dr(
-    protocol: &mut impl RawJtagIo,
-    data: &[u8],
-    register_bits: usize,
-    capture_data: bool,
-) -> Result<usize, DebugProbeError> {
-    tracing::debug!("Write DR: {:?}, len={}", data, register_bits);
-
-    // Check the bit length, enough data has to be available
-    if data.len() * 8 < register_bits || register_bits == 0 {
-        return Err(DebugProbeError::Other(format!(
-            "Invalid data length. DR bits: {}, expected: {}",
-            data.len(),
-            register_bits
-        )));
-    }
-
-    // Last bit of data is shifted out when we exit the SHIFT-DR State
-    let tms_shift_out_value = iter::repeat(false).take(register_bits - 1);
-
-    // Enter DR shift
-    jtag_move_to_state(protocol, JtagState::Dr(RegisterState::Shift))?;
-
-    // dummy bits to account for bypasses
-    let pre_bits = protocol.state().chain_params.drpre;
-    let post_bits = protocol.state().chain_params.drpost;
-
-    let tms = iter::repeat(false)
-        .take(pre_bits)
-        .chain(tms_shift_out_value)
-        .chain(iter::repeat(false).take(post_bits))
-        .chain(iter::once(true));
-
-    let tdi = iter::repeat(false)
-        .take(pre_bits)
-        .chain(data.as_bits::<Lsb0>()[..register_bits].iter().map(|b| *b))
-        .chain(iter::repeat(false).take(post_bits));
-
-    let capture = iter::repeat(false)
-        .take(pre_bits)
-        .chain(iter::repeat(capture_data).take(register_bits))
-        .chain(iter::repeat(false));
-
-    protocol.shift_bits(tms, tdi, capture)?;
-
-    jtag_move_to_state(protocol, JtagState::Dr(RegisterState::Update))?;
-
-    let idle_cycles = protocol.state().jtag_idle_cycles;
-    if idle_cycles > 0 {
-        jtag_move_to_state(protocol, JtagState::Idle)?;
-
-        // We need to stay in the idle cycle a bit
-        let tms = iter::repeat(false).take(idle_cycles);
-        let tdi = iter::repeat(false).take(idle_cycles);
-
-        protocol.shift_bits(tms, tdi, iter::repeat(false))?;
-    }
-
-    if capture_data {
-        Ok(register_bits)
-    } else {
-        Ok(0)
-    }
-}
-
-fn prepare_write_register(
-    protocol: &mut impl RawJtagIo,
-    address: u32,
-    data: &[u8],
-    len: u32,
-    capture: bool,
-) -> Result<usize, DebugProbeError> {
-    if address > protocol.state().max_ir_address {
-        return Err(DebugProbeError::Other(format!(
-            "Invalid instruction register access: {}",
-            address
-        )));
-    }
-
-    let ir_len = protocol.state().chain_params.irlen;
-    shift_ir(protocol, &address.to_le_bytes(), ir_len, false)?;
-
-    // read DR register by transfering len bits to the chain
-    shift_dr(protocol, data, len as usize, capture)
-}
-
-impl<Probe: DebugProbe + RawJtagIo + 'static> JTAGAccess for Probe {
-    fn scan_chain(&mut self) -> Result<(), DebugProbeError> {
-        const MAX_CHAIN: usize = 8;
-
-        self.reset_jtag_state_machine()?;
-
-        self.state_mut().chain_params = ChainParams::default();
-
-        let input = vec![0xFF; 4 * MAX_CHAIN];
-
-        shift_dr(self, &input, input.len() * 8, true)?;
-        let response = self.read_captured_bits()?;
-
-        tracing::debug!("DR: {:?}", response);
-
-        let idcodes = extract_idcodes(&response)?;
-
-        tracing::info!(
-            "JTAG DR scan complete, found {} TAPs. {:?}",
-            idcodes.len(),
-            idcodes
-        );
-
-        tracing::debug!("Scanning JTAG chain for IR lengths");
-
-        // First shift out all ones
-        let input = vec![0xff; idcodes.len()];
-        shift_ir(self, &input, input.len() * 8, true)?;
-        let response = self.read_captured_bits()?;
-
-        tracing::debug!("IR scan: {}", response);
-
-        self.reset_jtag_state_machine()?;
-
-        // Next, shift out same amount of zeros, then ones to make sure the IRs contain BYPASS.
-        let input = iter::repeat(0)
-            .take(idcodes.len())
-            .chain(input.iter().copied())
-            .collect::<Vec<_>>();
-        shift_ir(self, &input, input.len() * 8, true)?;
-        let response_zeros = self.read_captured_bits()?;
-
-        tracing::debug!("IR scan: {}", response_zeros);
-
-        let response = response.as_bitslice();
-        let response = common_sequence(response, response_zeros.as_bitslice());
-
-        tracing::debug!("IR scan: {}", response);
-
-        let ir_lens = extract_ir_lengths(
-            response,
-            idcodes.len(),
-            self.state()
-                .expected_scan_chain
-                .as_ref()
-                .map(|chain| {
-                    chain
-                        .iter()
-                        .filter_map(|s| s.ir_len)
-                        .map(|s| s as usize)
-                        .collect::<Vec<usize>>()
-                })
-                .as_deref(),
-        )?;
-
-        tracing::info!("Found {} TAPs on reset scan", idcodes.len());
-        tracing::debug!("Detected IR lens: {:?}", ir_lens);
-
-        let chain = idcodes
-            .into_iter()
-            .zip(ir_lens)
-            .map(|(idcode, irlen)| JtagChainItem { irlen, idcode })
-            .collect::<Vec<_>>();
-
-        self.state_mut().scan_chain = chain;
-
-        Ok(())
-    }
-
-    fn tap_reset(&mut self) -> Result<(), DebugProbeError> {
-        self.reset_jtag_state_machine()
-    }
-
-    fn set_idle_cycles(&mut self, idle_cycles: u8) {
-        self.state_mut().jtag_idle_cycles = idle_cycles as usize;
-    }
-
-    fn idle_cycles(&self) -> u8 {
-        self.state().jtag_idle_cycles as u8
-    }
-
-    fn read_register(&mut self, address: u32, len: u32) -> Result<Vec<u8>, DebugProbeError> {
-        let data = vec![0u8; len.div_ceil(8) as usize];
-
-        self.write_register(address, &data, len)
-    }
-
-    fn write_register(
-        &mut self,
-        address: u32,
-        data: &[u8],
-        len: u32,
-    ) -> Result<Vec<u8>, DebugProbeError> {
-        prepare_write_register(self, address, data, len, true)?;
-
-        let mut response = self.read_captured_bits()?;
-
-        // Implementations don't need to align to keep the code simple
-        response.force_align();
-        let result = response.into_vec();
-
-        tracing::trace!("recieve_write_dr result: {:?}", result);
-        Ok(result)
-    }
-
-    fn write_dr(&mut self, data: &[u8], len: u32) -> Result<Vec<u8>, DebugProbeError> {
-        shift_dr(self, data, len as usize, true)?;
-
-        let mut response = self.read_captured_bits()?;
-
-        // Implementations don't need to align to keep the code simple
-        response.force_align();
-        let result = response.into_vec();
-
-        tracing::trace!("recieve_write_dr result: {:?}", result);
-        Ok(result)
-    }
-
-    #[tracing::instrument(skip(self, writes))]
-    fn write_register_batch(
-        &mut self,
-        writes: &JtagCommandQueue,
-    ) -> Result<DeferredResultSet, BatchExecutionError> {
-        let mut bits = Vec::with_capacity(writes.len());
-        let t1 = std::time::Instant::now();
-        tracing::debug!("Preparing {} writes...", writes.len());
-        for (idx, command) in writes.iter() {
-            let result = match command {
-                JtagCommand::WriteRegister(write) => prepare_write_register(
-                    self,
-                    write.address,
-                    &write.data,
-                    write.len,
-                    idx.should_capture(),
-                ),
-
-                JtagCommand::ShiftDr(write) => {
-                    shift_dr(self, &write.data, write.len as usize, idx.should_capture())
-                }
-            };
-
-            // If an error happens during prep, return no results as chip will be in an inconsistent state
-            let op =
-                result.map_err(|e| BatchExecutionError::new(e.into(), DeferredResultSet::new()))?;
-
-            bits.push((idx, command, op));
-        }
-
-        tracing::debug!("Sending to chip...");
-        // If an error happens during the final flush, also retry whole operation
-        let bitstream = self
-            .read_captured_bits()
-            .map_err(|e| BatchExecutionError::new(e.into(), DeferredResultSet::new()))?;
-
-        tracing::debug!("Got responses! Took {:?}! Processing...", t1.elapsed());
-        let mut responses = DeferredResultSet::with_capacity(bits.len());
-
-        let mut bitstream = bitstream.as_bitslice();
-        for (idx, command, bits) in bits.into_iter() {
-            if idx.should_capture() {
-                // TODO: this back-and-forth between BitVec and Vec is probably unnecessary
-                let mut reg_bits = bitstream[..bits].to_bitvec();
-                reg_bits.force_align();
-                let response = reg_bits.into_vec();
-
-                let result = match command {
-                    JtagCommand::WriteRegister(command) => (command.transform)(command, response),
-                    JtagCommand::ShiftDr(command) => (command.transform)(command, response),
-                };
-
-                match result {
-                    Ok(response) => responses.push(idx, response),
-                    Err(e) => return Err(BatchExecutionError::new(e, responses)),
-                }
-            }
-
-            bitstream = &bitstream[bits..];
-        }
-
-        Ok(responses)
-    }
+pub(crate) fn bit_sequence_to_bitvec(sequence: &crate::probe::BitSequence) -> BitVec {
+    let mut bits = BitVec::new();
+    bits.extend_from_bitslice(sequence.as_bits());
+    bits
 }
 
 #[cfg(test)]
@@ -825,16 +303,30 @@ mod tests {
 
     #[test]
     fn id_code_display() {
-        let debug_fmt = format!("{idcode}", idcode = ARM_TAP);
+        let debug_fmt = format!("{ARM_TAP}");
         assert_eq!(debug_fmt, "0x4BA00477 (ARM Ltd)");
 
-        let debug_fmt = format!("{idcode}", idcode = STM_BS_TAP);
+        let debug_fmt = format!("{STM_BS_TAP}");
         assert_eq!(debug_fmt, "0x06433041 (STMicroelectronics)");
     }
 
     #[test]
+    fn valid_idcode_needs_bit_0_set() {
+        assert_eq!(valid_idcode(0), None);
+        assert_eq!(valid_idcode(0xffff_fffe), None);
+        assert_eq!(valid_idcode(0x1234_5678), None);
+        assert_eq!(valid_idcode(0x1234_5679), Some(0x1234_5679));
+        assert_eq!(valid_idcode(1), Some(1));
+    }
+
+    #[test]
+    fn valid_idcode_refuses_all_ones() {
+        assert_eq!(valid_idcode(u32::MAX), None);
+    }
+
+    #[test]
     fn extract_ir_lengths_with_one_tap() {
-        let ir = &bitvec![u8, Lsb0; 1,0,0,0];
+        let ir = bits![1, 0, 0, 0];
         let n_taps = 1;
         let expected = None;
 
@@ -848,7 +340,20 @@ mod tests {
         // The STM32F1xx and STM32F4xx are examples of MCUs that two serially connected JTAG TAPs,
         // the boundary scan TAP (IR is 5-bit wide) and the Cortex® -M4 with FPU TAP (IR is 4-bit wide).
         // This test ensures our scan chain interrogation handles this scenario.
-        let ir = &bitvec![u8, Lsb0; 1,0,0,0,1,0,0,0,0];
+        let ir = bits![1, 0, 0, 0, 1, 0, 0, 0, 0];
+        let n_taps = 2;
+        let expected = None;
+
+        let ir_lengths = extract_ir_lengths(ir, n_taps, expected).unwrap();
+
+        assert_eq!(ir_lengths, vec![4, 5]);
+    }
+
+    #[test]
+    fn extract_ir_lengths_with_two_taps_101() {
+        // Slightly contrived example where the IR scan starts with 101xx. In known real devices
+        // the 101 TAP is 5 bits long, but this is an edge case that the algorithm should handle.
+        let ir = bits![1, 0, 1, 0, 1, 0, 0, 0, 0];
         let n_taps = 2;
         let expected = None;
 
@@ -859,67 +364,34 @@ mod tests {
 
     #[test]
     fn extract_id_codes_one_tap() {
-        let mut dr = bitvec![u8, Lsb0; 0; 32];
+        let dr = bits![mut 0; 32];
         dr[0..32].store_le(ARM_TAP.0);
 
-        let idcodes = extract_idcodes(&dr).unwrap();
+        let idcodes = extract_idcodes(dr).unwrap();
 
         assert_eq!(idcodes, vec![Some(ARM_TAP)]);
     }
 
     #[test]
     fn extract_id_codes_two_taps() {
-        let mut dr = bitvec![u8, Lsb0; 0; 64];
+        let dr = bits![mut 0; 64];
         dr[0..32].store_le(ARM_TAP.0);
         dr[32..64].store_le(STM_BS_TAP.0);
 
-        let idcodes = extract_idcodes(&dr).unwrap();
+        let idcodes = extract_idcodes(dr).unwrap();
 
         assert_eq!(idcodes, vec![Some(ARM_TAP), Some(STM_BS_TAP)]);
     }
 
     #[test]
     fn extract_id_codes_tap_bypass_tap() {
-        let mut dr = bitvec![u8, Lsb0; 0; 65];
+        let dr = bits![mut 0; 65];
         dr[0..32].store_le(ARM_TAP.0);
         dr.set(32, false);
         dr[33..65].store_le(STM_BS_TAP.0);
 
-        let idcodes = extract_idcodes(&dr).unwrap();
+        let idcodes = extract_idcodes(dr).unwrap();
 
         assert_eq!(idcodes, vec![Some(ARM_TAP), None, Some(STM_BS_TAP)]);
-    }
-
-    #[test]
-    fn reset_from_ir_shift() {
-        let mut state = JtagState::Ir(RegisterState::Shift);
-        state.update(true);
-        state.update(true);
-        state.update(true);
-        state.update(true);
-        state.update(true);
-        assert_eq!(state, JtagState::Reset);
-    }
-
-    #[test]
-    fn idle_from_reset() {
-        let mut state = JtagState::Reset;
-        state.update(false);
-        assert_eq!(state, JtagState::Idle);
-    }
-
-    #[test]
-    fn generated_bits_lead_to_correct_state() {
-        for (start, goal) in [(JtagState::Reset, JtagState::Idle)] {
-            let mut state = start;
-            let mut transitions = 0;
-            while state != goal && transitions < 10 {
-                let tms = state.step_toward(goal).unwrap();
-                state.update(tms);
-                transitions += 1;
-            }
-
-            assert!(transitions < 10);
-        }
     }
 }

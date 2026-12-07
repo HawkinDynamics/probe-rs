@@ -16,13 +16,11 @@ variants:
   - name: application
     type: armv8m
     core_access_options: !Arm
-      ap: 0
-      psel: 0x0
+      ap: !v1 0
   - name: network
     type: armv8m
     core_access_options: !Arm
-      ap: 1
-      psel: 0x0
+      ap: !v1 1
   memory_map:
   - !Nvm
     range:
@@ -40,6 +38,44 @@ variants:
     - network
     access:
       boot: true
+  - !Ram # First, single-cycle access RAM block
+    range:
+      start: 0x20000000
+      end: 0x20040000
+    cores:
+    - application
+  - !Ram # Second RAM block (manually added missing memory region)
+    range:
+      start: 0x20040000
+      end: 0x20080000
+    cores:
+    - application
+  - !Ram
+    range:
+      start: 0x21000000
+      end: 0x21010000
+    cores:
+    - network
+  flash_algorithms:
+  - nrf53xx_application
+  - nrf53xx_application_uicr
+  - nrf53xx_network
+  - nrf53xx_network_uicr
+- name: nRF5340_xxAA_APPONLY
+  cores:
+  - name: application
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 0
+  memory_map:
+  - !Nvm
+    range:
+      start: 0x0
+      end: 0x100000
+    cores:
+    - application
+    access:
+      boot: true
   - !Ram
     range:
       start: 0x20000000
@@ -48,15 +84,13 @@ variants:
     - application
   - !Ram
     range:
-      start: 0x21000000
-      end: 0x21020000
+      start: 0x20040000
+      end: 0x20080000
     cores:
-    - network
+    - application
   flash_algorithms:
   - nrf53xx_application
   - nrf53xx_application_uicr
-  - nrf53xx_network
-  - nrf53xx_network_uicr
 flash_algorithms:
 - name: nrf53xx_application
   description: nRF53xxx_app

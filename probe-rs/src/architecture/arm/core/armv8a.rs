@@ -1,30 +1,155 @@
 //! Register types and the core interface for armv8-a
 
 use super::{
+    CortexARState,
     instructions::{
         aarch64,
         thumb2::{build_ldr, build_mcr, build_mrc, build_str, build_vmov, build_vmrs},
     },
-    registers::{aarch32::AARCH32_WITH_FP_32_CORE_REGSISTERS, aarch64::AARCH64_CORE_REGSISTERS},
-    CortexAState,
+    registers::{aarch32::AARCH32_WITH_FP_32_CORE_REGISTERS, aarch64::AARCH64_CORE_REGISTERS},
 };
 use crate::{
-    architecture::arm::{
-        core::armv8a_debug_regs::*, memory::ArmMemoryInterface, sequences::ArmDebugSequence,
-        ArmError,
-    },
-    core::{
-        memory_mapped_registers::MemoryMappedRegister, CoreRegisters, RegisterId, RegisterValue,
-    },
-    error::Error,
-    memory::{valid_32bit_address, MemoryNotAlignedError},
     Architecture, CoreInformation, CoreInterface, CoreRegister, CoreStatus, CoreType,
     InstructionSet, MemoryInterface,
+    architecture::arm::{
+        ArmError, DapAccess, FullyQualifiedApAddress,
+        ap::{ApRegister, BD0, BD2, BD3, TAR, TAR2},
+        core::armv8a_debug_regs::*,
+        memory::ArmMemoryInterface,
+        sequences::ArmDebugSequence,
+    },
+    core::{
+        CoreRegisters, RegisterId, RegisterValue, memory_mapped_registers::MemoryMappedRegister,
+    },
+    error::Error,
+    memory::{MemoryNotAlignedError, valid_32bit_address},
 };
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+
+const OPERATION_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Access to DBGDTRRX, EDSCR and DBGDTRTX through the banked data registers of the memory AP.
+///
+/// TAR selects the registers once, so each transfer is a single AP access.
+struct BankedAccess<'a> {
+    /// Holding the interface prevents other code from changing TAR.
+    interface: &'a mut dyn DapAccess,
+    ap: FullyQualifiedApAddress,
+}
+
+impl BankedAccess<'_> {
+    const DTRRX: u64 = BD0::ADDRESS;
+    const EDSCR: u64 = BD2::ADDRESS;
+    const DTRTX: u64 = BD3::ADDRESS;
+
+    fn edscr(&mut self) -> Result<Edscr, ArmError> {
+        self.interface
+            .read_raw_ap_register(&self.ap, Self::EDSCR)
+            .map(Edscr)
+    }
+
+    /// Runs `f`. If it fails, memory access mode is left before the error is returned.
+    fn or_leave<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<R, ArmError>,
+    ) -> Result<R, ArmError> {
+        let result = f(self);
+        if result.is_err()
+            && let Ok(mut edscr) = self.edscr()
+        {
+            edscr.set_ma(false);
+            let _ = self
+                .interface
+                .write_raw_ap_register(&self.ap, Self::EDSCR, edscr.into());
+        }
+        result
+    }
+
+    /// Enters memory access mode and performs `transfers` in one batch, then waits for the core
+    /// to complete the last of them.
+    ///
+    /// `values` receives the words read by `transfers`, followed by one more word. Returns
+    /// EDSCR, which still has MA set.
+    fn transfer(
+        &mut self,
+        transfers: impl Iterator<Item = (u64, Option<u32>)>,
+        values: &mut [u32],
+    ) -> Result<Edscr, ArmError> {
+        let mut edscr = self.edscr()?;
+        edscr.set_ma(true);
+
+        let mut accesses = vec![(Self::EDSCR, Some(edscr.into()))];
+        accesses.extend(transfers);
+        accesses.push((Self::EDSCR, None));
+        self.interface
+            .access_raw_ap_registers(&self.ap, &accesses, values)?;
+
+        // The error flags are valid once the last instruction has completed.
+        let mut edscr = Edscr(values[values.len() - 1]);
+        let start = Instant::now();
+        while !edscr.ite() {
+            if start.elapsed() > OPERATION_TIMEOUT {
+                return Err(ArmError::Timeout);
+            }
+            edscr = self.edscr()?;
+        }
+        Ok(edscr)
+    }
+
+    /// Writes `data` to DBGDTRRX one word at a time in memory access mode, and returns EDSCR
+    /// as read after the last word.
+    fn write_in_memory_access_mode(&mut self, data: &[u8]) -> Result<Edscr, ArmError> {
+        self.or_leave(|banked| {
+            let (words, _) = data.as_chunks::<4>();
+            let writes = words
+                .iter()
+                .map(|word| (Self::DTRRX, Some(u32::from_le_bytes(*word))));
+            let mut edscr = banked.transfer(writes, &mut [0])?;
+
+            edscr.set_ma(false);
+            banked
+                .interface
+                .write_raw_ap_register(&banked.ap, Self::EDSCR, edscr.into())?;
+            Ok(edscr)
+        })
+    }
+
+    /// Fills `data` from DBGDTRTX one word at a time in memory access mode, and returns EDSCR
+    /// as read after the last word. DBGDTRTX must hold the address of the first word.
+    fn read_in_memory_access_mode(&mut self, data: &mut [u8]) -> Result<Edscr, ArmError> {
+        self.or_leave(|banked| {
+            let (words, _) = data.as_chunks_mut::<4>();
+            let count = words.len();
+
+            // Each read returns the content of DBGDTRTX and loads the next word, so the first
+            // read returns the address. The last word is read outside memory access mode, where
+            // a read does not load another word.
+            let mut values = vec![0; count + 1];
+            let reads = std::iter::repeat_n((Self::DTRTX, None), count);
+            let mut edscr = banked.transfer(reads, &mut values)?;
+
+            edscr.set_ma(false);
+            let leave = [
+                (Self::EDSCR, Some(edscr.into())),
+                (Self::DTRTX, None),
+                (Self::EDSCR, None),
+            ];
+            let mut tail = [0; 2];
+            banked
+                .interface
+                .access_raw_ap_registers(&banked.ap, &leave, &mut tail)?;
+            values[count] = tail[0];
+
+            for (word, value) in words.iter_mut().zip(&values[1..]) {
+                *word = value.to_le_bytes();
+            }
+            Ok(Edscr(tail[1]))
+        })
+    }
+}
 
 /// Errors for the ARMv8-A state machine
 #[derive(thiserror::Error, Debug)]
@@ -40,6 +165,14 @@ pub enum Armv8aError {
     /// Data Abort occurred
     #[error("A data abort occurred")]
     DataAbort,
+
+    /// A word was written to DBGDTRRX before the core had read the previous one
+    #[error("DBGDTRRX overrun: the core did not read a word before the next one was written")]
+    DccOverrun,
+
+    /// DBGDTRTX was read before the core had written the next word
+    #[error("DBGDTRTX underrun: a word was read before the core had written it")]
+    DccUnderrun,
 }
 
 /// When in 32-bit mode the two words have to be placed in swapped
@@ -51,7 +184,7 @@ fn prep_instr_for_itr_32(instruction: u32) -> u32 {
 pub struct Armv8a<'probe> {
     memory: Box<dyn ArmMemoryInterface + 'probe>,
 
-    state: &'probe mut CortexAState,
+    state: &'probe mut CortexARState,
 
     base_address: u64,
 
@@ -65,7 +198,7 @@ pub struct Armv8a<'probe> {
 impl<'probe> Armv8a<'probe> {
     pub(crate) fn new(
         mut memory: Box<dyn ArmMemoryInterface + 'probe>,
-        state: &'probe mut CortexAState,
+        state: &'probe mut CortexARState,
         base_address: u64,
         cti_address: u64,
         sequence: Arc<dyn ArmDebugSequence>,
@@ -131,7 +264,11 @@ impl<'probe> Armv8a<'probe> {
         let address = Edscr::get_mmio_address_from_base(self.base_address)?;
         let mut edscr = Edscr(self.memory.read_word_32(address)?);
 
+        let start = Instant::now();
         while !edscr.ite() {
+            if start.elapsed() > OPERATION_TIMEOUT {
+                return Err(Error::Arm(ArmError::Timeout));
+            }
             edscr = Edscr(self.memory.read_word_32(address)?);
         }
 
@@ -155,7 +292,11 @@ impl<'probe> Armv8a<'probe> {
         let mut edscr = self.execute_instruction(instruction)?;
 
         // Wait for TXfull
+        let start = Instant::now();
         while !edscr.txfull() {
+            if start.elapsed() > OPERATION_TIMEOUT {
+                return Err(Error::Timeout);
+            }
             let address = Edscr::get_mmio_address_from_base(self.base_address)?;
             edscr = Edscr(self.memory.read_word_32(address)?);
         }
@@ -173,7 +314,11 @@ impl<'probe> Armv8a<'probe> {
         let mut edscr = self.execute_instruction(instruction)?;
 
         // Wait for TXfull
+        let start = Instant::now();
         while !edscr.txfull() {
+            if start.elapsed() > OPERATION_TIMEOUT {
+                return Err(Error::Timeout);
+            }
             let address = Edscr::get_mmio_address_from_base(self.base_address)?;
             edscr = Edscr(self.memory.read_word_32(address)?);
         }
@@ -201,7 +346,11 @@ impl<'probe> Armv8a<'probe> {
         let address = Edscr::get_mmio_address_from_base(self.base_address)?;
         let mut edscr = Edscr(self.memory.read_word_32(address)?);
 
+        let start = Instant::now();
         while !edscr.rxfull() {
+            if start.elapsed() > OPERATION_TIMEOUT {
+                return Err(Error::Timeout);
+            }
             edscr = Edscr(self.memory.read_word_32(address)?);
         }
 
@@ -230,7 +379,11 @@ impl<'probe> Armv8a<'probe> {
         let address = Edscr::get_mmio_address_from_base(self.base_address)?;
         let mut edscr = Edscr(self.memory.read_word_32(address)?);
 
+        let start = Instant::now();
         while !edscr.rxfull() {
+            if start.elapsed() > OPERATION_TIMEOUT {
+                return Err(Error::Timeout);
+            }
             edscr = Edscr(self.memory.read_word_32(address)?);
         }
 
@@ -252,47 +405,53 @@ impl<'probe> Armv8a<'probe> {
     }
 
     fn writeback_registers_aarch32(&mut self) -> Result<(), Error> {
-        // Update SP, PC, CPSR first since they clobber the GP registeres
+        // Update SP, PC, CPSR first since they clobber the GP registers
         let writeback_iter = (15u16..=16).chain(17u16..=48).chain(0u16..=14);
 
         for i in writeback_iter {
-            if let Some((val, writeback)) = self.state.register_cache[i as usize] {
-                if writeback {
-                    match i {
-                        0..=14 => {
-                            let instruction = build_mrc(14, 0, i, 0, 5, 0);
+            if let Some((val, writeback)) = self.state.register_cache[i as usize]
+                && writeback
+            {
+                match i {
+                    0..=14 => {
+                        let instruction = build_mrc(14, 0, i, 0, 5, 0);
 
-                            self.execute_instruction_with_input_32(instruction, val.try_into()?)?;
-                        }
-                        15 => {
-                            // Move val to r0
-                            let instruction = build_mrc(14, 0, 0, 0, 5, 0);
+                        self.execute_instruction_with_input_32(instruction, val.try_into()?)?;
+                    }
+                    15 => {
+                        // Move val to r0
+                        let instruction = build_mrc(14, 0, 0, 0, 5, 0);
 
-                            self.execute_instruction_with_input_32(instruction, val.try_into()?)?;
+                        self.execute_instruction_with_input_32(instruction, val.try_into()?)?;
 
-                            // Write to DLR
-                            let instruction = build_mrc(15, 3, 0, 4, 5, 1);
-                            self.execute_instruction(instruction)?;
-                        }
-                        17..=48 => {
-                            // Move value to r0, r1
-                            let value: u64 = val.try_into()?;
-                            let low_word = value as u32;
-                            let high_word = (value >> 32) as u32;
+                        // Arm A-profile Architecture Registers
+                        //   AArch32 Registers
+                        //     DLR, Debug Link Register
+                        //
+                        // In Debug state, holds the address to restart from.
+                        //
+                        // https://developer.arm.com/documentation/ddi0601/2025-03/AArch32-Registers/DLR--Debug-Link-Register
+                        let instruction = build_mcr(15, 3, 0, 4, 5, 1);
+                        self.execute_instruction(instruction)?;
+                    }
+                    17..=48 => {
+                        // Move value to r0, r1
+                        let value: u64 = val.try_into()?;
+                        let low_word = value as u32;
+                        let high_word = (value >> 32) as u32;
 
-                            let instruction = build_mrc(14, 0, 0, 0, 5, 0);
-                            self.execute_instruction_with_input_32(instruction, low_word)?;
+                        let instruction = build_mrc(14, 0, 0, 0, 5, 0);
+                        self.execute_instruction_with_input_32(instruction, low_word)?;
 
-                            let instruction = build_mrc(14, 0, 1, 0, 5, 0);
-                            self.execute_instruction_with_input_32(instruction, high_word)?;
+                        let instruction = build_mrc(14, 0, 1, 0, 5, 0);
+                        self.execute_instruction_with_input_32(instruction, high_word)?;
 
-                            // VMOV
-                            let instruction = build_vmov(0, 0, 1, i - 17);
-                            self.execute_instruction(instruction)?;
-                        }
-                        _ => {
-                            panic!("Logic missing for writeback of register {i}");
-                        }
+                        // VMOV
+                        let instruction = build_vmov(0, 0, 1, i - 17);
+                        self.execute_instruction(instruction)?;
+                    }
+                    _ => {
+                        panic!("Logic missing for writeback of register {i}");
                     }
                 }
             }
@@ -302,52 +461,52 @@ impl<'probe> Armv8a<'probe> {
     }
 
     fn writeback_registers_aarch64(&mut self) -> Result<(), Error> {
-        // Update SP, PC, CPSR, FP first since they clobber the GP registeres
+        // Update SP, PC, CPSR, FP first since they clobber the GP registers
         let writeback_iter = (31u16..=33).chain(34u16..=65).chain(0u16..=30);
 
         for i in writeback_iter {
-            if let Some((val, writeback)) = self.state.register_cache[i as usize] {
-                if writeback {
-                    match i {
-                        0..=30 => {
-                            self.set_reg_value(i, val.try_into()?)?;
-                        }
-                        31 => {
-                            // Move val to r0
-                            self.set_reg_value(0, val.try_into()?)?;
+            if let Some((val, writeback)) = self.state.register_cache[i as usize]
+                && writeback
+            {
+                match i {
+                    0..=30 => {
+                        self.set_reg_value(i, val.try_into()?)?;
+                    }
+                    31 => {
+                        // Move val to r0
+                        self.set_reg_value(0, val.try_into()?)?;
 
-                            // MSR SP_EL0, X0
-                            let instruction = aarch64::build_msr(3, 0, 4, 1, 0, 0);
-                            self.execute_instruction(instruction)?;
-                        }
-                        32 => {
-                            // Move val to r0
-                            self.set_reg_value(0, val.try_into()?)?;
+                        // MSR SP_EL0, X0
+                        let instruction = aarch64::build_msr(3, 0, 4, 1, 0, 0);
+                        self.execute_instruction(instruction)?;
+                    }
+                    32 => {
+                        // Move val to r0
+                        self.set_reg_value(0, val.try_into()?)?;
 
-                            // MSR DLR_EL0, X0
-                            let instruction = aarch64::build_msr(3, 3, 4, 5, 1, 0);
-                            self.execute_instruction(instruction)?;
-                        }
-                        34..=65 => {
-                            let val: u128 = val.try_into()?;
+                        // MSR DLR_EL0, X0
+                        let instruction = aarch64::build_msr(3, 3, 4, 5, 1, 0);
+                        self.execute_instruction(instruction)?;
+                    }
+                    34..=65 => {
+                        let val: u128 = val.try_into()?;
 
-                            // Move lower word to r0
-                            self.set_reg_value(0, val as u64)?;
+                        // Move lower word to r0
+                        self.set_reg_value(0, val as u64)?;
 
-                            // INS v<x>.d[0], x0
-                            let instruction = aarch64::build_ins_gp_to_fp(i - 34, 0, 0);
-                            self.execute_instruction(instruction)?;
+                        // INS v<x>.d[0], x0
+                        let instruction = aarch64::build_ins_gp_to_fp(i - 34, 0, 0);
+                        self.execute_instruction(instruction)?;
 
-                            // Move upper word to r0
-                            self.set_reg_value(0, (val >> 64) as u64)?;
+                        // Move upper word to r0
+                        self.set_reg_value(0, (val >> 64) as u64)?;
 
-                            // INS v<x>.d[0], x0
-                            let instruction = aarch64::build_ins_gp_to_fp(i - 34, 0, 1);
-                            self.execute_instruction(instruction)?;
-                        }
-                        _ => {
-                            panic!("Logic missing for writeback of register {i}");
-                        }
+                        // INS v<x>.d[0], x0
+                        let instruction = aarch64::build_ins_gp_to_fp(i - 34, 0, 1);
+                        self.execute_instruction(instruction)?;
+                    }
+                    _ => {
+                        panic!("Logic missing for writeback of register {i}");
                     }
                 }
             }
@@ -371,7 +530,10 @@ impl<'probe> Armv8a<'probe> {
 
     /// Save register if needed before it gets clobbered by instruction execution
     fn prepare_for_clobber(&mut self, reg: u16) -> Result<(), Error> {
-        if self.state.register_cache[reg as usize].is_none() {
+        if let Some(val) = &mut self.state.register_cache[reg as usize] {
+            // Mark reg as needing writeback
+            val.1 = true;
+        } else {
             // cache reg since we're going to clobber it
             let val = self.read_core_reg(RegisterId(reg))?;
 
@@ -404,12 +566,16 @@ impl<'probe> Armv8a<'probe> {
         let address = CtiIntack::get_mmio_address_from_base(self.cti_address)?;
         self.memory.write_word_32(address, ack.into())?;
 
+        let start = Instant::now();
         loop {
             let address = CtiTrigoutstatus::get_mmio_address_from_base(self.cti_address)?;
             let trig_status = CtiTrigoutstatus(self.memory.read_word_32(address)?);
 
             if trig_status.status(0) == 0 {
                 break;
+            }
+            if start.elapsed() > OPERATION_TIMEOUT {
+                return Err(Error::Timeout);
             }
         }
 
@@ -511,22 +677,8 @@ impl<'probe> Armv8a<'probe> {
                 // SP
                 self.prepare_for_clobber(0)?;
 
-                // MRS SP_EL0, X0
+                // MRS X0, SP_EL0
                 let instruction = aarch64::build_mrs(3, 0, 4, 1, 0, 0);
-                self.execute_instruction(instruction)?;
-
-                // Read from x0
-                let instruction = aarch64::build_msr(2, 3, 0, 4, 0, 0);
-                let pc = self.execute_instruction_with_result_64(instruction)?;
-
-                Ok(pc.into())
-            }
-            32 => {
-                // PC, must access via x0
-                self.prepare_for_clobber(0)?;
-
-                // MRS DLR_EL0, X0
-                let instruction = aarch64::build_mrs(3, 3, 4, 5, 1, 0);
                 self.execute_instruction(instruction)?;
 
                 // Read from x0
@@ -535,11 +687,25 @@ impl<'probe> Armv8a<'probe> {
 
                 Ok(sp.into())
             }
+            32 => {
+                // PC, must access via x0
+                self.prepare_for_clobber(0)?;
+
+                // MRS X0, DLR_EL0
+                let instruction = aarch64::build_mrs(3, 3, 4, 5, 1, 0);
+                self.execute_instruction(instruction)?;
+
+                // Read from x0
+                let instruction = aarch64::build_msr(2, 3, 0, 4, 0, 0);
+                let pc = self.execute_instruction_with_result_64(instruction)?;
+
+                Ok(pc.into())
+            }
             33 => {
                 // PSR
                 self.prepare_for_clobber(0)?;
 
-                // MRS DSPSR_EL0, X0
+                // MRS X0, DSPSR_EL0
                 let instruction = aarch64::build_mrs(3, 3, 4, 5, 0, 0);
                 self.execute_instruction(instruction)?;
 
@@ -575,7 +741,7 @@ impl<'probe> Armv8a<'probe> {
                 // FPSR
                 self.prepare_for_clobber(0)?;
 
-                // MRS FPSR, X0
+                // MRS X0, FPSR
                 let instruction = aarch64::build_mrs(3, 3, 4, 4, 1, 0);
                 self.execute_instruction(instruction)?;
 
@@ -589,15 +755,15 @@ impl<'probe> Armv8a<'probe> {
                 // FPCR
                 self.prepare_for_clobber(0)?;
 
-                // MRS FPCR, X0
+                // MRS X0, FPCR
                 let instruction = aarch64::build_mrs(3, 3, 4, 4, 0, 0);
                 self.execute_instruction(instruction)?;
 
                 // Read from x0
                 let instruction = aarch64::build_msr(2, 3, 0, 4, 0, 0);
-                let fpsr: u32 = self.execute_instruction_with_result_64(instruction)? as u32;
+                let fpcr: u32 = self.execute_instruction_with_result_64(instruction)? as u32;
 
-                Ok(fpsr.into())
+                Ok(fpcr.into())
             }
             _ => Err(Error::Arm(
                 Armv8aError::InvalidRegisterNumber(reg_num, 64).into(),
@@ -621,21 +787,6 @@ impl<'probe> Armv8a<'probe> {
         if !original_halt_status {
             self.run()?;
         }
-        result
-    }
-
-    fn with_memory_access_mode<F, R>(&mut self, f: F) -> Result<R, Error>
-    where
-        F: FnOnce(&mut Self) -> Result<R, Error>,
-    {
-        // enable memory access(MA) mode
-        self.set_memory_access_mode(true)?;
-
-        let result = f(self);
-
-        // disable memory access(MA) mode
-        self.set_memory_access_mode(false)?;
-
         result
     }
 
@@ -736,7 +887,7 @@ impl<'probe> Armv8a<'probe> {
             armv8a.prepare_for_clobber(0)?;
             armv8a.prepare_for_clobber(1)?;
 
-            // Load x0 with the address to write to
+            // Load r0 with the address to write to
             armv8a.set_reg_value(0, address.into())?;
             armv8a.set_reg_value(1, data.into())?;
 
@@ -748,34 +899,13 @@ impl<'probe> Armv8a<'probe> {
         })
     }
 
-    fn write_cpu_memory_aarch64_bytes(&mut self, address: u64, data: &[u8]) -> Result<(), Error> {
-        self.with_core_halted(|armv8a| {
-            // Save r0, r1
-            armv8a.prepare_for_clobber(0)?;
-            armv8a.prepare_for_clobber(1)?;
-
-            // Load x0 with the address to write to
-            armv8a.set_reg_value(0, address)?;
-
-            for d in data {
-                armv8a.set_reg_value(1, u64::from(*d))?;
-
-                // Write data to memory - STRB w1, [r0], #1
-                let instruction = aarch64::build_strb(1, 0, 4);
-
-                armv8a.execute_instruction(instruction)?;
-            }
-            Ok(())
-        })
-    }
-
     fn write_cpu_memory_aarch64_32(&mut self, address: u64, data: u32) -> Result<(), Error> {
         self.with_core_halted(|armv8a| {
             // Save x0, x1
             armv8a.prepare_for_clobber(0)?;
             armv8a.prepare_for_clobber(1)?;
 
-            // Load r0 with the address to write to
+            // Load x0 with the address to write to
             armv8a.set_reg_value(0, address)?;
             armv8a.set_reg_value(1, data.into())?;
 
@@ -793,7 +923,7 @@ impl<'probe> Armv8a<'probe> {
             armv8a.prepare_for_clobber(0)?;
             armv8a.prepare_for_clobber(1)?;
 
-            // Load r0 with the address to write to
+            // Load x0 with the address to write to
             armv8a.set_reg_value(0, address)?;
             armv8a.set_reg_value(1, data)?;
 
@@ -805,50 +935,54 @@ impl<'probe> Armv8a<'probe> {
         })
     }
 
-    fn set_memory_access_mode(&mut self, enable_ma_mode: bool) -> Result<(), Error> {
-        let address = Edscr::get_mmio_address_from_base(self.base_address)?;
-        let mut edscr: Edscr = Edscr(self.memory.read_word_32(address)?);
-        edscr.set_ma(enable_ma_mode);
-        self.memory.write_word_32(address, edscr.into())?;
+    /// Selects DBGDTRRX, EDSCR and DBGDTRTX with TAR, so that they are accessible through the
+    /// banked data registers.
+    fn banked_access(&mut self) -> Result<BankedAccess<'_>, Error> {
+        let address = Dbgdtrrx::get_mmio_address_from_base(self.base_address)?;
+        let ap = self.memory.fully_qualified_address();
+        let interface = self.memory.get_arm_debug_interface()?;
 
-        Ok(())
+        if address > u64::from(u32::MAX) {
+            interface.write_raw_ap_register(&ap, TAR2::ADDRESS, (address >> 32) as u32)?;
+        }
+        interface.write_raw_ap_register(&ap, TAR::ADDRESS, address as u32)?;
+
+        Ok(BankedAccess { interface, ap })
     }
 
-    fn write_cpu_memory_aarch64_fast(&mut self, address: u64, data: &[u8]) -> Result<(), Error> {
+    fn write_cpu_memory_fast(&mut self, address: u64, data: &[u8]) -> Result<(), Error> {
         self.with_core_halted(|armv8a| {
             let (prefix, aligned, suffix) = armv8a.aligned_to_32(address, data);
             let mut address = address;
 
             // write unaligned part
-            if !prefix.is_empty() {
-                armv8a.write_cpu_memory_aarch64_bytes(address, prefix)?;
-                address += u64::try_from(prefix.len()).unwrap();
+            for d in prefix {
+                armv8a.write_word_8(address, *d)?;
+                address += 1;
             }
 
             // write aligned part
-            armv8a.write_cpu_memory_aarch64_fast_inner(address, aligned)?;
+            armv8a.write_cpu_memory_fast_inner(address, aligned)?;
             address += u64::try_from(aligned.len()).unwrap();
 
             // write unaligned part
-            if !suffix.is_empty() {
-                armv8a.write_cpu_memory_aarch64_bytes(address, suffix)?;
+            for d in suffix {
+                armv8a.write_word_8(address, *d)?;
+                address += 1;
             }
+
             Ok(())
         })
     }
 
     /// Fast data download method
     /// ref. ARM DDI 0487D.a, K9-7312, Figure K9-1 Fast data download in AArch64 state
-    fn write_cpu_memory_aarch64_fast_inner(
-        &mut self,
-        address: u64,
-        data: &[u8],
-    ) -> Result<(), Error> {
-        // assume only call from write_cpu_memory_aarch64_fast
+    fn write_cpu_memory_fast_inner(&mut self, address: u64, data: &[u8]) -> Result<(), Error> {
+        // assume only call from write_cpu_memory_fast
         if data.is_empty() {
             return Ok(());
         }
-        if data.len() % 4 != 0 || address % 4 != 0 {
+        if !data.len().is_multiple_of(4) || !address.is_multiple_of(4) {
             return Err(MemoryNotAlignedError {
                 address,
                 alignment: 4,
@@ -856,46 +990,55 @@ impl<'probe> Armv8a<'probe> {
             .into());
         }
 
-        // Save x0
+        // ref. ARM DDI 0600B.a shared/debug/dccanditr/DBGDTRRX_EL0 pseudocode
+        // x0/r0 will be used for the address, and x1/r1 is clobbered.
         self.prepare_for_clobber(0)?;
+        self.prepare_for_clobber(1)?;
 
-        // Load r0 with the address to write to
+        // Load x0/r0 with the address to write to.
         self.set_reg_value(0, address)?;
 
-        self.with_memory_access_mode(|armv8a| {
-            for d in data.chunks(4) {
-                let word = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
-                // memory write loop
-                let dbgdtr_rx_address = Dbgdtrrx::get_mmio_address_from_base(armv8a.base_address)?;
-                armv8a.memory.write_word_32(dbgdtr_rx_address, word)?;
-            }
-            Ok(())
-        })?;
-
-        // error check
-        let edscr_address = Edscr::get_mmio_address_from_base(self.base_address)?;
-        if Edscr(self.memory.read_word_32(edscr_address)?).err() {
-            // under-run or abort
-
-            // clear error flag
-            let edrcr_address = Edrcr::get_mmio_address_from_base(self.base_address)?;
-            let mut edrcr = Edrcr(0);
-            edrcr.set_cse(true);
-            self.memory.write_word_32(edrcr_address, edrcr.into())?;
-
-            return Err(Error::Arm(ArmError::Armv8a(Armv8aError::DataAbort)));
-        }
-
-        Ok(())
+        // With EDSCR.MA=1, any write to DBGDTRRX turns into:
+        // AArch64:
+        //  "MRS X1,DBGDTRRX_EL0"
+        //  "STR W1,[X0],#4"
+        // AArch32:
+        //  "MRS R1,DBGDTRRXint"
+        //  "STR R1,[R0],#4"
+        let edscr = self.banked_access()?.write_in_memory_access_mode(data)?;
+        self.check_memory_access_error(edscr)
     }
 
-    fn aligned_to_32_split_offset(&self, address: u64, data: &[u8]) -> (usize, usize) {
-        // rounding up
-        let word_aligned_address = (address + 3) & (!0x03u64);
-        let unaligned_prefix_size = usize::try_from(word_aligned_address - address).unwrap();
-        let unaligned_suffix_size =
-            usize::try_from((address + u64::try_from(data.len()).unwrap()) % 4).unwrap();
-        let word_aligned_size = data.len() - (unaligned_prefix_size + unaligned_suffix_size);
+    /// Checks `edscr` for an error from a transfer in memory access mode, and clears it.
+    fn check_memory_access_error(&mut self, edscr: Edscr) -> Result<(), Error> {
+        if !edscr.err() {
+            return Ok(());
+        }
+
+        // clear error flag
+        let edrcr_address = Edrcr::get_mmio_address_from_base(self.base_address)?;
+        let mut edrcr = Edrcr(0);
+        edrcr.set_cse(true);
+        self.memory.write_word_32(edrcr_address, edrcr.into())?;
+
+        let error = if edscr.rxo() {
+            Armv8aError::DccOverrun
+        } else if edscr.txu() {
+            Armv8aError::DccUnderrun
+        } else {
+            Armv8aError::DataAbort
+        };
+        Err(Error::Arm(ArmError::Armv8a(error)))
+    }
+
+    /// Splits an access of `len` bytes at `address` into the size of the unaligned prefix and
+    /// the size of the 32-bit aligned main section. The remaining bytes are the unaligned suffix.
+    ///
+    /// An access that does not reach the next word boundary is entirely prefix.
+    fn aligned_to_32_split_offset(address: u64, len: usize) -> (usize, usize) {
+        // bytes up to the next word boundary without exceeding 32-bits.
+        let unaligned_prefix_size = usize::from(address.wrapping_neg() as u8 % 4).min(len);
+        let word_aligned_size = (len - unaligned_prefix_size) & !0x03;
 
         (unaligned_prefix_size, word_aligned_size)
     }
@@ -907,7 +1050,7 @@ impl<'probe> Armv8a<'probe> {
     ) -> (&'a mut [u8], &'a mut [u8], &'a mut [u8]) {
         // take out 32-bit aligned part
         let (unaligned_prefix_size, word_aligned_size) =
-            self.aligned_to_32_split_offset(address, data);
+            Self::aligned_to_32_split_offset(address, data.len());
 
         // take out 32-bit aligned part
         let (prefix, rest) = data.split_at_mut(unaligned_prefix_size);
@@ -918,7 +1061,7 @@ impl<'probe> Armv8a<'probe> {
     fn aligned_to_32<'a>(&self, address: u64, data: &'a [u8]) -> (&'a [u8], &'a [u8], &'a [u8]) {
         // take out 32-bit aligned part
         let (unaligned_prefix_size, word_aligned_size) =
-            self.aligned_to_32_split_offset(address, data);
+            Self::aligned_to_32_split_offset(address, data.len());
 
         // take out 32-bit aligned part
         let (prefix, rest) = data.split_at(unaligned_prefix_size);
@@ -926,42 +1069,46 @@ impl<'probe> Armv8a<'probe> {
         (prefix, aligned, suffix)
     }
 
-    fn read_cpu_memory_aarch64_fast(&mut self, address: u64, data: &mut [u8]) -> Result<(), Error> {
+    fn read_cpu_memory_fast(&mut self, address: u64, data: &mut [u8]) -> Result<(), Error> {
         self.with_core_halted(|armv8a| {
             let (prefix, aligned, suffix) = armv8a.aligned_to_32_mut(address, data);
             let mut address = address;
 
             // read unaligned part
-            if !prefix.is_empty() {
-                armv8a.read_cpu_memory_aarch64_bytes(address, prefix)?;
-                address += u64::try_from(prefix.len()).unwrap();
-            }
+            armv8a.read_cpu_memory_bytes(address, prefix)?;
+            address += u64::try_from(prefix.len()).unwrap();
 
             // read aligned part
-            armv8a.read_cpu_memory_aarch64_fast_inner(address, aligned)?;
+            armv8a.read_cpu_memory_fast_inner(address, aligned)?;
             address += u64::try_from(aligned.len()).unwrap();
 
             // read unaligned part
-            if !suffix.is_empty() {
-                armv8a.read_cpu_memory_aarch64_bytes(address, suffix)?;
-            }
-
-            Ok(())
+            armv8a.read_cpu_memory_bytes(address, suffix)
         })
     }
 
-    /// Fast data download method
-    /// ref. ARM DDI 0487D.a, K9-7313, Figure K9-2 Fast data upload in AArch64 state
-    fn read_cpu_memory_aarch64_fast_inner(
-        &mut self,
-        address: u64,
-        data: &mut [u8],
-    ) -> Result<(), Error> {
-        // assume only call from read_cpu_memory_aarch64_fast
+    /// Reads the bytes before or after the word-aligned part of a block.
+    fn read_cpu_memory_bytes(&mut self, address: u64, data: &mut [u8]) -> Result<(), Error> {
         if data.is_empty() {
             return Ok(());
         }
-        if data.len() % 4 != 0 || address % 4 != 0 {
+        if self.state.is_64_bit {
+            return self.read_cpu_memory_aarch64_bytes(address, data);
+        }
+
+        for (offset, byte) in (0..).zip(data) {
+            *byte = self.read_word_8(address + offset)?;
+        }
+        Ok(())
+    }
+
+    /// Fast data upload method, for both AArch64 and AArch32 state
+    /// ref. ARM DDI 0487D.a, K9-7313, Figure K9-2 Fast data upload in AArch64 state
+    fn read_cpu_memory_fast_inner(&mut self, address: u64, data: &mut [u8]) -> Result<(), Error> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if !data.len().is_multiple_of(4) || !address.is_multiple_of(4) {
             return Err(MemoryNotAlignedError {
                 address,
                 alignment: 4,
@@ -969,54 +1116,39 @@ impl<'probe> Armv8a<'probe> {
             .into());
         }
 
-        // Save x0
+        // ref. ARM DDI 0600B.a shared/debug/dccanditr/DBGDTRRX_EL0 pseudocode
+        // x0/r0 will be used for the address, and x1/r1 is clobbered.
         self.prepare_for_clobber(0)?;
+        self.prepare_for_clobber(1)?;
 
         // Load x0 with the address to read from
         self.set_reg_value(0, address)?;
 
-        // set "MSR DBGDTR_EL0, X0" opcode to EDITR
-        let msr_instruction = aarch64::build_msr(2, 3, 0, 4, 0, 0);
+        // Copy the address to DBGDTRTX: "MSR DBGDTR_EL0, X0" in AArch64 state,
+        // "MCR p14, 0, R0, c0, c5, 0" in AArch32 state.
+        let prime_instruction = if self.state.is_64_bit {
+            aarch64::build_msr(2, 3, 0, 4, 0, 0)
+        } else {
+            prep_instr_for_itr_32(build_mcr(14, 0, 0, 0, 5, 0))
+        };
         let editr_address = Editr::get_mmio_address_from_base(self.base_address)?;
-        self.memory.write_word_32(editr_address, msr_instruction)?;
+        self.memory
+            .write_word_32(editr_address, prime_instruction)?;
 
         // wait for TXfull == 1
         let edscr_address = Edscr::get_mmio_address_from_base(self.base_address)?;
-        while !{ Edscr(self.memory.read_word_32(edscr_address)?) }.txfull() {}
-
-        let dbgdtr_tx_address = Dbgdtrtx::get_mmio_address_from_base(self.base_address)?;
-        let (data, last) = data.split_at_mut(data.len() - std::mem::size_of::<u32>());
-
-        self.with_memory_access_mode(|armv8a| {
-            // discard firtst 32bit
-            let _ = armv8a.memory.read_word_32(dbgdtr_tx_address)?;
-            for d in data.chunks_mut(4) {
-                // memory read loop
-                let tmp = armv8a.memory.read_word_32(dbgdtr_tx_address)?.to_le_bytes();
-                d.copy_from_slice(&tmp);
+        let start = Instant::now();
+        while !{
+            if start.elapsed() > OPERATION_TIMEOUT {
+                return Err(Error::Timeout);
             }
-
-            Ok(())
-        })?;
-
-        // read last 32bit
-        let l = self.memory.read_word_32(dbgdtr_tx_address)?.to_le_bytes();
-        last.copy_from_slice(&l);
-
-        // error check
-        let address = Edscr::get_mmio_address_from_base(self.base_address)?;
-        let edscr = Edscr(self.memory.read_word_32(address)?);
-        if edscr.err() {
-            // clear error flag
-            let edrcr_address = Edrcr::get_mmio_address_from_base(self.base_address)?;
-            let mut edrcr = Edrcr(0);
-            edrcr.set_cse(true);
-            self.memory.write_word_32(edrcr_address, edrcr.into())?;
-
-            Err(Error::Arm(ArmError::Armv8a(Armv8aError::DataAbort)))
-        } else {
-            Ok(())
+            Edscr(self.memory.read_word_32(edscr_address)?)
         }
+        .txfull()
+        {}
+
+        let edscr = self.banked_access()?.read_in_memory_access_mode(data)?;
+        self.check_memory_access_error(edscr)
     }
 
     fn set_core_status(&mut self, new_status: CoreStatus) {
@@ -1024,7 +1156,7 @@ impl<'probe> Armv8a<'probe> {
     }
 }
 
-impl<'probe> CoreInterface for Armv8a<'probe> {
+impl CoreInterface for Armv8a<'_> {
     fn wait_for_core_halted(&mut self, timeout: Duration) -> Result<(), Error> {
         // Wait until halted state is active again.
         let start = Instant::now();
@@ -1138,10 +1270,14 @@ impl<'probe> CoreInterface for Armv8a<'probe> {
         // Wait for ack
         let address = Edprsr::get_mmio_address_from_base(self.base_address)?;
 
+        let start = Instant::now();
         loop {
             let edprsr = Edprsr(self.memory.read_word_32(address)?);
             if edprsr.sdr() {
                 break;
+            }
+            if start.elapsed() > OPERATION_TIMEOUT {
+                return Err(Error::Timeout);
             }
         }
 
@@ -1167,6 +1303,10 @@ impl<'probe> CoreInterface for Armv8a<'probe> {
 
         // Reset our cached values
         self.reset_register_cache();
+
+        // Recompute / verify current state
+        self.set_core_status(CoreStatus::Running);
+        let _ = self.status()?;
 
         Ok(())
     }
@@ -1238,10 +1378,10 @@ impl<'probe> CoreInterface for Armv8a<'probe> {
         let reg_num = address.0;
 
         // check cache
-        if (reg_num as usize) < self.state.register_cache.len() {
-            if let Some(cached_result) = self.state.register_cache[reg_num as usize] {
-                return Ok(cached_result.0);
-            }
+        if (reg_num as usize) < self.state.register_cache.len()
+            && let Some(cached_result) = self.state.register_cache[reg_num as usize]
+        {
+            return Ok(cached_result.0);
         }
 
         let result = if self.state.is_64_bit {
@@ -1355,9 +1495,9 @@ impl<'probe> CoreInterface for Armv8a<'probe> {
 
     fn registers(&self) -> &'static CoreRegisters {
         if self.state.is_64_bit {
-            &AARCH64_CORE_REGSISTERS
+            &AARCH64_CORE_REGISTERS
         } else {
-            &AARCH32_WITH_FP_32_CORE_REGSISTERS
+            &AARCH32_WITH_FP_32_CORE_REGISTERS
         }
     }
 
@@ -1470,7 +1610,7 @@ impl<'probe> CoreInterface for Armv8a<'probe> {
     }
 }
 
-impl<'probe> MemoryInterface for Armv8a<'probe> {
+impl MemoryInterface for Armv8a<'_> {
     fn supports_native_64bit_access(&mut self) -> bool {
         self.state.is_64_bit
     }
@@ -1519,52 +1659,28 @@ impl<'probe> MemoryInterface for Armv8a<'probe> {
     }
 
     fn read_64(&mut self, address: u64, data: &mut [u64]) -> Result<(), Error> {
-        if self.state.is_64_bit {
-            let (_prefix, data, _suffix) = unsafe { data.align_to_mut::<u8>() };
-            self.read_cpu_memory_aarch64_fast(address, data)?;
-        } else {
-            for (i, word) in data.iter_mut().enumerate() {
-                *word = self.read_word_64(address + ((i as u64) * 8))?;
-            }
-        }
+        let (_prefix, data, _suffix) = unsafe { data.align_to_mut::<u8>() };
+        self.read_cpu_memory_fast(address, data)?;
 
         Ok(())
     }
 
     fn read_32(&mut self, address: u64, data: &mut [u32]) -> Result<(), Error> {
-        if self.state.is_64_bit {
-            let (_prefix, data, _suffix) = unsafe { data.align_to_mut::<u8>() };
-            self.read_cpu_memory_aarch64_fast(address, data)?;
-        } else {
-            for (i, word) in data.iter_mut().enumerate() {
-                *word = self.read_word_32(address + ((i as u64) * 4))?;
-            }
-        }
+        let (_prefix, data, _suffix) = unsafe { data.align_to_mut::<u8>() };
+        self.read_cpu_memory_fast(address, data)?;
 
         Ok(())
     }
 
     fn read_16(&mut self, address: u64, data: &mut [u16]) -> Result<(), Error> {
-        if self.state.is_64_bit {
-            let (_prefix, data, _suffix) = unsafe { data.align_to_mut::<u8>() };
-            self.read_cpu_memory_aarch64_fast(address, data)?;
-        } else {
-            for (i, word) in data.iter_mut().enumerate() {
-                *word = self.read_word_16(address + ((i as u64) * 2))?;
-            }
-        }
+        let (_prefix, data, _suffix) = unsafe { data.align_to_mut::<u8>() };
+        self.read_cpu_memory_fast(address, data)?;
 
         Ok(())
     }
 
     fn read_8(&mut self, address: u64, data: &mut [u8]) -> Result<(), Error> {
-        if self.state.is_64_bit {
-            self.read_cpu_memory_aarch64_fast(address, data)?;
-        } else {
-            for (i, byte) in data.iter_mut().enumerate() {
-                *byte = self.read_word_8(address + (i as u64))?;
-            }
-        }
+        self.read_cpu_memory_fast(address, data)?;
 
         Ok(())
     }
@@ -1618,53 +1734,29 @@ impl<'probe> MemoryInterface for Armv8a<'probe> {
     }
 
     fn write_64(&mut self, address: u64, data: &[u64]) -> Result<(), Error> {
-        if self.state.is_64_bit {
-            let (_prefix, data, _suffix) = unsafe { data.align_to::<u8>() };
-            self.write_cpu_memory_aarch64_fast(address, data)?;
-        } else {
-            for (i, word) in data.iter().enumerate() {
-                self.write_word_64(address + ((i as u64) * 8), *word)?;
-            }
-        }
+        // Note that the fast write path splits data into 32-bit words and does not guarantee 64-bit bus accesses.
+        let (_prefix, data, _suffix) = unsafe { data.align_to::<u8>() };
+        self.write_cpu_memory_fast(address, data)?;
 
         Ok(())
     }
 
     fn write_32(&mut self, address: u64, data: &[u32]) -> Result<(), Error> {
-        if self.state.is_64_bit {
-            let (_prefix, data, _suffix) = unsafe { data.align_to::<u8>() };
-            self.write_cpu_memory_aarch64_fast(address, data)?;
-        } else {
-            for (i, word) in data.iter().enumerate() {
-                self.write_word_32(address + ((i as u64) * 4), *word)?;
-            }
-        }
+        let (_prefix, data, _suffix) = unsafe { data.align_to::<u8>() };
+        self.write_cpu_memory_fast(address, data)?;
 
         Ok(())
     }
 
     fn write_16(&mut self, address: u64, data: &[u16]) -> Result<(), Error> {
-        if self.state.is_64_bit {
-            let (_prefix, data, _suffix) = unsafe { data.align_to::<u8>() };
-            self.write_cpu_memory_aarch64_fast(address, data)?;
-        } else {
-            for (i, word) in data.iter().enumerate() {
-                self.write_word_16(address + ((i as u64) * 2), *word)?;
-            }
-        }
+        let (_prefix, data, _suffix) = unsafe { data.align_to::<u8>() };
+        self.write_cpu_memory_fast(address, data)?;
 
         Ok(())
     }
 
     fn write_8(&mut self, address: u64, data: &[u8]) -> Result<(), Error> {
-        if self.state.is_64_bit {
-            self.write_cpu_memory_aarch64_fast(address, data)?;
-        } else {
-            for (i, byte) in data.iter().enumerate() {
-                tracing::info!("writing {:?} bytes", i);
-                self.write_word_8(address + (i as u64), *byte)?;
-            }
-        }
+        self.write_cpu_memory_fast(address, data)?;
 
         Ok(())
     }
@@ -1681,196 +1773,26 @@ impl<'probe> MemoryInterface for Armv8a<'probe> {
 
 #[cfg(test)]
 mod test {
-    use crate::{
-        architecture::arm::{
-            ap::MemoryAp, communication_interface::SwdSequence, sequences::DefaultArmSequence,
-        },
-        probe::DebugProbeError,
-    };
+    use crate::architecture::arm::sequences::DefaultArmSequence;
 
     use super::*;
+    use crate::architecture::arm::core::mock::{MockProbe, RecordingDap};
 
     const TEST_BASE_ADDRESS: u64 = 0x8000_1000;
     const TEST_CTI_ADDRESS: u64 = 0x8000_2000;
 
-    fn address_to_reg_num(address: u64) -> u32 {
-        ((address - TEST_BASE_ADDRESS) / 4) as u32
-    }
-
-    pub struct ExpectedMemoryOp {
-        read: bool,
-        address: u64,
-        value: u32,
-    }
-
-    pub struct MockProbe {
-        expected_ops: Vec<ExpectedMemoryOp>,
-        is_64_bit: bool,
-    }
-
-    impl MockProbe {
-        pub fn new(is_64_bit: bool) -> Self {
-            MockProbe {
-                expected_ops: vec![],
-                is_64_bit,
-            }
-        }
-
-        pub fn expected_read(&mut self, addr: u64, value: u32) {
-            self.expected_ops.push(ExpectedMemoryOp {
-                read: true,
-                address: addr,
-                value,
-            });
-        }
-
-        pub fn expected_write(&mut self, addr: u64, value: u32) {
-            self.expected_ops.push(ExpectedMemoryOp {
-                read: false,
-                address: addr,
-                value,
-            });
-        }
-    }
-    impl MemoryInterface<ArmError> for MockProbe {
-        fn read_8(&mut self, _address: u64, _data: &mut [u8]) -> Result<(), ArmError> {
-            todo!()
-        }
-
-        fn read_16(&mut self, _address: u64, _data: &mut [u16]) -> Result<(), ArmError> {
-            todo!()
-        }
-
-        fn read_32(&mut self, address: u64, data: &mut [u32]) -> Result<(), ArmError> {
-            if self.expected_ops.is_empty() {
-                panic!(
-                    "Received unexpected read_32 op: register {:#}",
-                    address_to_reg_num(address)
-                );
-            }
-
-            assert_eq!(data.len(), 1);
-
-            let expected_op = self.expected_ops.remove(0);
-
-            assert!(
-                expected_op.read,
-                "R/W mismatch for register: Expected {:#} Actual: {:#}",
-                address_to_reg_num(expected_op.address),
-                address_to_reg_num(address)
-            );
-            assert_eq!(
-                expected_op.address,
-                address,
-                "Read from unexpected register: Expected {:#} Actual: {:#}",
-                address_to_reg_num(expected_op.address),
-                address_to_reg_num(address)
-            );
-
-            data[0] = expected_op.value;
-
-            Ok(())
-        }
-
-        fn write_8(&mut self, _address: u64, _data: &[u8]) -> Result<(), ArmError> {
-            todo!()
-        }
-
-        fn write_16(&mut self, _address: u64, _data: &[u16]) -> Result<(), ArmError> {
-            todo!()
-        }
-
-        fn write_32(&mut self, address: u64, data: &[u32]) -> Result<(), ArmError> {
-            if self.expected_ops.is_empty() {
-                panic!(
-                    "Received unexpected write_32 op: register {:#}",
-                    address_to_reg_num(address)
-                );
-            }
-
-            assert_eq!(data.len(), 1);
-
-            let expected_op = self.expected_ops.remove(0);
-
-            assert!(!expected_op.read);
-            assert_eq!(
-                expected_op.address,
-                address,
-                "Write to unexpected register: Expected {:#} Actual: {:#}",
-                address_to_reg_num(expected_op.address),
-                address_to_reg_num(address)
-            );
-
-            assert_eq!(
-                expected_op.value, data[0],
-                "Write value mismatch Expected {:#X} Actual: {:#X}",
-                expected_op.value, data[0]
-            );
-
-            Ok(())
-        }
-
-        fn read_64(&mut self, _address: u64, _data: &mut [u64]) -> Result<(), ArmError> {
-            todo!()
-        }
-
-        fn write_64(&mut self, _address: u64, _data: &[u64]) -> Result<(), ArmError> {
-            todo!()
-        }
-
-        fn flush(&mut self) -> Result<(), ArmError> {
-            todo!()
-        }
-
-        fn supports_8bit_transfers(&self) -> Result<bool, ArmError> {
-            Ok(false)
-        }
-
-        fn supports_native_64bit_access(&mut self) -> bool {
-            false
-        }
-    }
-
-    impl ArmMemoryInterface for MockProbe {
-        fn update_core_status(&mut self, _: CoreStatus) {}
-
-        fn ap(&mut self) -> MemoryAp {
-            todo!()
-        }
-
-        fn get_arm_communication_interface(
-            &mut self,
-        ) -> Result<
-            &mut crate::architecture::arm::ArmCommunicationInterface<
-                crate::architecture::arm::communication_interface::Initialized,
-            >,
-            DebugProbeError,
-        > {
-            Err(DebugProbeError::NotImplemented {
-                function_name: "get_arm_communication_interface",
-            })
-        }
-    }
-
-    impl SwdSequence for MockProbe {
-        fn swj_sequence(&mut self, _bit_len: u8, _bits: u64) -> Result<(), DebugProbeError> {
-            todo!()
-        }
-
-        fn swj_pins(
-            &mut self,
-            _pin_out: u32,
-            _pin_select: u32,
-            _pin_wait: u32,
-        ) -> Result<u32, DebugProbeError> {
-            todo!()
-        }
-    }
-
     fn add_status_expectations(probe: &mut MockProbe, halted: bool) {
+        add_status_expectations_with_width(probe, halted, false);
+    }
+
+    fn add_64_bit_status_expectations(probe: &mut MockProbe, halted: bool) {
+        add_status_expectations_with_width(probe, halted, true);
+    }
+
+    fn add_status_expectations_with_width(probe: &mut MockProbe, halted: bool, is_64_bit: bool) {
         let mut edscr = Edscr(0);
         edscr.set_status(if halted { 0b010011 } else { 0b000010 });
-        if probe.is_64_bit {
+        if is_64_bit {
             edscr.set_rw(0b1111);
         }
         probe.expected_read(
@@ -2180,14 +2102,14 @@ mod test {
 
     #[test]
     fn armv8a_new() {
-        let mut probe = MockProbe::new(false);
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
 
         // Add expectations
         add_status_expectations(&mut probe, true);
 
         let mock_mem = Box::new(probe) as _;
 
-        let mut state = CortexAState::new();
+        let mut state = CortexARState::new();
 
         let core = Armv8a::new(
             mock_mem,
@@ -2203,8 +2125,8 @@ mod test {
 
     #[test]
     fn armv8a_core_halted() {
-        let mut probe = MockProbe::new(false);
-        let mut state = CortexAState::new();
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        let mut state = CortexARState::new();
 
         // Add expectations
         add_status_expectations(&mut probe, true);
@@ -2240,8 +2162,8 @@ mod test {
 
     #[test]
     fn armv8a_wait_for_core_halted() {
-        let mut probe = MockProbe::new(false);
-        let mut state = CortexAState::new();
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        let mut state = CortexARState::new();
 
         // Add expectations
         add_status_expectations(&mut probe, true);
@@ -2278,8 +2200,8 @@ mod test {
 
     #[test]
     fn armv8a_status_running() {
-        let mut probe = MockProbe::new(false);
-        let mut state = CortexAState::new();
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        let mut state = CortexARState::new();
 
         // Add expectations
         add_status_expectations(&mut probe, true);
@@ -2307,8 +2229,8 @@ mod test {
 
     #[test]
     fn armv8a_status_halted() {
-        let mut probe = MockProbe::new(false);
-        let mut state = CortexAState::new();
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        let mut state = CortexARState::new();
 
         // Add expectations
         add_status_expectations(&mut probe, true);
@@ -2341,8 +2263,8 @@ mod test {
     fn armv8a_read_core_reg_common() {
         const REG_VALUE: u32 = 0xABCD;
 
-        let mut probe = MockProbe::new(false);
-        let mut state = CortexAState::new();
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        let mut state = CortexARState::new();
 
         // Add expectations
         add_status_expectations(&mut probe, true);
@@ -2378,11 +2300,11 @@ mod test {
     fn armv8a_read_core_reg_common_64() {
         const REG_VALUE: u64 = 0xFFFF_EEEE_0000_ABCD;
 
-        let mut probe = MockProbe::new(true);
-        let mut state = CortexAState::new();
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        let mut state = CortexARState::new();
 
         // Add expectations
-        add_status_expectations(&mut probe, true);
+        add_64_bit_status_expectations(&mut probe, true);
 
         // Read register
         add_read_reg_64_expectations(&mut probe, 2, REG_VALUE);
@@ -2415,8 +2337,8 @@ mod test {
     fn armv8a_read_core_reg_pc() {
         const REG_VALUE: u32 = 0xABCD;
 
-        let mut probe = MockProbe::new(false);
-        let mut state = CortexAState::new();
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        let mut state = CortexARState::new();
 
         // Add expectations
         add_status_expectations(&mut probe, true);
@@ -2453,11 +2375,11 @@ mod test {
     fn armv8a_read_core_64_reg_pc() {
         const REG_VALUE: u64 = 0xFFFF_EEEE_0000_ABCD;
 
-        let mut probe = MockProbe::new(true);
-        let mut state = CortexAState::new();
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        let mut state = CortexARState::new();
 
         // Add expectations
-        add_status_expectations(&mut probe, true);
+        add_64_bit_status_expectations(&mut probe, true);
 
         // Read PC
         add_read_reg_64_expectations(&mut probe, 0, 0);
@@ -2491,8 +2413,8 @@ mod test {
     fn armv8a_read_core_reg_cpsr() {
         const REG_VALUE: u32 = 0xABCD;
 
-        let mut probe = MockProbe::new(false);
-        let mut state = CortexAState::new();
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        let mut state = CortexARState::new();
 
         // Add expectations
         add_status_expectations(&mut probe, true);
@@ -2529,11 +2451,11 @@ mod test {
     fn armv8a_read_core_64_reg_cpsr() {
         const REG_VALUE: u32 = 0xABCD;
 
-        let mut probe = MockProbe::new(true);
-        let mut state = CortexAState::new();
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        let mut state = CortexARState::new();
 
         // Add expectations
-        add_status_expectations(&mut probe, true);
+        add_64_bit_status_expectations(&mut probe, true);
 
         // Read CPSR
         add_read_reg_64_expectations(&mut probe, 0, 0);
@@ -2567,8 +2489,8 @@ mod test {
     fn armv8a_halt() {
         const REG_VALUE: u32 = 0xABCD;
 
-        let mut probe = MockProbe::new(false);
-        let mut state = CortexAState::new();
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        let mut state = CortexARState::new();
 
         // Add expectations
         add_status_expectations(&mut probe, false);
@@ -2607,8 +2529,8 @@ mod test {
 
     #[test]
     fn armv8a_run() {
-        let mut probe = MockProbe::new(false);
-        let mut state = CortexAState::new();
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        let mut state = CortexARState::new();
 
         // Add expectations
         add_status_expectations(&mut probe, true);
@@ -2638,8 +2560,8 @@ mod test {
     #[test]
     fn armv8a_available_breakpoint_units() {
         const BP_COUNT: u32 = 4;
-        let mut probe = MockProbe::new(false);
-        let mut state = CortexAState::new();
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        let mut state = CortexARState::new();
 
         // Add expectations
         add_status_expectations(&mut probe, true);
@@ -2666,8 +2588,8 @@ mod test {
         const BP_COUNT: u32 = 4;
         const BP1: u64 = 0x2345;
         const BP2: u64 = 0x8000_0000;
-        let mut probe = MockProbe::new(false);
-        let mut state = CortexAState::new();
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        let mut state = CortexARState::new();
 
         // Add expectations
         add_status_expectations(&mut probe, true);
@@ -2749,8 +2671,8 @@ mod test {
     #[test]
     fn armv8a_set_hw_breakpoint() {
         const BP_VALUE: u64 = 0x2345;
-        let mut probe = MockProbe::new(false);
-        let mut state = CortexAState::new();
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        let mut state = CortexARState::new();
 
         // Add expectations
         add_status_expectations(&mut probe, true);
@@ -2794,8 +2716,8 @@ mod test {
 
     #[test]
     fn armv8a_clear_hw_breakpoint() {
-        let mut probe = MockProbe::new(false);
-        let mut state = CortexAState::new();
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        let mut state = CortexARState::new();
 
         // Add expectations
         add_status_expectations(&mut probe, true);
@@ -2833,8 +2755,8 @@ mod test {
         const MEMORY_VALUE: u32 = 0xBA5EBA11;
         const MEMORY_ADDRESS: u64 = 0x12345678;
 
-        let mut probe = MockProbe::new(false);
-        let mut state = CortexAState::new();
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        let mut state = CortexARState::new();
 
         // Add expectations
         add_status_expectations(&mut probe, true);
@@ -2864,11 +2786,11 @@ mod test {
         const MEMORY_VALUE: u32 = 0xBA5EBA11;
         const MEMORY_ADDRESS: u64 = 0x12345678;
 
-        let mut probe = MockProbe::new(true);
-        let mut state = CortexAState::new();
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        let mut state = CortexARState::new();
 
         // Add expectations
-        add_status_expectations(&mut probe, true);
+        add_64_bit_status_expectations(&mut probe, true);
 
         // Read memory
         add_read_reg_64_expectations(&mut probe, 0, 0);
@@ -2896,8 +2818,8 @@ mod test {
         const MEMORY_ADDRESS: u64 = 0x12345679;
         const MEMORY_WORD_ADDRESS: u64 = 0x12345678;
 
-        let mut probe = MockProbe::new(false);
-        let mut state = CortexAState::new();
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        let mut state = CortexARState::new();
 
         // Add expectations
         add_status_expectations(&mut probe, true);
@@ -2927,11 +2849,11 @@ mod test {
         const MEMORY_ADDRESS: u64 = 0x12345679;
         const MEMORY_WORD_ADDRESS: u64 = 0x12345678;
 
-        let mut probe = MockProbe::new(true);
-        let mut state = CortexAState::new();
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        let mut state = CortexARState::new();
 
         // Add expectations
-        add_status_expectations(&mut probe, true);
+        add_64_bit_status_expectations(&mut probe, true);
 
         // Read memory
         add_read_reg_64_expectations(&mut probe, 0, 0);
@@ -2950,5 +2872,265 @@ mod test {
         .unwrap();
 
         assert_eq!(0xBA, armv8a.read_word_8(MEMORY_ADDRESS).unwrap());
+    }
+
+    /// Returns the (prefix, aligned, suffix) sizes for an access of `len` bytes at `address`.
+    fn split_sizes(address: u64, len: usize) -> (usize, usize, usize) {
+        let (prefix, aligned) = Armv8a::aligned_to_32_split_offset(address, len);
+        (prefix, aligned, len - prefix - aligned)
+    }
+
+    #[test]
+    fn armv8a_aligned_split_aligned() {
+        assert_eq!(split_sizes(0x1000, 4), (0, 4, 0));
+        assert_eq!(split_sizes(0x1000, 8), (0, 8, 0));
+        assert_eq!(split_sizes(0x1000, 6), (0, 4, 2));
+        assert_eq!(split_sizes(0x1000, 3), (0, 0, 3));
+    }
+
+    #[test]
+    fn armv8a_aligned_split_unaligned_within_one_word() {
+        assert_eq!(split_sizes(0x1001, 1), (1, 0, 0));
+        assert_eq!(split_sizes(0x1001, 2), (2, 0, 0));
+        assert_eq!(split_sizes(0x1001, 3), (3, 0, 0));
+        assert_eq!(split_sizes(0x1002, 1), (1, 0, 0));
+        assert_eq!(split_sizes(0x1002, 2), (2, 0, 0));
+        assert_eq!(split_sizes(0x1003, 1), (1, 0, 0));
+    }
+
+    #[test]
+    fn armv8a_aligned_split_unaligned_crossing_one_boundary() {
+        assert_eq!(split_sizes(0x1003, 2), (1, 0, 1));
+        assert_eq!(split_sizes(0x1001, 4), (3, 0, 1));
+        assert_eq!(split_sizes(0x1002, 5), (2, 0, 3));
+        assert_eq!(split_sizes(0x1002, 6), (2, 4, 0));
+    }
+
+    #[test]
+    fn armv8a_aligned_split_unaligned_several_words() {
+        assert_eq!(split_sizes(0x1001, 12), (3, 8, 1));
+        assert_eq!(split_sizes(0x1003, 10), (1, 8, 1));
+        assert_eq!(split_sizes(0x1002, 13), (2, 8, 3));
+    }
+
+    #[test]
+    fn armv8a_aligned_split_zero_length() {
+        for address in 0x1000..0x1004 {
+            assert_eq!(split_sizes(address, 0), (0, 0, 0));
+        }
+    }
+
+    #[test]
+    fn armv8a_aligned_split_end_of_address_space() {
+        assert_eq!(split_sizes(u64::MAX, 1), (1, 0, 0));
+        assert_eq!(split_sizes(u64::MAX - 3, 4), (0, 4, 0));
+    }
+
+    #[test]
+    fn armv8a_aligned_split_invariants() {
+        for address in 0x1000..0x1008u64 {
+            for len in 0..20 {
+                let (prefix, aligned, suffix) = split_sizes(address, len);
+                let to_boundary = usize::try_from(address.next_multiple_of(4) - address).unwrap();
+
+                assert_eq!(prefix, to_boundary.min(len), "{address:#x}+{len}");
+                assert_eq!(aligned % 4, 0, "{address:#x}+{len}");
+                assert!(suffix < 4, "{address:#x}+{len}");
+                if aligned + suffix > 0 {
+                    let rest = address + u64::try_from(prefix).unwrap();
+                    assert!(rest.is_multiple_of(4), "{address:#x}+{len}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn armv8a_read_8_aarch64_unaligned_within_word() {
+        const MEMORY_ADDRESS: u64 = 0x12345679;
+        const MEMORY_VALUE: [u8; 2] = [0xBA, 0x5E];
+
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        let mut state = CortexARState::new();
+
+        // Add expectations
+        add_64_bit_status_expectations(&mut probe, true);
+
+        // Read memory one byte at a time
+        add_read_reg_64_expectations(&mut probe, 0, 0);
+        add_read_reg_64_expectations(&mut probe, 1, 0);
+        add_set_x0_expectation(&mut probe, MEMORY_ADDRESS);
+
+        let mut edscr = Edscr(0);
+        edscr.set_ite(true);
+        edscr.set_txfull(true);
+
+        for value in MEMORY_VALUE {
+            probe.expected_write(
+                Editr::get_mmio_address_from_base(TEST_BASE_ADDRESS).unwrap(),
+                aarch64::build_ldrb(1, 0, 1),
+            );
+            probe.expected_read(
+                Edscr::get_mmio_address_from_base(TEST_BASE_ADDRESS).unwrap(),
+                edscr.into(),
+            );
+            probe.expected_write(
+                Editr::get_mmio_address_from_base(TEST_BASE_ADDRESS).unwrap(),
+                aarch64::build_msr(2, 3, 0, 5, 0, 1),
+            );
+            probe.expected_read(
+                Edscr::get_mmio_address_from_base(TEST_BASE_ADDRESS).unwrap(),
+                edscr.into(),
+            );
+            probe.expected_read(
+                Dbgdtrtx::get_mmio_address_from_base(TEST_BASE_ADDRESS).unwrap(),
+                value.into(),
+            );
+        }
+
+        let mock_mem = Box::new(probe) as _;
+
+        let mut armv8a = Armv8a::new(
+            mock_mem,
+            &mut state,
+            TEST_BASE_ADDRESS,
+            TEST_CTI_ADDRESS,
+            DefaultArmSequence::create(),
+        )
+        .unwrap();
+
+        let mut data = [0u8; 2];
+        armv8a.read_8(MEMORY_ADDRESS, &mut data).unwrap();
+        assert_eq!(data, MEMORY_VALUE);
+    }
+
+    #[test]
+    fn armv8a_reports_dcc_overrun_and_underrun() {
+        const ERR: u32 = 1 << 6;
+        const TXU: u32 = 1 << 26;
+        const RXO: u32 = 1 << 27;
+
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        let mut state = CortexARState::new();
+
+        add_status_expectations(&mut probe, true);
+
+        // Each error is cleared.
+        let mut edrcr = Edrcr(0);
+        edrcr.set_cse(true);
+        let edrcr_address = Edrcr::get_mmio_address_from_base(TEST_BASE_ADDRESS).unwrap();
+        probe.expected_write(edrcr_address, edrcr.into());
+        probe.expected_write(edrcr_address, edrcr.into());
+
+        let mock_mem = Box::new(probe) as _;
+
+        let mut armv8a = Armv8a::new(
+            mock_mem,
+            &mut state,
+            TEST_BASE_ADDRESS,
+            TEST_CTI_ADDRESS,
+            DefaultArmSequence::create(),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            armv8a.check_memory_access_error(Edscr(ERR | RXO)),
+            Err(Error::Arm(ArmError::Armv8a(Armv8aError::DccOverrun)))
+        ));
+        assert!(matches!(
+            armv8a.check_memory_access_error(Edscr(ERR | TXU)),
+            Err(Error::Arm(ArmError::Armv8a(Armv8aError::DccUnderrun)))
+        ));
+    }
+
+    fn banked(dap: &mut RecordingDap) -> BankedAccess<'_> {
+        BankedAccess {
+            interface: dap,
+            ap: FullyQualifiedApAddress::v1_with_default_dp(1),
+        }
+    }
+
+    /// EDSCR with the last instruction complete: outside memory access mode, and in it.
+    fn idle_and_ma() -> (u32, u32) {
+        let mut idle = Edscr(0);
+        idle.set_ite(true);
+        let mut ma = idle;
+        ma.set_ma(true);
+        (idle.into(), ma.into())
+    }
+
+    #[test]
+    fn a_memory_access_mode_write_sends_every_word_in_one_batch() {
+        let (idle, ma) = idle_and_ma();
+        // EDSCR before, and after the last word.
+        let mut dap = RecordingDap::new(&[idle, ma]);
+
+        let edscr = banked(&mut dap)
+            .write_in_memory_access_mode(&[1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0])
+            .unwrap();
+
+        assert_eq!(u32::from(edscr), idle);
+        assert_eq!(
+            dap.batches,
+            vec![
+                vec![(BD2::ADDRESS, None)],
+                vec![
+                    (BD2::ADDRESS, Some(ma)),
+                    (BD0::ADDRESS, Some(1)),
+                    (BD0::ADDRESS, Some(2)),
+                    (BD0::ADDRESS, Some(3)),
+                    (BD2::ADDRESS, None),
+                ],
+                vec![(BD2::ADDRESS, Some(idle))],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_memory_access_mode_read_collects_the_last_word_after_leaving() {
+        let (idle, ma) = idle_and_ma();
+        // EDSCR before; the address, two loaded words and EDSCR in memory access mode; the last
+        // word and EDSCR after leaving.
+        let mut dap = RecordingDap::new(&[idle, 0x2000_0000, 11, 22, ma, 33, idle]);
+        let mut data = [0; 12];
+
+        let edscr = banked(&mut dap)
+            .read_in_memory_access_mode(&mut data)
+            .unwrap();
+
+        assert_eq!(data, [11, 0, 0, 0, 22, 0, 0, 0, 33, 0, 0, 0]);
+        assert_eq!(u32::from(edscr), idle);
+        assert_eq!(
+            dap.batches,
+            vec![
+                vec![(BD2::ADDRESS, None)],
+                vec![
+                    (BD2::ADDRESS, Some(ma)),
+                    (BD3::ADDRESS, None),
+                    (BD3::ADDRESS, None),
+                    (BD3::ADDRESS, None),
+                    (BD2::ADDRESS, None),
+                ],
+                vec![
+                    (BD2::ADDRESS, Some(idle)),
+                    (BD3::ADDRESS, None),
+                    (BD2::ADDRESS, None),
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_transfer_leaves_memory_access_mode() {
+        let (idle, ma) = idle_and_ma();
+        // EDSCR before the transfer, and when memory access mode is left.
+        let mut dap = RecordingDap::new(&[idle, ma]);
+        dap.failing_batch = Some(1);
+
+        let error = banked(&mut dap)
+            .write_in_memory_access_mode(&[1, 0, 0, 0])
+            .unwrap_err();
+
+        assert!(matches!(error, ArmError::Probe(_)), "{error:?}");
+        assert_eq!(dap.batches.last(), Some(&vec![(BD2::ADDRESS, Some(idle))]));
     }
 }

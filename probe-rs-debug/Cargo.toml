@@ -1,0 +1,38 @@
+[package]
+name = "probe-rs-debug"
+version.workspace = true
+edition.workspace = true
+documentation.workspace = true
+homepage.workspace = true
+repository.workspace = true
+readme.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+description = "Debugging functionality built on top of the probe-rs crate"
+
+exclude = ["tests/debug-unwind-tests"]
+
+[dependencies]
+addr2line = "0.27"
+bitfield = "0.21.0"
+gimli = "0.34.0"
+itertools = "0.15.0"
+object = "0.41"
+parse_int = "0.9.0"
+probe-rs = { workspace = true }
+probe-rs-target.workspace = true
+serde = { version = "1.0.217", features = ["derive"] }
+thiserror.workspace = true
+tracing = "0.1.41"
+typed-path = "0.13.0"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+insta = { version = "1.41.1", features = ["yaml"] }
+pretty_assertions = "1.4.1"
+probe-rs = { workspace = true, features = ["test"] }
+termtree = "1.0.0"
+test-case = "3.3.1"

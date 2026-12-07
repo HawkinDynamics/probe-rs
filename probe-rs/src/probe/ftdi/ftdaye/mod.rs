@@ -4,14 +4,17 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
-use nusb::DeviceInfo;
+use nusb::{
+    DeviceInfo, Endpoint, MaybeFuture,
+    descriptors::TransferType,
+    transfer::{Bulk, ControlOut, ControlType, Direction, In, Out, Recipient},
+};
 
 use error::FtdiError;
-use nusb::transfer::{Control, ControlType, Direction, EndpointType, Recipient};
 use tracing::{debug, trace, warn};
 
-use crate::probe::usb_util::InterfaceExt;
 use crate::probe::DebugProbeError;
+use crate::probe::usb_util::{BulkReadExt, BulkWriteExt};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ChipType {
@@ -23,10 +26,17 @@ pub enum ChipType {
     FT4232H,
     FT232H,
     FT230X,
+    FT2233HP,
+    FT4233HP,
+    FT2232HP,
+    FT4232HP,
+    FT233HP,
+    FT232HP,
+    FT4232HA,
 }
 
 #[repr(C)]
-#[allow(unused)]
+#[expect(unused)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BitMode {
     Reset = 0,
@@ -41,7 +51,6 @@ pub enum BitMode {
 }
 
 #[repr(C)]
-#[allow(unused)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Interface {
     A = 1,
@@ -72,11 +81,21 @@ impl Interface {
     fn index(&self) -> u16 {
         *self as u16
     }
+
+    /// The number of the USB interface of the channel.
+    pub fn usb_interface(self) -> u8 {
+        self as u8 - 1
+    }
 }
 
 struct FtdiContext {
     /// USB device handle
     handle: nusb::Interface,
+
+    /// The bulk endpoints. The driver claims them one time. A transfer therefore does not have the
+    /// cost to open and to close an endpoint.
+    read_endpoint: Endpoint<Bulk, In>,
+    write_endpoint: Endpoint<Bulk, Out>,
 
     /// FTDI device interface
     interface: Interface,
@@ -86,29 +105,33 @@ struct FtdiContext {
 
     read_queue: VecDeque<u8>,
     read_buffer: Box<[u8]>,
-    max_packet_size: usize,
 
     bitbang: Option<BitMode>,
 }
 
 impl FtdiContext {
     fn sio_write(&mut self, request: u8, value: u16) -> Result<()> {
-        let result = self
-            .handle
-            .control_out_blocking(
-                Control {
+        self.sio_write_to(self.interface, request, value)
+    }
+
+    /// Sends a request for `interface`. The request does not need the claim of `interface`.
+    fn sio_write_to(&mut self, interface: Interface, request: u8, value: u16) -> Result<()> {
+        self.handle
+            .control_out(
+                ControlOut {
                     control_type: ControlType::Vendor,
                     recipient: Recipient::Device,
                     request,
                     value,
-                    index: self.interface.index(),
+                    index: interface.index(),
+                    data: &[],
                 },
-                &[],
                 self.usb_write_timeout,
             )
-            .map_err(std::io::Error::from)?;
+            .wait()
+            .map_err(|e| FtdiError::Usb(std::io::Error::from(e)))?;
 
-        tracing::debug!("Response to {:02X}/{:04X}: {:?}", request, value, result);
+        tracing::debug!("Control transfer {:02X}/{:04X} completed", request, value);
 
         Ok(())
     }
@@ -169,7 +192,7 @@ impl FtdiContext {
         let mut total = 0;
         while !data.is_empty() {
             // Move data out of the read queue
-            if !self.read_queue.is_empty() {
+            while !self.read_queue.is_empty() && !data.is_empty() {
                 let read = self.read_queue.read(data).unwrap();
                 tracing::debug!("Copied {} bytes from queue", read);
 
@@ -179,11 +202,9 @@ impl FtdiContext {
 
             // Read from USB
             if !data.is_empty() {
-                let read = self.handle.read_bulk(
-                    self.interface.read_ep(),
-                    &mut self.read_buffer,
-                    self.usb_read_timeout,
-                )?;
+                let read = self
+                    .read_endpoint
+                    .read_bulk(&mut self.read_buffer, self.usb_read_timeout)?;
 
                 tracing::debug!("Read {:02x?} bytes from USB", &self.read_buffer[..read]);
 
@@ -220,12 +241,11 @@ impl FtdiContext {
     }
 
     fn write_data(&mut self, data: &[u8]) -> io::Result<usize> {
-        let mut total = 0;
-        for chunk in data.chunks(self.max_packet_size) {
-            total +=
-                self.handle
-                    .write_bulk(self.interface.write_ep(), chunk, self.usb_write_timeout)?;
-        }
+        // Send all the data in one transfer. The host controller divides the transfer into packets
+        // and sends these packets one after the other.
+        let total = self
+            .write_endpoint
+            .write_bulk(data, self.usb_write_timeout)?;
 
         tracing::debug!("wrote {} bytes", total);
 
@@ -276,6 +296,10 @@ impl Builder {
 pub struct Device {
     context: FtdiContext,
     chip_type: Option<ChipType>,
+    vendor_id: u16,
+    product_id: u16,
+    product_string: Option<String>,
+    serial_number: Option<String>,
 }
 
 impl std::fmt::Debug for Device {
@@ -302,7 +326,8 @@ impl Device {
 
         let handle = usb_device
             .open()
-            .map_err(|e| open_error(e, "opening the USB device"))?;
+            .wait()
+            .map_err(|e| open_error(e.into(), "opening the USB device"))?;
 
         let configs: Vec<_> = handle.configurations().collect();
 
@@ -319,7 +344,8 @@ impl Device {
                 if configuration != conf.configuration_value() {
                     handle
                         .set_configuration(conf.configuration_value())
-                        .map_err(FtdiError::Usb)?;
+                        .wait()
+                        .map_err(|e| FtdiError::Usb(e.into()))?;
                 }
             }
         }
@@ -341,7 +367,7 @@ impl Device {
 
                 if endpoints
                     .iter()
-                    .any(|ep| ep.transfer_type() != EndpointType::Bulk)
+                    .any(|ep| ep.transfer_type() != TransferType::Bulk)
                 {
                     warn!(
                         "encountered non-bulk endpoints, skipping interface: {:#x?}",
@@ -405,6 +431,13 @@ impl Device {
             (0x800, _) => Some(ChipType::FT4232H),
             (0x900, _) => Some(ChipType::FT232H),
             (0x1000, _) => Some(ChipType::FT230X),
+            (0x2800, _) => Some(ChipType::FT2233HP),
+            (0x2900, _) => Some(ChipType::FT4233HP),
+            (0x3000, _) => Some(ChipType::FT2232HP),
+            (0x3100, _) => Some(ChipType::FT4232HP),
+            (0x3200, _) => Some(ChipType::FT233HP),
+            (0x3300, _) => Some(ChipType::FT232HP),
+            (0x3600, _) => Some(ChipType::FT4232HA),
 
             (version, _) => {
                 tracing::warn!("Unknown FTDI device version: {:X?}", version);
@@ -414,22 +447,35 @@ impl Device {
 
         let handle = handle
             .detach_and_claim_interface(intf)
-            .map_err(|e| open_error(e, "taking control over USB device"))?;
+            .wait()
+            .map_err(|e| open_error(e.into(), "taking control over USB device"))?;
 
         tracing::debug!("Opened FTDI device: {:?}", chip_type);
+
+        let read_endpoint = handle
+            .endpoint::<Bulk, In>(interface.read_ep())
+            .map_err(|e| open_error(io::Error::from(e), "claiming the IN endpoint"))?;
+        let write_endpoint = handle
+            .endpoint::<Bulk, Out>(interface.write_ep())
+            .map_err(|e| open_error(io::Error::from(e), "claiming the OUT endpoint"))?;
 
         Ok(Self {
             context: FtdiContext {
                 handle,
+                read_endpoint,
+                write_endpoint,
                 interface,
                 usb_read_timeout: Duration::from_secs(5),
                 usb_write_timeout: Duration::from_secs(5),
                 read_queue: VecDeque::new(),
                 read_buffer: vec![0; max_packet_size].into_boxed_slice(),
-                max_packet_size,
                 bitbang: None,
             },
             chip_type,
+            vendor_id: usb_device.vendor_id(),
+            product_id: usb_device.product_id(),
+            product_string: usb_device.product_string().map(|s| s.to_string()),
+            serial_number: usb_device.serial_number().map(|s| s.to_string()),
         })
     }
 
@@ -451,6 +497,38 @@ impl Device {
 
     pub fn chip_type(&self) -> Option<ChipType> {
         self.chip_type
+    }
+
+    pub fn vendor_id(&self) -> u16 {
+        self.vendor_id
+    }
+
+    pub fn product_id(&self) -> u16 {
+        self.product_id
+    }
+
+    pub fn product_string(&self) -> Option<&str> {
+        self.product_string.as_deref()
+    }
+
+    pub fn serial_number(&self) -> Option<&str> {
+        self.serial_number.as_deref()
+    }
+
+    /// The channel that this device uses.
+    pub fn interface(&self) -> Interface {
+        self.context.interface
+    }
+
+    /// Sets the DTR and RTS lines of the UART of `channel`.
+    pub fn set_modem_lines(&mut self, channel: Interface, dtr: bool, rts: bool) -> Result<()> {
+        const SIO_SET_MODEM_CTRL_REQUEST: u8 = 0x01;
+        // The high byte selects the lines to change, the low byte gives their state.
+        const SIO_SET_DTR_RTS_MASK: u16 = 0x0300;
+
+        let value = SIO_SET_DTR_RTS_MASK | u16::from(dtr) | (u16::from(rts) << 1);
+        self.context
+            .sio_write_to(channel, SIO_SET_MODEM_CTRL_REQUEST, value)
     }
 
     pub fn set_pins(&mut self, level: u16, direction: u16) -> Result<()> {

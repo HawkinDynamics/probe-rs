@@ -1,4 +1,7 @@
 name: OpenTitan
+manufacturer:
+  id: 0x6f
+  cc: 0xc
 variants:
 - name: earlgrey
   cores:

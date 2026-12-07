@@ -1,6 +1,6 @@
 use crate::memory::RegionMergeIterator as _;
 use crate::serialize::hex_jep106_option;
-use crate::{chip_detection::ChipDetectionMethod, CoreAccessOptions};
+use crate::{CoreAccessOptions, chip_detection::ChipDetectionMethod};
 use crate::{MemoryRange, MemoryRegion};
 
 use super::chip::Chip;
@@ -35,16 +35,20 @@ pub enum CoreType {
     Armv6m,
     /// ARMv7-A: Cortex A7, A9, A15
     Armv7a,
+    /// ARMv7-R: Cortex R4, R5, R7, R8
+    Armv7r,
     /// ARMv7-M: Cortex M3
     Armv7m,
     /// ARMv7e-M: Cortex M4, M7
     Armv7em,
-    /// ARMv7-A: Cortex A35, A55, A72
+    /// ARMv8-A: Cortex A35, A55, A72
     Armv8a,
     /// ARMv8-M: Cortex M23, M33
     Armv8m,
-    /// RISC-V
+    /// RISC-V (32-bit)
     Riscv,
+    /// RISC-V (64-bit)
+    Riscv64,
     /// Xtensa - TODO: may need to split into NX, LX6 and LX7
     Xtensa,
 }
@@ -59,7 +63,7 @@ impl CoreType {
     }
 
     fn is_riscv(&self) -> bool {
-        matches!(self, CoreType::Riscv)
+        matches!(self, CoreType::Riscv | CoreType::Riscv64)
     }
 
     fn is_xtensa(&self) -> bool {
@@ -71,11 +75,21 @@ impl CoreType {
             self,
             CoreType::Armv6m
                 | CoreType::Armv7a
+                | CoreType::Armv7r
                 | CoreType::Armv7em
                 | CoreType::Armv7m
                 | CoreType::Armv8a
                 | CoreType::Armv8m
         )
+    }
+
+    /// Returns the parent architecture family of this core type.
+    pub fn architecture(&self) -> Architecture {
+        match self {
+            CoreType::Riscv | CoreType::Riscv64 => Architecture::Riscv,
+            CoreType::Xtensa => Architecture::Xtensa,
+            _ => Architecture::Arm,
+        }
     }
 }
 
@@ -90,19 +104,9 @@ pub enum Architecture {
     Xtensa,
 }
 
-impl CoreType {
-    /// Returns the parent architecture family of this core type.
-    pub fn architecture(&self) -> Architecture {
-        match self {
-            CoreType::Riscv => Architecture::Riscv,
-            CoreType::Xtensa => Architecture::Xtensa,
-            _ => Architecture::Arm,
-        }
-    }
-}
-
 /// Instruction set used by a core
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SerializedInstructionSet")]
 pub enum InstructionSet {
     /// ARM Thumb 2 instruction set
     Thumb2,
@@ -110,12 +114,66 @@ pub enum InstructionSet {
     A32,
     /// ARM A64 (aarch64) instruction set
     A64,
-    /// RISC-V 32-bit uncompressed instruction sets (RV32) - covers all ISA variants that use 32-bit instructions.
-    RV32,
-    /// RISC-V 32-bit compressed instruction sets (RV32C) - covers all ISA variants that allow compressed 16-bit instructions.
-    RV32C,
+    /// RISC-V instruction set
+    Riscv {
+        /// The register width.
+        xlen: Xlen,
+        /// The C extension: compressed 16-bit instructions.
+        c: bool,
+        /// The F extension: single-precision floating point. Also set for the D and Q extensions,
+        /// which depend on F.
+        f: bool,
+        /// The E base: only the registers x0-x15.
+        e: bool,
+    },
     /// Xtensa instruction set
     Xtensa,
+}
+
+/// The deserialized form of [`InstructionSet`]. It also accepts the RISC-V variants of earlier
+/// versions, so that earlier core dumps load.
+#[derive(Deserialize)]
+enum SerializedInstructionSet {
+    Thumb2,
+    A32,
+    A64,
+    Riscv {
+        xlen: Xlen,
+        c: bool,
+        #[serde(default)]
+        f: bool,
+        #[serde(default)]
+        e: bool,
+    },
+    Xtensa,
+    RV32,
+    RV32C,
+    RV64,
+    RV64C,
+}
+
+impl From<SerializedInstructionSet> for InstructionSet {
+    fn from(value: SerializedInstructionSet) -> Self {
+        let riscv = |xlen, c| InstructionSet::Riscv {
+            xlen,
+            c,
+            f: false,
+            e: false,
+        };
+        match value {
+            SerializedInstructionSet::Thumb2 => InstructionSet::Thumb2,
+            SerializedInstructionSet::A32 => InstructionSet::A32,
+            SerializedInstructionSet::A64 => InstructionSet::A64,
+            SerializedInstructionSet::Riscv { xlen, c, f, e } => {
+                InstructionSet::Riscv { xlen, c, f, e }
+            }
+            SerializedInstructionSet::Xtensa => InstructionSet::Xtensa,
+            SerializedInstructionSet::RV32 => riscv(Xlen::X32, false),
+            SerializedInstructionSet::RV32C => riscv(Xlen::X32, true),
+            SerializedInstructionSet::RV64 => riscv(Xlen::X64, false),
+            SerializedInstructionSet::RV64C => riscv(Xlen::X64, true),
+        }
+    }
 }
 
 impl InstructionSet {
@@ -127,15 +185,19 @@ impl InstructionSet {
             "aarch64" => Some(InstructionSet::A64),
             "xtensa" => Some(InstructionSet::Xtensa),
             other => {
-                if let Some(features) = other.strip_prefix("riscv32") {
-                    if features.contains('c') {
-                        Some(InstructionSet::RV32C)
-                    } else {
-                        Some(InstructionSet::RV32)
-                    }
+                let (xlen, features) = if let Some(features) = other.strip_prefix("riscv32") {
+                    (Xlen::X32, features)
                 } else {
-                    None
-                }
+                    (Xlen::X64, other.strip_prefix("riscv64")?)
+                };
+                Some(InstructionSet::Riscv {
+                    xlen,
+                    c: features.contains('c'),
+                    // G is IMAFD.
+                    f: features.contains('f') || features.contains('g'),
+                    // The base ISA letter comes first, for example `riscv32emc`.
+                    e: features.starts_with('e'),
+                })
             }
         }
     }
@@ -149,8 +211,9 @@ impl InstructionSet {
             }
             InstructionSet::A32 => 4,
             InstructionSet::A64 => 4,
-            InstructionSet::RV32 => 4,
-            InstructionSet::RV32C => 2,
+            // The C extension allows 16-bit instructions
+            InstructionSet::Riscv { c: true, .. } => 2,
+            InstructionSet::Riscv { c: false, .. } => 4,
             InstructionSet::Xtensa => 2,
         }
     }
@@ -166,11 +229,40 @@ impl InstructionSet {
             return true;
         }
 
-        matches!(
-            (self, instr_set),
-            (InstructionSet::RV32C, InstructionSet::RV32)
-        )
+        match (*self, instr_set) {
+            (
+                InstructionSet::Riscv { xlen, c, f, e },
+                InstructionSet::Riscv {
+                    xlen: image_xlen,
+                    c: image_c,
+                    f: image_f,
+                    e: image_e,
+                },
+            ) => {
+                // RV32E code uses a subset of the RV32I registers, so RV32I cores also run it.
+                xlen == image_xlen && (c || !image_c) && (f || !image_f) && (!e || image_e)
+            }
+            _ => false,
+        }
     }
+}
+
+/// The register width of a RISC-V core
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Xlen {
+    /// 32-bit registers (RV32)
+    X32,
+    /// 64-bit registers (RV64)
+    X64,
+}
+
+/// The current endianness of a core
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Endian {
+    /// Little endian mode -- this is the most common mode
+    Little,
+    /// Big endian mode -- this is common on network hardware
+    Big,
 }
 
 /// This describes a chip family with all its variants.
@@ -219,9 +311,10 @@ impl ChipFamily {
     /// This method should be called right after the [`ChipFamily`] is created!
     pub fn validate(&self) -> Result<(), String> {
         self.reject_duplicate_target_names()?;
-        self.ensure_algorithms_exists()?;
+        self.ensure_algorithms_exist()?;
         self.ensure_at_least_one_core()?;
         self.reject_incorrect_core_access_options()?;
+        self.reject_ambiguous_memory_port_names()?;
         self.validate_memory_regions()?;
         self.validate_rtt_scan_regions()?;
 
@@ -248,7 +341,7 @@ impl ChipFamily {
     }
 
     /// Make sure the algorithms used on the variant actually exist on the family (this is basically a check for typos).
-    fn ensure_algorithms_exists(&self) -> Result<(), String> {
+    fn ensure_algorithms_exist(&self) -> Result<(), String> {
         for variant in &self.variants {
             for algorithm_name in variant.flash_algorithms.iter() {
                 if !self
@@ -257,8 +350,10 @@ impl ChipFamily {
                     .any(|algorithm| &algorithm.name == algorithm_name)
                 {
                     return Err(format!(
-                        "unknown flash algorithm `{}` for variant `{}`",
-                        algorithm_name, variant.name
+                        "The chip variant {chip_name} refers to a flash algorithm {algorithm_name}, \
+                        which is not defined in the {family_name} family.",
+                        chip_name = variant.name,
+                        family_name = self.name,
                     ));
                 }
             }
@@ -320,9 +415,19 @@ impl ChipFamily {
                             core.core_type, core.name
                         ));
                     }
+                    CoreAccessOptions::Xtensa(options) => {
+                        if !(2..=7).contains(&options.core_properties.debug_level) {
+                            return Err(format!(
+                                "Core {} has invalid debug_level {}, expected 2..=7",
+                                core.name, options.core_properties.debug_level
+                            ));
+                        }
+                    }
                     CoreAccessOptions::Arm(options) => {
-                        if matches!(core.core_type, CoreType::Armv7a | CoreType::Armv8a)
-                            && options.debug_base.is_none()
+                        if matches!(
+                            core.core_type,
+                            CoreType::Armv7a | CoreType::Armv7r | CoreType::Armv8a
+                        ) && options.debug_base.is_none()
                         {
                             return Err(format!("Core {} requires setting debug_base", core.name));
                         }
@@ -339,6 +444,27 @@ impl ChipFamily {
         Ok(())
     }
 
+    /// Memory regions name cores and memory ports in the same way, so a memory port must not
+    /// share its name with a core or another memory port.
+    fn reject_ambiguous_memory_port_names(&self) -> Result<(), String> {
+        for variant in &self.variants {
+            for (index, port) in variant.memory_ports.iter().enumerate() {
+                let is_core = variant.cores.iter().any(|core| core.name == port.name);
+                let is_duplicate = variant.memory_ports[..index]
+                    .iter()
+                    .any(|other| other.name == port.name);
+                if is_core || is_duplicate {
+                    return Err(format!(
+                        "Variant {}, memory port name {} is not unique among cores and memory ports",
+                        variant.name, port.name
+                    ));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Ensures that the memory is assigned to a core, and that all the cores exist
     fn validate_memory_regions(&self) -> Result<(), String> {
         for variant in &self.variants {
@@ -348,12 +474,28 @@ impl ChipFamily {
                 .map(|core| &core.name)
                 .collect::<Vec<_>>();
 
+            if variant.memory_map.is_empty() && self.source != TargetDescriptionSource::Generic {
+                return Err(format!(
+                    "Variant {} does not contain any memory regions",
+                    variant.name
+                ));
+            }
+
             for memory in &variant.memory_map {
                 for core in memory.cores() {
                     if !core_names.contains(&core) {
                         return Err(format!(
                             "Variant {}, memory region {:?} is assigned to a non-existent core {}",
                             variant.name, memory, core
+                        ));
+                    }
+                }
+
+                for port in memory.memory_ports() {
+                    if !variant.memory_ports.iter().any(|p| &p.name == port) {
+                        return Err(format!(
+                            "Variant {}, memory region {:?} is assigned to a non-existent memory port {}",
+                            variant.name, memory, port
                         ));
                     }
                 }
@@ -420,5 +562,152 @@ impl ChipFamily {
     pub fn get_algorithm(&self, name: impl AsRef<str>) -> Option<&RawFlashAlgorithm> {
         let name = name.as_ref();
         self.flash_algorithms.iter().find(|elem| elem.name == name)
+    }
+
+    /// Tries to find a [RawFlashAlgorithm] with a given name and returns it with the
+    /// core assignment fixed to the cores of the given chip.
+    pub fn get_algorithm_for_chip(
+        &self,
+        name: impl AsRef<str>,
+        chip: &Chip,
+    ) -> Option<RawFlashAlgorithm> {
+        self.get_algorithm(name).map(|algo| {
+            let mut algo_cores = if algo.cores.is_empty() {
+                chip.cores.iter().map(|core| core.name.clone()).collect()
+            } else {
+                algo.cores.clone()
+            };
+
+            // only keep cores in the algo that are also in the chip
+            algo_cores.retain(|algo_core| {
+                chip.cores
+                    .iter()
+                    .any(|chip_core| &chip_core.name == algo_core)
+            });
+
+            RawFlashAlgorithm {
+                cores: algo_cores,
+                ..algo.clone()
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn riscv_target_triples() {
+        let riscv = |xlen, c, f, e| Some(InstructionSet::Riscv { xlen, c, f, e });
+        let from = InstructionSet::from_target_triple;
+        assert_eq!(
+            from("riscv32imac-unknown-none-elf"),
+            riscv(Xlen::X32, true, false, false)
+        );
+        assert_eq!(
+            from("riscv32imafc-unknown-none-elf"),
+            riscv(Xlen::X32, true, true, false)
+        );
+        assert_eq!(
+            from("riscv32emc-unknown-none-elf"),
+            riscv(Xlen::X32, true, false, true)
+        );
+        assert_eq!(
+            from("riscv64gc-unknown-none-elf"),
+            riscv(Xlen::X64, true, true, false)
+        );
+    }
+
+    #[test]
+    fn riscv_f_compatibility() {
+        let riscv = |f| InstructionSet::Riscv {
+            xlen: Xlen::X32,
+            c: true,
+            f,
+            e: false,
+        };
+        assert!(riscv(true).is_compatible(riscv(false)));
+        assert!(!riscv(false).is_compatible(riscv(true)));
+    }
+
+    #[test]
+    fn riscv_e_compatibility() {
+        let riscv = |e| InstructionSet::Riscv {
+            xlen: Xlen::X32,
+            c: true,
+            f: false,
+            e,
+        };
+        assert!(riscv(false).is_compatible(riscv(true)));
+        assert!(!riscv(true).is_compatible(riscv(false)));
+    }
+
+    fn family_with_region_port(port: &str) -> ChipFamily {
+        family(&["ahb-ap"], port)
+    }
+
+    fn family(ports: &[&str], region_port: &str) -> ChipFamily {
+        let ports = ports
+            .iter()
+            .map(|port| {
+                format!("  - name: {port}\n    memory_port_options: !Arm\n      ap: !v1 0\n")
+            })
+            .collect::<String>();
+        let yaml = format!(
+            r#"
+name: Test Family
+variants:
+- name: TestChip
+  cores:
+  - name: core0
+    type: armv7a
+    core_access_options: !Arm
+      ap: !v1 1
+      debug_base: 0x80090000
+  memory_ports:
+{ports}  memory_map:
+  - !Ram
+    range:
+      start: 0x0
+      end: 0x1000
+    cores:
+    - core0
+    memory_ports:
+    - {region_port}
+"#
+        );
+        yaml_serde::from_str(&yaml).expect("test family YAML should parse")
+    }
+
+    #[test]
+    fn memory_region_with_known_port_is_valid() {
+        family_with_region_port("ahb-ap")
+            .validate()
+            .expect("region with existing memory port should be valid");
+    }
+
+    #[test]
+    fn memory_region_with_unknown_port_is_rejected() {
+        let error = family_with_region_port("does-not-exist")
+            .validate()
+            .expect_err("region with unknown memory port should be rejected");
+        assert!(error.contains("non-existent memory port does-not-exist"));
+    }
+
+    #[test]
+    fn memory_port_named_like_a_core_is_rejected() {
+        let error = family(&["core0"], "core0")
+            .validate()
+            .expect_err("memory port named like a core should be rejected");
+        assert!(error.contains("memory port name core0 is not unique"));
+    }
+
+    #[test]
+    fn duplicate_memory_port_names_are_rejected() {
+        let error = family(&["ahb-ap", "ahb-ap"], "ahb-ap")
+            .validate()
+            .expect_err("duplicate memory port names should be rejected");
+        assert!(error.contains("memory port name ahb-ap is not unique"));
     }
 }

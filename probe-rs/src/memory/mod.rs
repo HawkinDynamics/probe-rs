@@ -1,7 +1,5 @@
 use crate::error::Error;
 
-use scroll::Pread;
-
 /// {function_name} was called with data length that is not a multiple of {alignment}
 #[derive(Debug, thiserror::Error, docsplay::Display)]
 pub struct InvalidDataLengthError {
@@ -77,21 +75,21 @@ where
         Ok(word)
     }
 
-    /// Read a block of 64bit words at `address`.
+    /// Read a block of 64bit words at `address` in the target's endianness.
     ///
     /// The number of words read is `data.len()`.
     /// The address where the read should be performed at has to be a multiple of 8.
     /// Returns [`Error::MemoryNotAligned`] if this does not hold true.
     fn read_64(&mut self, address: u64, data: &mut [u64]) -> Result<(), ERR>;
 
-    /// Read a block of 32bit words at `address`.
+    /// Read a block of 32bit words at `address` in the target's endianness.
     ///
     /// The number of words read is `data.len()`.
     /// The address where the read should be performed at has to be a multiple of 4.
     /// Returns [`Error::MemoryNotAligned`] if this does not hold true.
     fn read_32(&mut self, address: u64, data: &mut [u32]) -> Result<(), ERR>;
 
-    /// Read a block of 16bit words at `address`.
+    /// Read a block of 16bit words at `address` in the target's endianness.
     ///
     /// The number of words read is `data.len()`.
     /// The address where the read should be performed at has to be a multiple of 2.
@@ -110,13 +108,14 @@ where
         // to bytes. Assumes target is little endian. May be overridden to
         // provide an implementation that avoids heap allocation and endian
         // conversions. Must be overridden for big endian targets.
-        if data.len() % 8 != 0 {
+        if !data.len().is_multiple_of(8) {
             return Err(InvalidDataLengthError::new("read_mem_64bit", 8).into());
         }
         let mut buffer = vec![0u64; data.len() / 8];
         self.read_64(address, &mut buffer)?;
-        for (bytes, value) in data.chunks_exact_mut(8).zip(buffer.iter()) {
-            bytes.copy_from_slice(&u64::to_le_bytes(*value));
+        let (chunks, _rem) = data.as_chunks_mut::<8>();
+        for (bytes, value) in chunks.iter_mut().zip(buffer.iter()) {
+            *bytes = u64::to_le_bytes(*value);
         }
         Ok(())
     }
@@ -130,13 +129,14 @@ where
         // to bytes. Assumes target is little endian. May be overridden to
         // provide an implementation that avoids heap allocation and endian
         // conversions. Must be overridden for big endian targets.
-        if data.len() % 4 != 0 {
+        if !data.len().is_multiple_of(4) {
             return Err(InvalidDataLengthError::new("read_mem_32bit", 4).into());
         }
         let mut buffer = vec![0u32; data.len() / 4];
         self.read_32(address, &mut buffer)?;
-        for (bytes, value) in data.chunks_exact_mut(4).zip(buffer.iter()) {
-            bytes.copy_from_slice(&u32::to_le_bytes(*value));
+        let (chunks, _rem) = data.as_chunks_mut::<4>();
+        for (bytes, value) in chunks.iter_mut().zip(buffer.iter()) {
+            *bytes = u32::to_le_bytes(*value);
         }
         Ok(())
     }
@@ -155,12 +155,12 @@ where
         if self.supports_native_64bit_access() {
             // Avoid heap allocation and copy if we don't need it.
             self.read_8(address, data)?;
-        } else if address % 4 == 0 && data.len() % 4 == 0 {
+        } else if address.is_multiple_of(4) && data.len().is_multiple_of(4) {
             // Avoid heap allocation and copy if we don't need it.
             self.read_mem_32bit(address, data)?;
         } else {
             let start_extra_count = (address % 4) as usize;
-            let mut buffer = vec![0u8; (start_extra_count + data.len() + 3) / 4 * 4];
+            let mut buffer = vec![0u8; (start_extra_count + data.len()).div_ceil(4) * 4];
             self.read_mem_32bit(address - start_extra_count as u64, &mut buffer)?;
             data.copy_from_slice(&buffer[start_extra_count..start_extra_count + data.len()]);
         }
@@ -196,21 +196,21 @@ where
         self.write_8(address, std::slice::from_ref(&data))
     }
 
-    /// Write a block of 64bit words at `address`.
+    /// Write a block of 64bit words at `address` in the target's endianness.
     ///
     /// The number of words written is `data.len()`.
     /// The address where the write should be performed at has to be a multiple of 8.
     /// Returns [`Error::MemoryNotAligned`] if this does not hold true.
     fn write_64(&mut self, address: u64, data: &[u64]) -> Result<(), ERR>;
 
-    /// Write a block of 32bit words at `address`.
+    /// Write a block of 32bit words at `address` in the target's endianness.
     ///
     /// The number of words written is `data.len()`.
     /// The address where the write should be performed at has to be a multiple of 4.
     /// Returns [`Error::MemoryNotAligned`] if this does not hold true.
     fn write_32(&mut self, address: u64, data: &[u32]) -> Result<(), ERR>;
 
-    /// Write a block of 16bit words at `address`.
+    /// Write a block of 16bit words at `address` in the target's endianness.
     ///
     /// The number of words written is `data.len()`.
     /// The address where the write should be performed at has to be a multiple of 2.
@@ -227,14 +227,13 @@ where
         // to bytes. Assumes target is little endian. May be overridden to
         // provide an implementation that avoids heap allocation and endian
         // conversions. Must be overridden for big endian targets.
-        if data.len() % 8 != 0 {
+        if !data.len().is_multiple_of(8) {
             return Err(InvalidDataLengthError::new("write_mem_64bit", 8).into());
         }
         let mut buffer = vec![0u64; data.len() / 8];
-        for (bytes, value) in data.chunks_exact(8).zip(buffer.iter_mut()) {
-            *value = bytes
-                .pread_with(0, scroll::LE)
-                .expect("an u64 - this is a bug, please report it");
+        let (chunks, _rem) = data.as_chunks::<8>();
+        for (bytes, value) in chunks.iter().zip(buffer.iter_mut()) {
+            *value = u64::from_le_bytes(*bytes);
         }
 
         self.write_64(address, &buffer)?;
@@ -248,14 +247,13 @@ where
         // to bytes. Assumes target is little endian. May be overridden to
         // provide an implementation that avoids heap allocation and endian
         // conversions. Must be overridden for big endian targets.
-        if data.len() % 4 != 0 {
+        if !data.len().is_multiple_of(4) {
             return Err(InvalidDataLengthError::new("write_mem_32bit", 4).into());
         }
         let mut buffer = vec![0u32; data.len() / 4];
-        for (bytes, value) in data.chunks_exact(4).zip(buffer.iter_mut()) {
-            *value = bytes
-                .pread_with(0, scroll::LE)
-                .expect("an u32 - this is a bug, please report it");
+        let (chunks, _rem) = data.as_chunks::<4>();
+        for (bytes, value) in chunks.iter().zip(buffer.iter_mut()) {
+            *value = u32::from_le_bytes(*bytes);
         }
 
         self.write_32(address, &buffer)?;
@@ -275,13 +273,12 @@ where
         let inbetween_count = len - start_extra_count - end_extra_count;
         assert!(start_extra_count < 4);
         assert!(end_extra_count < 4);
-        assert!(inbetween_count % 4 == 0);
+        assert!(inbetween_count.is_multiple_of(4));
 
-        // If we do not have 32 bit aligned access we first check that we can do 8 bit aligned access on this platform.
-        // If we cannot we throw an error.
-        // If we can we read the first n < 4 bytes up until the word aligned address that comes next.
-        if address % 4 != 0 || len % 4 != 0 {
-            // If we do not support 8 bit transfers we have to bail because we can only do 32 bit word aligned transers.
+        if start_extra_count != 0 || end_extra_count != 0 {
+            // If we do not support 8 bit transfers we have to bail
+            // because we have to do unaligned writes but can only do
+            // 32 bit word aligned transfers.
             if !self.supports_8bit_transfers()? {
                 return Err(MemoryNotAlignedError {
                     address,
@@ -289,7 +286,9 @@ where
                 }
                 .into());
             }
+        }
 
+        if start_extra_count != 0 {
             // We first do an 8 bit write of the first < 4 bytes up until the 4 byte aligned boundary.
             self.write_8(address, &data[..start_extra_count])?;
 
@@ -301,8 +300,9 @@ where
         if inbetween_count > 0 {
             // We do a 32 bit write of the remaining bytes that are 4 byte aligned.
             let mut buffer = vec![0u32; inbetween_count / 4];
-            for (bytes, value) in data.chunks_exact(4).zip(buffer.iter_mut()) {
-                *value = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let (chunks, _rem) = data.as_chunks::<4>();
+            for (bytes, value) in chunks.iter().zip(buffer.iter_mut()) {
+                *value = u32::from_le_bytes(*bytes);
             }
             self.write_32(address, &buffer)?;
 
@@ -328,6 +328,56 @@ where
     /// can be called.  Takes no arguments, but may return failure if a batched
     /// operation fails.
     fn flush(&mut self) -> Result<(), ERR>;
+
+    /// Execute a single memory operation.
+    ///
+    /// This function is used to execute a single memory operation, such as reading or writing data.
+    fn execute_single_memory_operation(
+        &mut self,
+        mut operation: Operation<'_>,
+    ) -> Result<(), crate::Error>
+    where
+        Error: From<ERR>,
+    {
+        let result = match operation.operation {
+            OperationKind::Read(ref mut data) => self.read(operation.address, data),
+            OperationKind::Read8(ref mut data) => self.read_8(operation.address, data),
+            OperationKind::Read16(ref mut data) => self.read_16(operation.address, data),
+            OperationKind::Read32(ref mut data) => self.read_32(operation.address, data),
+            OperationKind::Read64(ref mut data) => self.read_64(operation.address, data),
+            OperationKind::Write(data) => self.write(operation.address, data),
+            OperationKind::Write8(data) => self.write_8(operation.address, data),
+            OperationKind::Write16(data) => self.write_16(operation.address, data),
+            OperationKind::Write32(data) => self.write_32(operation.address, data),
+            OperationKind::Write64(data) => self.write_64(operation.address, data),
+            OperationKind::WriteWord8(data) => self.write_word_8(operation.address, data),
+            OperationKind::WriteWord16(data) => self.write_word_16(operation.address, data),
+            OperationKind::WriteWord32(data) => self.write_word_32(operation.address, data),
+            OperationKind::WriteWord64(data) => self.write_word_64(operation.address, data),
+        };
+        result.map_err(Error::from)
+    }
+
+    /// Execute a batch of operations.
+    ///
+    /// Operations are executed in the order they are provided.
+    /// If any operation fails, the remaining operations are not executed.
+    /// The result of each operation is stored in the `result` field of the `Operation` struct.
+    ///
+    /// This method should be implemented for architectures that don't support background memory access.
+    fn execute_memory_operations(&mut self, operations: &mut [Operation<'_>])
+    where
+        Error: From<ERR>,
+    {
+        for operation in operations {
+            let result = self.execute_single_memory_operation(operation.reborrow());
+            let success = result.is_ok();
+            operation.result = Some(result);
+            if !success {
+                break;
+            }
+        }
+    }
 }
 
 // Helper functions to validate address space constraints
@@ -336,7 +386,216 @@ where
 pub(crate) fn valid_32bit_address(address: u64) -> Result<u32, Error> {
     let address: u32 = address
         .try_into()
-        .map_err(|_| Error::Other(format!("Address {:#08x} out of range", address)))?;
+        .map_err(|_| Error::Other(format!("Address {address:#08x} out of range")))?;
 
     Ok(address)
+}
+
+/// Simplifies delegating MemoryInterface implementations, with additional error type conversion.
+pub trait CoreMemoryInterface {
+    type ErrorType: std::error::Error + From<InvalidDataLengthError> + From<MemoryNotAlignedError>;
+
+    /// Returns a reference to the underlying memory interface.
+    fn memory(&self) -> &dyn MemoryInterface<Self::ErrorType>;
+
+    /// Returns a mutable reference to the underlying memory interface.
+    fn memory_mut(&mut self) -> &mut dyn MemoryInterface<Self::ErrorType>;
+}
+
+impl<T> MemoryInterface<Error> for T
+where
+    T: CoreMemoryInterface,
+    Error: From<<T as CoreMemoryInterface>::ErrorType>,
+{
+    fn supports_native_64bit_access(&mut self) -> bool {
+        self.memory_mut().supports_native_64bit_access()
+    }
+
+    fn read_word_64(&mut self, address: u64) -> Result<u64, Error> {
+        self.memory_mut().read_word_64(address).map_err(Error::from)
+    }
+
+    fn read_word_32(&mut self, address: u64) -> Result<u32, Error> {
+        self.memory_mut().read_word_32(address).map_err(Error::from)
+    }
+
+    fn read_word_16(&mut self, address: u64) -> Result<u16, Error> {
+        self.memory_mut().read_word_16(address).map_err(Error::from)
+    }
+
+    fn read_word_8(&mut self, address: u64) -> Result<u8, Error> {
+        self.memory_mut().read_word_8(address).map_err(Error::from)
+    }
+
+    fn read_64(&mut self, address: u64, data: &mut [u64]) -> Result<(), Error> {
+        self.memory_mut()
+            .read_64(address, data)
+            .map_err(Error::from)
+    }
+
+    fn read_32(&mut self, address: u64, data: &mut [u32]) -> Result<(), Error> {
+        self.memory_mut()
+            .read_32(address, data)
+            .map_err(Error::from)
+    }
+
+    fn read_16(&mut self, address: u64, data: &mut [u16]) -> Result<(), Error> {
+        self.memory_mut()
+            .read_16(address, data)
+            .map_err(Error::from)
+    }
+
+    fn read_8(&mut self, address: u64, data: &mut [u8]) -> Result<(), Error> {
+        self.memory_mut().read_8(address, data).map_err(Error::from)
+    }
+
+    fn read(&mut self, address: u64, data: &mut [u8]) -> Result<(), Error> {
+        self.memory_mut().read(address, data).map_err(Error::from)
+    }
+
+    fn write_word_64(&mut self, address: u64, data: u64) -> Result<(), Error> {
+        self.memory_mut()
+            .write_word_64(address, data)
+            .map_err(Error::from)
+    }
+
+    fn write_word_32(&mut self, address: u64, data: u32) -> Result<(), Error> {
+        self.memory_mut()
+            .write_word_32(address, data)
+            .map_err(Error::from)
+    }
+
+    fn write_word_16(&mut self, address: u64, data: u16) -> Result<(), Error> {
+        self.memory_mut()
+            .write_word_16(address, data)
+            .map_err(Error::from)
+    }
+
+    fn write_word_8(&mut self, address: u64, data: u8) -> Result<(), Error> {
+        self.memory_mut()
+            .write_word_8(address, data)
+            .map_err(Error::from)
+    }
+
+    fn write_64(&mut self, address: u64, data: &[u64]) -> Result<(), Error> {
+        self.memory_mut()
+            .write_64(address, data)
+            .map_err(Error::from)
+    }
+
+    fn write_32(&mut self, address: u64, data: &[u32]) -> Result<(), Error> {
+        self.memory_mut()
+            .write_32(address, data)
+            .map_err(Error::from)
+    }
+
+    fn write_16(&mut self, address: u64, data: &[u16]) -> Result<(), Error> {
+        self.memory_mut()
+            .write_16(address, data)
+            .map_err(Error::from)
+    }
+
+    fn write_8(&mut self, address: u64, data: &[u8]) -> Result<(), Error> {
+        self.memory_mut()
+            .write_8(address, data)
+            .map_err(Error::from)
+    }
+
+    fn write(&mut self, address: u64, data: &[u8]) -> Result<(), Error> {
+        self.memory_mut().write(address, data).map_err(Error::from)
+    }
+
+    fn supports_8bit_transfers(&self) -> Result<bool, Error> {
+        self.memory().supports_8bit_transfers().map_err(Error::from)
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        self.memory_mut().flush().map_err(Error::from)
+    }
+
+    fn execute_memory_operations(&mut self, operations: &mut [Operation<'_>]) {
+        self.memory_mut().execute_memory_operations(operations)
+    }
+}
+
+/// The kind of memory operation that can be batched.
+#[derive(Debug)]
+pub enum OperationKind<'a> {
+    /// Read bytes into the slice.
+    Read(&'a mut [u8]),
+    /// Read 8-bit words into the slice.
+    Read8(&'a mut [u8]),
+    /// Read 16-bit words into the slice.
+    Read16(&'a mut [u16]),
+    /// Read 32-bit words into the slice.
+    Read32(&'a mut [u32]),
+    /// Read 64-bit words into the slice.
+    Read64(&'a mut [u64]),
+    /// Write these bytes.
+    Write(&'a [u8]),
+    /// Write these 8-bit words.
+    Write8(&'a [u8]),
+    /// Write these 16-bit words.
+    Write16(&'a [u16]),
+    /// Write these 32-bit words.
+    Write32(&'a [u32]),
+    /// Write these 64-bit words.
+    Write64(&'a [u64]),
+    /// Write one 8-bit word.
+    WriteWord8(u8),
+    /// Write one 16-bit word.
+    WriteWord16(u16),
+    /// Write one 32-bit word.
+    WriteWord32(u32),
+    /// Write one 64-bit word.
+    WriteWord64(u64),
+}
+
+/// A memory operation that can be batched.
+#[derive(Debug)]
+pub struct Operation<'a> {
+    /// The address of the operation.
+    pub address: u64,
+
+    /// The result of the operation.
+    ///
+    /// If the operation has not been executed yet, this will be `None`. Otherwise, it will contain the result of the operation.
+    pub result: Option<Result<(), Error>>,
+
+    /// The kind of operation.
+    pub operation: OperationKind<'a>,
+}
+
+impl<'a> Operation<'a> {
+    /// Create a new memory operation.
+    pub fn new(address: u64, operation: OperationKind<'a>) -> Self {
+        Operation {
+            address,
+            result: None,
+            operation,
+        }
+    }
+
+    pub(crate) fn reborrow(&mut self) -> Operation<'_> {
+        Operation {
+            address: self.address,
+            result: self.result.take(),
+            operation: match self.operation {
+                OperationKind::Read(ref mut data) => OperationKind::Read(data),
+                OperationKind::Read8(ref mut data) => OperationKind::Read8(data),
+                OperationKind::Read16(ref mut data) => OperationKind::Read16(data),
+                OperationKind::Read32(ref mut data) => OperationKind::Read32(data),
+                OperationKind::Read64(ref mut data) => OperationKind::Read64(data),
+                OperationKind::Write(data) => OperationKind::Write(data),
+                OperationKind::Write8(data) => OperationKind::Write8(data),
+                OperationKind::Write16(data) => OperationKind::Write16(data),
+                OperationKind::Write32(data) => OperationKind::Write32(data),
+                OperationKind::Write64(data) => OperationKind::Write64(data),
+                OperationKind::WriteWord8(data) => OperationKind::WriteWord8(data),
+                OperationKind::WriteWord16(data) => OperationKind::WriteWord16(data),
+                OperationKind::WriteWord32(data) => OperationKind::WriteWord32(data),
+                OperationKind::WriteWord64(data) => OperationKind::WriteWord64(data),
+            },
+        }
+    }
 }

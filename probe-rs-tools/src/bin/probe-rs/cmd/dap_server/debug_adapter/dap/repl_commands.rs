@@ -1,486 +1,287 @@
 use super::{
-    core_status::DapStatus,
-    dap_types::{
-        BreakpointEventBody, EvaluateArguments, InstructionBreakpoint, MemoryAddress, Response,
+    dap_types::EvaluateArguments, repl_commands_helpers::build_expanded_commands, repl_types::*,
+};
+use crate::cmd::dap_server::{
+    DebuggerError,
+    backend::rpc::RpcBackend,
+    debug_adapter::dap::{
+        adapter::DebugAdapter,
+        dap_types::{EvaluateResponseBody, TerminatedEventBody},
     },
-    repl_commands_helpers::*,
-    repl_types::*,
-    request_helpers::set_instruction_breakpoint,
+    server::core_data::CoreData,
 };
-use crate::cmd::dap_server::{server::core_data::CoreHandle, DebuggerError};
-use itertools::Itertools;
-use probe_rs::{
-    debug::{ObjectRef, VariableName},
-    CoreDump, CoreStatus, HaltReason,
-};
-use std::{fmt::Display, ops::Range, path::Path, str::FromStr, time::Duration};
+use crate::util::style::ReplCommandName;
+use linkme::distributed_slice;
+use std::fmt::Display;
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
 
-/// The handler is a function that takes a reference to the target core, and a reference to the response body.
-/// The response body is used to populate the response to the client.
-/// The handler returns a Result<[`Response`], [`DebuggerError`]>.
-///
-/// We use the [`Response`] type here, so that we can have a consistent interface for processing the result as follows:
-/// - The `command`, `success`, and `message` fields are the most commonly used fields for all the REPL commands.
-/// - The `body` field is used if we need to pass back other DAP body types, e.g. [`BreakpointEventBody`].
-/// - The remainder of the fields are unused/ignored.
-///
-/// The majority of the REPL command results will be populated into the response body.
+pub(crate) mod backtrace;
+pub(crate) mod breakpoint;
+pub(crate) mod cpu;
+pub(crate) mod embedded_test;
+pub(crate) mod info;
+pub(crate) mod inspect;
+pub(crate) mod registers;
+pub(crate) mod rtt;
+
+/// Returns a boxed future so handlers can `.await` backend round trips without
+/// a `block_on` bridge, while still being stored as a plain `fn` pointer in
+/// the static [`REPL_COMMANDS`] table — which is shared across all sessions,
+/// hence `&mut RpcBackend` rather than a generic `B`.
 //
 // TODO: Make this less confusing by having a different struct for this.
-pub(crate) type ReplHandler = fn(
-    target_core: &mut CoreHandle,
-    command_arguments: &str,
-    evaluate_arguments: &EvaluateArguments,
-) -> Result<Response, DebuggerError>;
+pub(crate) type ReplHandler = for<'a> fn(
+    backend: &'a mut RpcBackend,
+    core_data: &'a mut CoreData,
+    command_arguments: &'a str,
+    evaluate_arguments: &'a EvaluateArguments,
+    adapter: &'a mut DebugAdapter,
+) -> Pin<Box<dyn Future<Output = EvalResult> + 'a>>;
 
-pub(crate) struct ReplCommand<H: 'static> {
+/// Wrap an `async fn` with the [`ReplHandler`] argument list so it can be
+/// stored as a `fn` pointer in [`REPL_COMMANDS`].
+macro_rules! async_fn {
+    ($handler:ident) => {{
+        fn wrapper<'a>(
+            backend: &'a mut RpcBackend,
+            core_data: &'a mut CoreData,
+            command_arguments: &'a str,
+            evaluate_arguments: &'a EvaluateArguments,
+            adapter: &'a mut DebugAdapter,
+        ) -> ::std::pin::Pin<::std::boxed::Box<dyn ::std::future::Future<Output = EvalResult> + 'a>>
+        {
+            ::std::boxed::Box::pin($handler(
+                backend,
+                core_data,
+                command_arguments,
+                evaluate_arguments,
+                adapter,
+            ))
+        }
+        wrapper
+    }};
+}
+pub(crate) use async_fn;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReplCommand {
     /// The text that the user will type to invoke the command.
     /// - This is case sensitive.
     pub(crate) command: &'static str,
     pub(crate) help_text: &'static str,
-    pub(crate) sub_commands: Option<&'static [ReplCommand<H>]>,
-    pub(crate) args: Option<&'static [ReplCommandArgs]>,
-    pub(crate) handler: H,
+    pub(crate) sub_commands: &'static [ReplCommand],
+    pub(crate) args: &'static [ReplCommandArgs],
+    pub(crate) requires_target_halted: bool,
+    pub(crate) handler: ReplHandler,
 }
 
-impl<H> Display for ReplCommand<H> {
+impl ReplCommand {
+    /// Formats the command for the help output, with optional ANSI styling.
+    pub(crate) fn help(&self, colorize: bool) -> ReplCommandHelp<'_> {
+        ReplCommandHelp {
+            command: self,
+            colorize,
+        }
+    }
+}
+
+impl Display for ReplCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} ", self.command)?;
-        if self.sub_commands.is_some() {
-            write!(f, "<subcommand> ")?;
+        self.help(false).fmt(f)
+    }
+}
+
+/// A [`ReplCommand`] rendered for the help output.
+pub(crate) struct ReplCommandHelp<'a> {
+    command: &'a ReplCommand,
+    colorize: bool,
+}
+
+impl Display for ReplCommandHelp<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let command = self.command;
+        write!(
+            f,
+            "{}",
+            ReplCommandName::new(command.command).colorize(self.colorize)
+        )?;
+        if !command.sub_commands.is_empty() {
+            write!(f, " <subcommand>")?;
         }
-        if let Some(args) = self.args {
-            for arg in args {
-                write!(f, " {arg} ")?;
-            }
+        for arg in command.args {
+            write!(f, " {arg}")?;
         }
-        write!(f, ": {} ", self.help_text)?;
-        if let Some(sub_commands) = self.sub_commands {
+        write!(f, ": {}", command.help_text)?;
+        if !command.sub_commands.is_empty() {
             write!(f, "\n  Subcommands:")?;
-            for sub_command in sub_commands {
-                write!(f, "\n  - {sub_command}")?;
+            for sub_command in command.sub_commands {
+                write!(f, "\n  - {}", sub_command.help(self.colorize))?;
             }
         }
         Ok(())
     }
 }
 
-pub(crate) static REPL_COMMANDS: &[ReplCommand<ReplHandler>] = &[
-    ReplCommand {
-        command: "help",
-        help_text: "Information about available commands and how to use them.",
-        sub_commands: None,
-        args: None,
-        handler: |_, _, _| {
-            let mut help_text =
-                "Usage:\t-Use <Ctrl+Space> to get a list of available commands.".to_string();
-            help_text.push_str("\n\t- Use <Up/DownArrows> to navigate through the command list.");
-            help_text.push_str("\n\t- Use <Hab> to insert the currently selected command.");
-            help_text.push_str("\n\t- Note: This implementation is a subset of gdb commands, and is intended to behave similarly.");
-            help_text.push_str("\nAvailable commands:");
-            for command in REPL_COMMANDS {
-                help_text.push_str(&format!("\n{command}"));
-            }
-            Ok(Response {
-                command: "help".to_string(),
-                success: true,
-                message: Some(help_text),
-                type_: "response".to_string(),
-                request_seq: 0,
-                seq: 0,
-                body: None,
-            })
-        },
-    },
-    ReplCommand {
-        command: "quit",
-        help_text: "Disconnect (and suspend) the target.",
-        sub_commands: None,
-        args: None,
-        handler: |target_core, _, _| {
-            target_core.core.halt(Duration::from_millis(500))?;
-            Ok(Response {
-                command: "terminate".to_string(),
-                success: true,
-                message: Some("Debug Session Terminated".to_string()),
-                type_: "response".to_string(),
-                request_seq: 0,
-                seq: 0,
-                body: None,
-            })
-        },
-    },
-    ReplCommand {
-        command: "c",
-        help_text: "Continue running the program on the target.",
-        sub_commands: None,
-        args: None,
-        handler: |target_core, _, _| {
-            target_core.core.run()?;
-            // Changing the status below will result in the debugger automaticlly synching the client status.
-            target_core.core_data.last_known_status = CoreStatus::Running;
-            Ok(Response {
-                command: "continue".to_string(),
-                success: true,
-                message: Some(CoreStatus::Running.short_long_status(None).1),
-                type_: "response".to_string(),
-                request_seq: 0,
-                seq: 0,
-                body: None,
-            })
-        },
-    },
-    ReplCommand {
-        command: "break",
-        // Stricly speaking, gdb refers to this as an expression, but we only support variables.
-        help_text: "Sets a breakpoint specified location, or next instruction if unspecified.",
-        sub_commands: None,
-        args: Some(&[ReplCommandArgs::Optional("*address")]),
-        handler: |target_core, command_arguments, _| {
-            if command_arguments.is_empty() {
-                let core_info = target_core.core.halt(Duration::from_millis(500))?;
-                return Ok(Response {
-                    command: "pause".to_string(),
-                    success: true,
-                    message: Some(
-                        CoreStatus::Halted(HaltReason::Request)
-                            .short_long_status(Some(core_info.pc))
-                            .1,
-                    ),
-                    type_: "response".to_string(),
-                    request_seq: 0,
-                    seq: 0,
-                    body: None,
-                });
-            } else {
-                let mut input_arguments = command_arguments.split_whitespace();
-                if let Some(input_argument) = input_arguments.next() {
-                    if let Some(address_str) = &input_argument.strip_prefix('*') {
-                        let result = set_instruction_breakpoint(
-                            InstructionBreakpoint {
-                                instruction_reference: address_str.to_string(),
-                                condition: None,
-                                hit_condition: None,
-                                offset: None,
-                            },
-                            target_core,
-                        );
-                        let mut response = Response {
-                            command: "setBreakpoints".to_string(),
-                            success: true,
-                            message: Some(result.message.clone().unwrap_or_else(|| {
-                                format!("Unexpected error creating breakpoint at {input_argument}.")
-                            })),
-                            type_: "response".to_string(),
-                            request_seq: 0,
-                            seq: 0,
-                            body: None,
-                        };
-                        if result.verified {
-                            // The caller will catch this event body and use it to synch the UI breakpoint list.
-                            response.body = serde_json::to_value(BreakpointEventBody {
-                                breakpoint: result,
-                                reason: "new".to_string(),
-                            })
-                            .ok();
-                        }
-                        return Ok(response);
-                    }
-                }
-            }
-            Err(DebuggerError::UserMessage(
-                format!("Invalid parameters {command_arguments:?}. See the `help` command for more information."),
-            ))
-        },
-    },
-    ReplCommand {
-        command: "backtrace",
-        sub_commands: None,
-        help_text: "Print the backtrace of the current thread to a local file.",
-        args: Some(&[ReplCommandArgs::Optional(
-            "path (e.g. my_dir/backtrace.yaml)",
-        )]),
-        handler: |target_core, command_arguments, _request_arguments| {
-            let args = command_arguments.split_whitespace().collect_vec();
+#[distributed_slice]
+pub(crate) static REPL_COMMANDS: [ReplCommand];
 
-            let write_to_file = args.first().map(Path::new);
+#[distributed_slice(REPL_COMMANDS)]
+static HELP: ReplCommand = ReplCommand {
+    command: "help",
+    help_text: "Information about available commands, or about a specific command.",
+    requires_target_halted: false,
+    sub_commands: &[],
+    args: &[ReplCommandArgs::Optional("command")],
+    handler: async_fn!(print_help),
+};
 
-            // Using the `insta` crate to serialize, because they add a couple of transformations to the yaml output,
-            // presumeably to make it easier to read.
-            // In our case, we want this backtrace format to be comparable to the unwind tests
-            // in `probe-rs::debug::debuginfo`.
-            // The reason for this is that these 'live' backtraces are used to create the 'master' snapshots,
-            // which is used to compare against backtraces generated from coredumps.
-            use insta::_macro_support as insta_yaml;
-            let yaml_data = insta_yaml::serialize_value(
-                &target_core.core_data.stack_frames,
-                insta_yaml::SerializationFormat::Yaml,
-                insta_yaml::SnapshotLocation::File,
-            );
+#[distributed_slice(REPL_COMMANDS)]
+static QUIT: ReplCommand = ReplCommand {
+    command: "quit",
+    help_text: "Disconnect (and suspend) the target.",
+    requires_target_halted: false,
+    sub_commands: &[],
+    args: &[],
+    handler: async_fn!(quit_repl),
+};
 
-            let response_message = if let Some(location) = write_to_file {
-                std::fs::write(location, yaml_data)
-                    .map_err(|e| DebuggerError::UserMessage(format!("{e:?}")))?;
-                format!("Stacktrace successfully stored at {location:?}.")
-            } else {
-                yaml_data
-            };
-            Ok(Response {
-                command: "backtrace".to_string(),
-                success: true,
-                message: Some(response_message),
-                type_: "response".to_string(),
-                request_seq: 0,
-                seq: 0,
-                body: None,
-            })
-        },
-    },
-    ReplCommand {
-        command: "info",
-        help_text: "Information of specified program data.",
-        sub_commands: Some(&[
-            ReplCommand {
-                command: "frame",
-                help_text:
-                    "Describe the current frame, or the frame at the specified (hex) address.",
-                sub_commands: None,
-                args: Some(&[ReplCommandArgs::Optional("address")]),
-                // TODO: This is easy to implement ... just requires deciding how to format the output.
-                handler: |_, _, _| Err(DebuggerError::Unimplemented),
-            },
-            ReplCommand {
-                command: "locals",
-                help_text: "List local variables of the selected frame.",
-                sub_commands: None,
-                args: None,
-                handler: |target_core, _, evaluate_arguments| {
-                    let gdb_nuf = GdbNuf {
-                        format_specifier: GdbFormat::Native,
-                        ..Default::default()
-                    };
-                    let variable_name = VariableName::LocalScopeRoot;
-                    get_local_variable(evaluate_arguments, target_core, variable_name, gdb_nuf)
-                },
-            },
-            ReplCommand {
-                command: "all-reg",
-                help_text: "List all registers of the selected frame.",
-                sub_commands: None,
-                args: None,
-                // TODO: This is easy to implement ... just requires deciding how to format the output.
-                handler: |_, _, _| Err(DebuggerError::Unimplemented),
-            },
-            ReplCommand {
-                command: "var",
-                help_text: "List all static variables.",
-                sub_commands: None,
-                args: None,
-                // TODO: This is easy to implement ... just requires deciding how to format the output.
-                handler: |_, _, _| Err(DebuggerError::Unimplemented),
-            },
-        ]),
-        args: None,
-        handler: |_, _, _| {
-            Err(DebuggerError::UserMessage("Please provide one of the required subcommands. See the `help` command for more information.".to_string()))
-        },
-    },
-    ReplCommand {
-        command: "p",
-        // Stricly speaking, gdb refers to this as an expression, but we only support variables.
-        help_text: "Print known information about variable.",
-        sub_commands: None,
-        args: Some(&[
-            ReplCommandArgs::Optional("/f (f=format[n|v])"),
-            ReplCommandArgs::Required("<local variable name>"),
-        ]),
-        handler: |target_core, command_arguments, evaluate_arguments| {
-            let input_arguments = command_arguments.split_whitespace();
-            let mut gdb_nuf = GdbNuf {
-                format_specifier: GdbFormat::Native,
-                ..Default::default()
-            };
-            // If no variable name is provided, use the root of the local scope, and print all it's children.
-            let mut variable_name = VariableName::LocalScopeRoot;
+async fn print_help<'a>(
+    _backend: &'a mut RpcBackend,
+    core_data: &'a mut CoreData,
+    command_arguments: &'a str,
+    _: &'a EvaluateArguments,
+    debug_adapter: &'a mut DebugAdapter,
+) -> EvalResult {
+    Ok(EvalResponse::Message(help_text(
+        &core_data.repl_commands,
+        command_arguments,
+        debug_adapter.supports_ansi_styling,
+    )?))
+}
 
-            for input_argument in input_arguments {
-                if input_argument.starts_with('/') {
-                    if let Some(gdb_nuf_string) = input_argument.strip_prefix('/') {
-                        gdb_nuf = GdbNuf::from_str(gdb_nuf_string)?;
-                        gdb_nuf
-                            .check_supported_formats(&[
-                                GdbFormat::Native,
-                                GdbFormat::DapReference,
-                            ])
-                            .map_err(|error| {
-                                DebuggerError::UserMessage(format!(
-                                    "Format specifier : {}, is not valid here.\nPlease select one of the supported formats:\n{error}", gdb_nuf.format_specifier
-                                ))
-                            })?;
-                    } else {
-                        return Err(DebuggerError::UserMessage(
-                            "The '/' specifier must be followed by a valid gdb 'f' format specifier."
-                                .to_string(),
-                        ));
-                    }
-                } else {
-                    variable_name = VariableName::Named(input_argument.to_string());
-                }
-            }
+fn help_text(
+    commands: &[ReplCommand],
+    topic: &str,
+    colorize: bool,
+) -> Result<String, DebuggerError> {
+    let topic = topic.trim();
+    if topic.is_empty() {
+        let mut help_text = "Usage:".to_string();
+        help_text.push_str("\n  - Use <Ctrl+Space> to get a list of available commands.");
+        help_text.push_str("\n  - Use <Up/Down arrows> to navigate through the command list.");
+        help_text.push_str("\n  - Use <Hab> to insert the currently selected command.");
+        help_text.push_str("\nAvailable commands:");
+        for command in commands {
+            help_text.push_str(&format!("\n{}", command.help(colorize)));
+        }
+        return Ok(help_text);
+    }
 
-            get_local_variable(evaluate_arguments, target_core, variable_name, gdb_nuf)
-        },
-    },
-    ReplCommand {
-        command: "x",
-        help_text: "Examine Memory, using format specifications, at the specified address.",
-        sub_commands: None,
-        args: Some(&[
-            ReplCommandArgs::Optional("/Nuf (N=count, u=unit[b|h|w|g], f=format[t|x|i])"),
-            ReplCommandArgs::Optional("address (hex)"),
-        ]),
-        handler: |target_core, command_arguments, request_arguments| {
-            let input_arguments = command_arguments.split_whitespace();
-            let mut gdb_nuf = GdbNuf {
-                ..Default::default()
-            };
-            // Sequence of evaluations will be:
-            // 1. Specified address
-            // 2. Frame address
-            // 3. Program counter
-            let mut input_address = 0_u64;
+    let (_root, last_piece, matches) = build_expanded_commands(commands, topic);
+    let selected: Vec<&ReplCommand> =
+        if let Some(exact) = matches.iter().find(|command| command.command == last_piece) {
+            vec![exact]
+        } else {
+            matches.iter().collect()
+        };
+    if selected.is_empty() {
+        return Err(DebuggerError::UserMessage(format!(
+            "Unknown command: {topic}."
+        )));
+    }
 
-            for input_argument in input_arguments {
-                if input_argument.starts_with("0x") || input_argument.starts_with("0X") {
-                    MemoryAddress(input_address) = input_argument.try_into()?;
-                } else if input_argument.starts_with('/') {
-                    if let Some(gdb_nuf_string) = input_argument.strip_prefix('/') {
-                        gdb_nuf = GdbNuf::from_str(gdb_nuf_string)?;
-                        gdb_nuf
-                            .check_supported_formats(&[
-                                GdbFormat::Binary,
-                                GdbFormat::Hex,
-                                GdbFormat::Instruction,
-                            ])
-                            .map_err(|error| {
-                                DebuggerError::UserMessage(format!(
-                                    "Format specifier : {}, is not valid here.\nPlease select one of the supported formats:\n{error}", gdb_nuf.format_specifier
-                                ))
-                            })?;
-                    } else {
-                        return Err(DebuggerError::UserMessage(
-                            "The '/' specifier must be followed by a valid gdb 'Nuf' format specifier."
-                                .to_string(),
-                        ));
-                    }
-                } else {
-                    return Err(DebuggerError::UserMessage(
-                        "Invalid parameters. See the `help` command for more information."
-                            .to_string(),
-                    ));
-                }
-            }
-            if input_address == 0 {
-                // No address was specified, so we'll use the frame address, if available.
+    Ok(selected
+        .iter()
+        .map(|command| command.help(colorize).to_string())
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
 
-                let frame_id = request_arguments
-                    .frame_id
-                    .map(ObjectRef::from);
+async fn need_subcommand<'a>(
+    _backend: &'a mut RpcBackend,
+    _core_data: &'a mut CoreData,
+    _: &'a str,
+    _: &'a EvaluateArguments,
+    _: &'a mut DebugAdapter,
+) -> EvalResult {
+    Err(DebuggerError::UserMessage(
+        "Please provide one of the required subcommands. See the `help` command for more information."
+            .to_string(),
+    ))
+}
 
-                input_address = if let Some(frame_pc) = frame_id
-                    .and_then(|frame_id| {
-                        target_core
-                            .core_data
-                            .stack_frames
-                            .iter()
-                            .find(|stack_frame| stack_frame.id == frame_id)
-                    })
-                    .map(|stack_frame| stack_frame.pc)
-                {
-                    frame_pc.try_into()?
-                } else {
-                    target_core
-                        .core
-                        .read_core_reg(target_core.core.program_counter())?
-                }
-            }
+/// Halt the target and emit the `terminated` event (REPL `quit`).
+async fn quit_repl<'a>(
+    backend: &'a mut RpcBackend,
+    core_data: &'a mut CoreData,
+    _: &'a str,
+    _: &'a EvaluateArguments,
+    adapter: &'a mut DebugAdapter,
+) -> EvalResult {
+    backend
+        .halt(core_data.core_index, Duration::from_millis(500))
+        .await?;
+    adapter.dyn_send_event(
+        "terminated",
+        serde_json::to_value(TerminatedEventBody { restart: None }).ok(),
+    )?;
+    Ok(EvalResponse::Message(
+        "Debug Session Terminated".to_string(),
+    ))
+}
 
-            memory_read(input_address, gdb_nuf, target_core)
-        },
-    },
-    ReplCommand {
-        command: "dump",
-        help_text: "Create a core dump at a target location. Specify memory ranges to dump, or leave blank to dump in-scope memory regions.",
-        sub_commands: None,
-        args: Some(&[
-            ReplCommandArgs::Optional("memory start address"),
-            ReplCommandArgs::Optional("memory size in bytes"),
-            ReplCommandArgs::Optional("path (default: ./coredump)"),
-        ]),
-        handler: |target_core, command_arguments, _request_arguments| {
-            let mut args = command_arguments.split_whitespace().collect_vec();
+pub enum EvalResponse {
+    /// Successful evaluation, the result is a string.
+    Message(String),
 
-            // If we get an odd number of arguments, treat all n * 2 args at the start as memory blocks
-            // and the last argument as the path tho store the coredump at.
-            let location = Path::new(
-                if args.len() % 2 != 0 {
-                    args.pop()
-                } else {
-                    None
-                }
-                .unwrap_or("./coredump"),
-            );
+    /// Successful evaluation, the result is a complete evaluation response.
+    Body(EvaluateResponseBody),
 
-            let ranges = if args.is_empty() {
-                // No specific memory ranges were requested, so we will dump the
-                // memory ranges we know are specifically referenced by the variables
-                // in the current scope.
-                target_core.get_memory_ranges()
-            } else {
-                args
-                .chunks(2)
-                .map(|c| {
-                    let start = if let Some(start) = c.first() {
-                        parse_int::parse::<u64>(start)
-                            .map_err(|e| DebuggerError::UserMessage(e.to_string()))?
-                    } else {
-                        unreachable!("This should never be reached as there cannot be an odd number of arguments. Please report this as a bug.")
-                    };
+    /// The reply waits until the core halts, the timeout passes, the next REPL command arrives,
+    /// or the session ends.
+    Wait(Option<Duration>),
+}
 
-                    let size = if let Some(size) = c.get(1) {
-                        parse_int::parse::<u64>(size)
-                            .map_err(|e| DebuggerError::UserMessage(e.to_string()))?
-                    } else {
-                        unreachable!("This should never be reached as there cannot be an odd number of arguments. Please report this as a bug.")
-                    };
+pub type EvalResult = Result<EvalResponse, DebuggerError>;
 
-                    Ok::<_, DebuggerError>(Range {start,end: start + size})
-                })
-                .collect::<Result<Vec<Range<u64>>, _>>()?
-            };
-            let mut range_string = String::new();
-            for memory_range in &ranges {
-                range_string.push_str(&format!("{memory_range:#X?}, "));
-            }
-            if range_string.is_empty() {
-                range_string = "(No memory ranges specified)".to_string();
-            } else {
-                range_string = range_string.trim_end_matches(", ").to_string();
-                range_string = format!("(Includes memory ranges: {range_string})");
-            }
-            CoreDump::dump_core(&mut target_core.core, ranges)?.store(location)?;
+#[cfg(test)]
+mod test {
+    use super::*;
 
-            Ok(Response {
-                command: "dump".to_string(),
-                success: true,
-                message: Some(format!(
-                    "Core dump {range_string} successfully stored at {location:?}.",
-                )),
-                type_: "response".to_string(),
-                request_seq: 0,
-                seq: 0,
-                body: None,
-            })
-        },
-    },
-];
+    #[test]
+    fn help_output_styles_the_command_name_only_when_the_client_supports_ansi() {
+        assert_eq!(
+            HELP.help(false).to_string(),
+            "help [command]: Information about available commands, or about a specific command."
+        );
+        assert_eq!(
+            HELP.help(true).to_string(),
+            "\u{1b}[1mhelp\u{1b}[0m [command]: Information about available commands, or about a specific command."
+        );
+    }
+
+    #[test]
+    fn help_topic_prints_one_command() {
+        let text = help_text(&REPL_COMMANDS, "quit", false).unwrap();
+        assert_eq!(text, QUIT.help(false).to_string());
+        assert!(!text.contains("Available commands:"));
+    }
+
+    #[test]
+    fn help_topic_prints_a_subcommand() {
+        let text = help_text(&REPL_COMMANDS, "info locals", false).unwrap();
+        assert!(text.contains("List local variables of the selected frame."));
+        assert!(!text.contains("List all static variables."));
+    }
+
+    #[test]
+    fn help_topic_rejects_unknown_commands() {
+        let error = help_text(&REPL_COMMANDS, "not-a-command", false).unwrap_err();
+        assert!(matches!(
+            error,
+            DebuggerError::UserMessage(message) if message.contains("not-a-command")
+        ));
+    }
+}

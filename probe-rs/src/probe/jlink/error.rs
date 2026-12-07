@@ -1,4 +1,4 @@
-use crate::probe::DebugProbeError;
+use crate::probe::ProbeError;
 
 use super::{capabilities::Capability, interface::Interface};
 
@@ -13,7 +13,14 @@ pub enum JlinkError {
     /// operation. It may indicate that the USB device was unplugged, that another application or an
     /// operating system driver is currently using it, or that the current user does not have
     /// permission to access it.
-    Usb(#[from] nusb::Error),
+    Usb(#[from] std::io::Error),
+
+    #[error(
+        "the probe kept refusing commands, as it does while a previous session's command is pending; try again, or unplug the probe and plug it back in"
+    )]
+    /// The probe refused every attempt at a session's first command, even with its pending
+    /// output discarded between them.
+    BusyAtOpen(#[source] std::io::Error),
 
     #[error("device is missing capabilities ({0:?}) for operation")]
     /// An operation was attempted that is not supported by the probe.
@@ -29,7 +36,9 @@ pub enum JlinkError {
     #[error("probe does not support target interface {0:?}")]
     InterfaceNotSupported(Interface),
 
-    #[error("interface {needed:?} must be selected for this operation (currently using interface {selected:?})")]
+    #[error(
+        "interface {needed:?} must be selected for this operation (currently using interface {selected:?})"
+    )]
     WrongInterfaceSelected {
         selected: Interface,
         needed: Interface,
@@ -39,8 +48,4 @@ pub enum JlinkError {
     Other(String),
 }
 
-impl From<JlinkError> for DebugProbeError {
-    fn from(e: JlinkError) -> Self {
-        DebugProbeError::ProbeSpecific(Box::new(e))
-    }
-}
+impl ProbeError for JlinkError {}

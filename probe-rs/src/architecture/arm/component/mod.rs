@@ -8,13 +8,15 @@ mod tmc;
 mod tpiu;
 mod trace_funnel;
 
-use super::memory::romtable::{CoresightComponent, PeripheralType, RomTableError};
-use super::memory::Component;
-use super::ArmError;
-use super::{ApInformation, DpAddress, FullyQualifiedApAddress, MemoryApInformation};
-use crate::architecture::arm::core::armv6m::Demcr;
-use crate::architecture::arm::{ArmProbeInterface, SwoConfig, SwoMode};
-use crate::{Core, Error, MemoryInterface, MemoryMappedRegister};
+use crate::{
+    Core, Error, MemoryInterface, MemoryMappedRegister,
+    architecture::arm::{
+        ArmDebugInterface, ArmError, SwoConfig, SwoMode,
+        core::armv6m::Demcr,
+        dp::DpAddress,
+        memory::romtable::{CoresightComponent, PeripheralType, RomTableError},
+    },
+};
 
 pub use self::itm::Itm;
 pub use dwt::Dwt;
@@ -23,6 +25,8 @@ pub use swo::Swo;
 pub use tmc::TraceMemoryController;
 pub use tpiu::Tpiu;
 pub use trace_funnel::TraceFunnel;
+
+use super::memory::Component;
 
 /// Specifies the data sink (destination) for trace data.
 #[derive(Debug, Copy, Clone)]
@@ -55,7 +59,7 @@ pub trait DebugComponentInterface:
     /// Loads the register value from the given debug component via the given core.
     fn load(
         component: &CoresightComponent,
-        interface: &mut dyn ArmProbeInterface,
+        interface: &mut dyn ArmDebugInterface,
     ) -> Result<Self, ArmError> {
         Ok(Self::from(
             component.read_reg(interface, Self::ADDRESS_OFFSET as u32)?,
@@ -65,7 +69,7 @@ pub trait DebugComponentInterface:
     /// Loads the register value from the given component in given unit via the given core.
     fn load_unit(
         component: &CoresightComponent,
-        interface: &mut dyn ArmProbeInterface,
+        interface: &mut dyn ArmDebugInterface,
         unit: usize,
     ) -> Result<Self, ArmError> {
         Ok(Self::from(component.read_reg(
@@ -78,7 +82,7 @@ pub trait DebugComponentInterface:
     fn store(
         &self,
         component: &CoresightComponent,
-        interface: &mut dyn ArmProbeInterface,
+        interface: &mut dyn ArmDebugInterface,
     ) -> Result<(), ArmError> {
         component.write_reg(interface, Self::ADDRESS_OFFSET as u32, self.clone().into())
     }
@@ -87,7 +91,7 @@ pub trait DebugComponentInterface:
     fn store_unit(
         &self,
         component: &CoresightComponent,
-        interface: &mut dyn ArmProbeInterface,
+        interface: &mut dyn ArmDebugInterface,
         unit: usize,
     ) -> Result<(), ArmError> {
         component.write_reg(
@@ -103,37 +107,31 @@ pub trait DebugComponentInterface:
 /// This will recursively parse the Romtable of the attached target
 /// and create a list of all the contained components.
 pub fn get_arm_components(
-    interface: &mut dyn ArmProbeInterface,
+    interface: &mut dyn ArmDebugInterface,
     dp: DpAddress,
 ) -> Result<Vec<CoresightComponent>, ArmError> {
     let mut components = Vec::new();
 
-    for ap_index in 0..(interface.num_access_ports(dp)? as u8) {
-        let ap_information = interface
-            .ap_information(&FullyQualifiedApAddress::v1_with_dp(dp, ap_index))?
-            .clone();
-
-        let component = match ap_information {
-            ApInformation::MemoryAp(MemoryApInformation {
-                debug_base_address: 0,
-                ..
-            }) => Err(Error::Other("AP has a base address of 0".to_string())),
-            ApInformation::MemoryAp(MemoryApInformation {
-                address,
-                debug_base_address,
-                ..
-            }) => {
-                let mut memory = interface.memory_interface(&address)?;
-                let component = Component::try_parse(&mut *memory, debug_base_address)?;
-                Ok(CoresightComponent::new(component, address))
+    for ap_index in interface.access_ports(dp)? {
+        let component = if let Ok(mut memory) = interface.memory_interface(&ap_index) {
+            if let Ok(addr) = memory.base_address() {
+                match addr {
+                    0 => Err(Error::Other("AP has a base address of 0".to_string())),
+                    debug_base_address => {
+                        let component = Component::try_parse(&mut *memory, debug_base_address)?;
+                        Ok(CoresightComponent::new(component, ap_index.clone()))
+                    }
+                }
+            } else {
+                // If the base address is not present then continue to the next entry.
+                continue;
             }
-            ApInformation::Other { address, .. } => {
-                // Return an error, only possible to get Component from MemoryAP
-                Err(Error::Other(format!(
-                    "AP {:#x?} is not a MemoryAP, unable to get ARM component.",
-                    address
-                )))
-            }
+        } else {
+            // Return an error, only possible to get Component from MemoryAP
+            Err(Error::Other(format!(
+                "AP {:#x?} is not a MemoryAP, unable to get ARM component.",
+                ap_index.clone()
+            )))
         };
 
         match component {
@@ -141,7 +139,7 @@ pub fn get_arm_components(
                 components.push(component);
             }
             Err(e) => {
-                tracing::info!("Not counting AP {} because of: {}", ap_index, e);
+                tracing::info!("Not counting AP {} because of: {}", ap_index.ap_v1()?, e);
             }
         }
     }
@@ -172,7 +170,7 @@ pub fn find_component(
 /// * `component` - The TPIU CoreSight component found.
 /// * `config` - The SWO pin configuration to use.
 fn configure_tpiu(
-    interface: &mut dyn ArmProbeInterface,
+    interface: &mut dyn ArmDebugInterface,
     component: &CoresightComponent,
     config: &SwoConfig,
 ) -> Result<(), Error> {
@@ -202,7 +200,7 @@ fn configure_tpiu(
 ///
 /// Expects to be given a list of all ROM table `components` as the second argument.
 pub(crate) fn setup_tracing(
-    interface: &mut dyn ArmProbeInterface,
+    interface: &mut dyn ArmDebugInterface,
     components: &[CoresightComponent],
     sink: &TraceSink,
 ) -> Result<(), Error> {
@@ -285,7 +283,7 @@ pub(crate) fn setup_tracing(
 /// # Returns
 /// All data stored in trace memory, with an upper bound at the size of internal trace memory.
 pub(crate) fn read_trace_memory(
-    interface: &mut dyn ArmProbeInterface,
+    interface: &mut dyn ArmDebugInterface,
     components: &[CoresightComponent],
 ) -> Result<Vec<u8>, ArmError> {
     let mut tmc =
@@ -305,7 +303,7 @@ pub(crate) fn read_trace_memory(
             None => {
                 // If there's nothing available in the FIFO, we can only break out of reading if we
                 // have an integer number of formatted frames, which are 16 bytes each.
-                if (etf_trace.len() % 16) == 0 {
+                if etf_trace.len().is_multiple_of(16) {
                     break;
                 }
             }
@@ -313,7 +311,7 @@ pub(crate) fn read_trace_memory(
 
         // If the FIFO is being filled faster than we can read it, break out after reading a
         // maximum number of frames.
-        let frame_boundary = (etf_trace.len() % 16) == 0;
+        let frame_boundary = etf_trace.len().is_multiple_of(16);
 
         if frame_boundary && etf_trace.len() >= fifo_size as usize {
             break;
@@ -328,7 +326,8 @@ pub(crate) fn read_trace_memory(
     let mut itm_trace = Vec::new();
 
     // Process each formatted frame and extract the multiplexed trace data.
-    for frame_buffer in etf_trace.chunks_exact(16) {
+    let (chunks, _rem) = etf_trace.as_chunks::<16>();
+    for frame_buffer in chunks {
         let mut frame = tmc::Frame::new(frame_buffer, id);
         for (id, data) in &mut frame {
             match id.into() {
@@ -349,7 +348,7 @@ pub(crate) fn read_trace_memory(
 ///
 /// Expects to be given a list of all ROM table `components` as the second argument.
 pub(crate) fn add_swv_data_trace(
-    interface: &mut dyn ArmProbeInterface,
+    interface: &mut dyn ArmDebugInterface,
     components: &[CoresightComponent],
     unit: usize,
     address: u32,
@@ -363,7 +362,7 @@ pub(crate) fn add_swv_data_trace(
 ///
 /// Expects to be given a list of all ROM table `components` as the second argument.
 pub fn remove_swv_data_trace(
-    interface: &mut dyn ArmProbeInterface,
+    interface: &mut dyn ArmDebugInterface,
     components: &[CoresightComponent],
     unit: usize,
 ) -> Result<(), ArmError> {

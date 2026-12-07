@@ -1,45 +1,52 @@
-use std::path::Path;
+use std::path::PathBuf;
 
-use probe_rs::probe::list::Lister;
+use probe_rs_rpc_client::RpcClient;
 
+use crate::util::cli;
+use crate::util::cli::format::FormatOptions;
 use crate::util::common_options::BinaryDownloadOptions;
 use crate::util::common_options::ProbeOptions;
-use crate::util::flash::build_loader;
-use crate::util::flash::run_flash_download;
-use crate::FormatOptions;
 
 #[derive(clap::Parser)]
 pub struct Cmd {
     #[clap(flatten)]
-    probe_options: ProbeOptions,
+    pub probe_options: ProbeOptions,
 
     /// The path to the file to be downloaded to the flash
-    path: String,
-
-    /// Whether to erase the entire chip before downloading
-    #[clap(long)]
-    chip_erase: bool,
+    pub path: PathBuf,
 
     #[clap(flatten)]
-    download_options: BinaryDownloadOptions,
+    pub download_options: BinaryDownloadOptions,
 
     #[clap(flatten)]
-    format_options: FormatOptions,
+    pub format_options: FormatOptions,
+
+    /// Start the firmware after the download.
+    ///
+    /// The target gets a reset only if the firmware needs one to start.
+    #[clap(long, help_heading = "DOWNLOAD CONFIGURATION")]
+    pub start: bool,
 }
 
 impl Cmd {
-    pub fn run(self, lister: &Lister) -> anyhow::Result<()> {
-        let (mut session, probe_options) = self.probe_options.simple_attach(lister)?;
+    pub async fn run(self, client: RpcClient) -> anyhow::Result<()> {
+        let session =
+            cli::attach_probe(&client, self.probe_options, Some(&self.path), false).await?;
 
-        let loader = build_loader(&mut session, &self.path, self.format_options, None)?;
-        run_flash_download(
-            &mut session,
-            Path::new(&self.path),
-            &self.download_options,
-            &probe_options,
-            loader,
-            self.chip_erase,
-        )?;
+        let format = self.format_options.to_rpc(&session.client()).await?;
+        let boot_info = cli::flash(
+            &session,
+            &self.path,
+            format,
+            self.download_options,
+            None,
+            None,
+        )
+        .await?;
+
+        if self.start {
+            session.boot(boot_info, 0).await?;
+        }
 
         Ok(())
     }

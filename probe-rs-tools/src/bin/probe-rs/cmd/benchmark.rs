@@ -4,7 +4,7 @@ use std::{
 };
 
 use anyhow::Context;
-use probe_rs::{probe::list::Lister, MemoryInterface};
+use probe_rs::{MemoryInterface, config::Registry, probe::list::Lister};
 
 use crate::util::common_options::LoadedProbeOptions;
 use crate::util::common_options::ProbeOptions;
@@ -63,7 +63,7 @@ fn parse_int(src: &str) -> Result<u32, ParseIntError> {
 }
 
 fn parse_hex(src: &str) -> Result<u64, ParseIntError> {
-    u64::from_str_radix(src.trim_start_matches("0x"), 16)
+    parse_int::parse(src)
 }
 
 #[derive(Debug)]
@@ -83,126 +83,163 @@ struct TestData {
 }
 
 impl Cmd {
-    pub fn run(self, lister: &Lister) -> anyhow::Result<()> {
-        let speed = self.common.speed;
-        let common_options = self.common.load()?;
-        let mut max_speed = self.max_speed;
-        let mut speeds = vec![];
-        // if no max-speed specified, assume the user just wants to use a single speed (as per other cli cmds)
-        if self.max_speed == 0 {
-            max_speed = speed.unwrap_or(3000);
-            speeds.push(max_speed);
+    pub fn run(self, registry: &mut Registry, lister: &Lister) -> anyhow::Result<()> {
+        let common_options = self.common.load(registry)?;
+        // Without a max speed, use one speed like the other commands: from the command line, the
+        // probe table or the probe.
+        let speeds = if self.max_speed == 0 {
+            vec![None]
         } else {
-            speeds.extend_from_slice(&PROBE_SPEEDS);
+            PROBE_SPEEDS
+                .iter()
+                .copied()
+                .filter(|speed| (self.min_speed..=self.max_speed).contains(speed))
+                .map(Some)
+                .collect()
         };
-        // if we can't print basic info, we're probably not going to succeed with testing so bubble up the error
-        Cmd::print_info(&common_options, lister)?;
 
-        for speed in speeds
-            .iter()
-            .filter(|speed| (self.min_speed..=max_speed).contains(*speed))
-        {
-            for size in TEST_SIZES {
-                let res = Cmd::benchmark(
-                    &common_options,
-                    lister,
-                    *speed,
-                    size,
-                    self.address,
-                    self.word_size,
-                    self.iterations,
-                );
-                if let Err(e) = res {
+        // Repeated attaches can make some targets stop responding.
+        let mut printed_info = false;
+        let mut last_error = None;
+        let mut passed = 0;
+        for speed in speeds {
+            let res = Cmd::benchmark_at_speed(
+                &common_options,
+                lister,
+                speed,
+                self.address,
+                self.word_size,
+                self.iterations,
+                &mut printed_info,
+            );
+            match res {
+                Ok(count) => passed += count,
+                Err(e) => {
+                    let speed = speed.map_or("default".to_string(), |speed| speed.to_string());
                     println!(
-                        "Test failed for speed {} size {} word_size {}bit - {}",
-                        speed, size, self.word_size, e
-                    )
+                        "Test failed for speed {} word_size {}bit - {}",
+                        speed, self.word_size, e
+                    );
+                    last_error = Some(e);
                 }
             }
         }
 
+        if passed == 0 {
+            return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("No benchmark test passed")));
+        }
         Ok(())
     }
 
-    /// Print probe and target info
-    fn print_info(common_options: &LoadedProbeOptions, lister: &Lister) -> anyhow::Result<()> {
-        let probe = common_options.attach_probe(lister)?;
+    /// Attach once at `speed`, or at the default speed, and run every [`TEST_SIZES`] benchmark in
+    /// that session.
+    ///
+    /// Prints the probe and target info unless `printed_info` is already set. Returns the number
+    /// of tests that passed.
+    fn benchmark_at_speed(
+        common_options: &LoadedProbeOptions,
+        lister: &Lister,
+        speed: Option<u32>,
+        address: u64,
+        word_size: u32,
+        iterations: usize,
+        printed_info: &mut bool,
+    ) -> Result<usize, anyhow::Error> {
+        let mut probe = common_options.attach_probe(lister)?;
+        if let Some(speed) = speed
+            && probe.set_speed(speed).is_err()
+        {
+            println!("failed to set speed {speed}");
+            return Ok(0);
+        }
+        let speed = probe.speed_khz();
+
         let protocol_name = probe
             .protocol()
             .map(|p| p.to_string())
             .unwrap_or_else(|| "not specified".to_string());
+        let probe_name = probe.get_name();
 
         let target = common_options.get_target_selector()?;
-        let probe_name = probe.get_name();
-        let session = common_options.attach_session(probe, target)?;
-        let target_name = session.target().name.clone();
-        println!(
-            "Probe: Probe type {}, debug interface {}, target chip {}\n",
-            probe_name, protocol_name, target_name
-        );
-        Ok(())
+        let mut session = common_options.attach_session(probe, target)?;
+
+        if !*printed_info {
+            let target_name = session.target().name.clone();
+            println!(
+                "Probe: Probe type {probe_name}, debug interface {protocol_name}, target chip {target_name}\n"
+            );
+            *printed_info = true;
+        }
+
+        let mut core = session.core(0).context("Failed to attach to core")?;
+        core.halt(Duration::from_millis(100))
+            .context("Halting failed")?;
+
+        let mut passed = 0;
+        for size in TEST_SIZES {
+            match Cmd::benchmark(&mut core, speed, size, address, word_size, iterations) {
+                Ok(()) => passed += 1,
+                Err(e) => println!(
+                    "Test failed for speed {speed} size {size} word_size {word_size}bit - {e}"
+                ),
+            }
+        }
+
+        Ok(passed)
     }
 
-    /// Run a specific benchmark
+    /// Run a specific benchmark against an already-attached, already-halted core.
     fn benchmark(
-        common_options: &LoadedProbeOptions,
-        lister: &Lister,
+        core: &mut probe_rs::Core,
         speed: u32,
         size: usize,
         address: u64,
         word_size: u32,
         iterations: usize,
     ) -> Result<(), anyhow::Error> {
-        let mut probe = common_options.attach_probe(lister)?;
-        let target = common_options.get_target_selector()?;
-        if probe.set_speed(speed).is_ok() {
-            let mut session = common_options.attach_session(probe, target)?;
-            let mut test = TestData::new(address, word_size, size);
-            println!(
-                "Test: Speed {}, Word size {}bit, Data length {} bytes, Number of iterations {}",
-                speed,
-                word_size,
-                test.data_type.size() * size,
-                iterations
-            );
-            let mut core = session.core(0).context("Failed to attach to core")?;
-            core.halt(Duration::from_millis(100))
-                .context("Halting failed")?;
+        let mut test = TestData::new(address, word_size, size);
+        println!(
+            "Test: Speed {}, Word size {}bit, Data length {} bytes, Number of iterations {}",
+            speed,
+            word_size,
+            test.data_type.size() * size,
+            iterations
+        );
 
-            let mut read_results = Vec::<f64>::with_capacity(iterations);
-            let mut write_results = Vec::<f64>::with_capacity(iterations);
-            'inner: for _ in 0..iterations {
-                let write_throughput = test.block_write(&mut core)?;
-                let read_throughput = test.block_read(&mut core)?;
-                let verify_success = test.block_verify();
-                if verify_success {
-                    read_results.push(read_throughput);
-                    write_results.push(write_throughput);
-                } else {
-                    eprintln!("Verification failed.");
-                    break 'inner;
-                }
+        let mut read_results = Vec::<f64>::with_capacity(iterations);
+        let mut write_results = Vec::<f64>::with_capacity(iterations);
+        'inner: for _ in 0..iterations {
+            let write_throughput = test.block_write(core)?;
+            let read_throughput = test.block_read(core)?;
+            let verify_success = test.block_verify();
+            if verify_success {
+                read_results.push(read_throughput);
+                write_results.push(write_throughput);
+            } else {
+                eprintln!("Verification failed.");
+                break 'inner;
             }
-            println!(
-                "Results: Read: {:.2} bytes/s Std Dev {:.2}, Write: {:.2} bytes/s Std Dev {:.2}",
-                mean(&read_results).expect("invalid mean"),
-                std_deviation(&read_results).expect("invalid std deviation"),
-                mean(&write_results).expect("invalid mean"),
-                std_deviation(&write_results).expect("invalid std deviation")
-            );
-            if read_results.len() != iterations || write_results.len() != iterations {
-                println!(
-                    "Warning: {} reads and {} writes successful (out of {} iterations)",
-                    read_results.len(),
-                    write_results.len(),
-                    iterations
-                )
-            }
-            // Insert another blank line to visually seperate results
-            println!();
-        } else {
-            println!("failed to set speed {}", speed);
         }
+        if read_results.is_empty() {
+            anyhow::bail!("No iteration passed verification");
+        }
+        println!(
+            "Results: Read: {:.2} bytes/s Std Dev {:.2}, Write: {:.2} bytes/s Std Dev {:.2}",
+            mean(&read_results).expect("invalid mean"),
+            std_deviation(&read_results).expect("invalid std deviation"),
+            mean(&write_results).expect("invalid mean"),
+            std_deviation(&write_results).expect("invalid std deviation")
+        );
+        if read_results.len() != iterations || write_results.len() != iterations {
+            println!(
+                "Warning: {} reads and {} writes successful (out of {} iterations)",
+                read_results.len(),
+                write_results.len(),
+                iterations
+            )
+        }
+        // Insert another blank line to visually separate results
+        println!();
         Ok(())
     }
 }
@@ -228,19 +265,19 @@ impl DataType {
     pub fn fill_data(&mut self, data_size_words: usize) {
         let mut rng = fastrand::Rng::new();
         match self {
-            DataType::U8(ref mut test_data, ref mut read_data) => {
+            DataType::U8(test_data, read_data) => {
                 *test_data = vec![0u8; data_size_words];
                 *read_data = vec![0u8; data_size_words];
                 rng.fill(&mut test_data[..]);
             }
-            DataType::U32(ref mut test_data, ref mut read_data) => {
+            DataType::U32(test_data, read_data) => {
                 *test_data = vec![0u32; data_size_words];
                 *read_data = vec![0u32; data_size_words];
                 for out in test_data.iter_mut() {
                     *out = rng.u32(..);
                 }
             }
-            DataType::U64(ref mut test_data, ref mut read_data) => {
+            DataType::U64(test_data, read_data) => {
                 *test_data = vec![0u64; data_size_words];
                 *read_data = vec![0u64; data_size_words];
                 for out in test_data.iter_mut() {
@@ -252,11 +289,10 @@ impl DataType {
 
     pub fn compare_data(&self) -> Option<usize> {
         fn compare_data_inner<T: PartialEq>(sample_data: &[T], read_data: &[T]) -> Option<usize> {
-            let mismatch = sample_data
+            sample_data
                 .iter()
                 .zip(read_data.iter())
-                .position(|(sample, readback)| sample != readback);
-            mismatch
+                .position(|(sample, readback)| sample != readback)
         }
         match self {
             DataType::U8(sample_data, read_data) => compare_data_inner(sample_data, read_data),
@@ -309,13 +345,13 @@ impl TestData {
     fn block_read(&mut self, core: &mut probe_rs::Core) -> Result<f64, anyhow::Error> {
         let read_start = Instant::now();
         match &mut self.data_type {
-            DataType::U8(_, ref mut readback_data) => core
+            DataType::U8(_, readback_data) => core
                 .read_8(self.address, readback_data)
                 .expect("Reading the sample data failed"),
-            DataType::U32(_, ref mut readback_data) => core
+            DataType::U32(_, readback_data) => core
                 .read_32(self.address, readback_data)
                 .expect("Reading the sample data failed"),
-            DataType::U64(_, ref mut readback_data) => core
+            DataType::U64(_, readback_data) => core
                 .read_64(self.address, readback_data)
                 .expect("Reading the sample data failed"),
         }
@@ -330,16 +366,18 @@ impl TestData {
     fn block_write(&mut self, core: &mut probe_rs::Core) -> Result<f64, anyhow::Error> {
         let write_start = Instant::now();
         match &self.data_type {
-            DataType::U8(ref test_data, _) => core
+            DataType::U8(test_data, _) => core
                 .write_8(self.address, test_data)
                 .context("Writing the sample data failed")?,
-            DataType::U32(ref test_data, _) => core
+            DataType::U32(test_data, _) => core
                 .write_32(self.address, test_data)
                 .context("Writing the sample data failed")?,
             DataType::U64(test_data, _) => core
                 .write_64(self.address, test_data)
                 .context("Writing the sample data failed")?,
         }
+        // A core can queue the writes. The data is in the target only after the flush.
+        core.flush().context("Writing the sample data failed")?;
         let write_duration = write_start.elapsed();
         let data_size_bytes = self.data_type.size() * self.word_qty;
         let write_throughput = (data_size_bytes as f64) / write_duration.as_secs_f64();

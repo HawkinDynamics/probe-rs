@@ -1,0 +1,148 @@
+name: esp32
+manufacturer:
+  id: 0x12
+  cc: 0xc
+chip_detection:
+- !Espressif
+  idcode: 0x120034e5
+  magic_address: 0x40001000
+  variants:
+    0xf01d83: esp32
+variants:
+- name: esp32
+  cores:
+  - name: main
+    type: xtensa
+    core_access_options: !Xtensa
+      jtag_tap: 0
+      core_properties:
+        debug_level: 6
+        hw_breakpoint_num: 2
+        window_properties:
+          num_aregs: 64
+        fpu:
+          double_precision: false
+      skip_bulk_write_status: true
+  - name: app
+    type: xtensa
+    core_access_options: !Xtensa
+      jtag_tap: 1
+      core_properties:
+        debug_level: 6
+        hw_breakpoint_num: 2
+        window_properties:
+          num_aregs: 64
+        fpu:
+          double_precision: false
+      skip_bulk_write_status: true
+  memory_map:
+  - !Nvm
+    range:
+      start: 0x0
+      end: 0x1000000
+    cores:
+    - main
+    - app
+    access:
+      read: false
+      execute: false
+      boot: true
+  - !Nvm
+    name: External data bus
+    range:
+      start: 0x3f400000
+      end: 0x3fc00000
+    cores:
+    - main
+    - app
+    is_alias: true
+    access:
+      execute: false
+  - !Generic
+    name: ROM1, Data bus
+    range:
+      start: 0x3ff90000
+      end: 0x3ffa0000
+    cores:
+    - main
+    - app
+  - !Ram
+    name: SRAM2, Data bus
+    range:
+      start: 0x3ffae000
+      end: 0x3ffe0000
+    cores:
+    - main
+    - app
+  - !Ram
+    name: SRAM1, Data bus
+    range:
+      start: 0x3ffe0000
+      end: 0x40000000
+    cores:
+    - main
+    - app
+  - !Generic
+    name: ROM0
+    range:
+      start: 0x40000000
+      end: 0x40060000
+    cores:
+    - main
+    - app
+  - !Ram
+    name: SRAM0, Instruction bus
+    range:
+      start: 0x40080000
+      end: 0x400c0000
+    cores:
+    - main
+    - app
+  - !Nvm
+    name: External instruction bus
+    range:
+      start: 0x400c2000
+      end: 0x40c00000
+    cores:
+    - main
+    - app
+    is_alias: true
+  flash_algorithms:
+  - esp32-flashloader
+  default_binary_format: idf
+flash_algorithms:
+- name: esp32-flashloader
+  description: A flash loader for the esp32.
+  default: true
+  instructions: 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
+  load_address: 0x400a0000
+  data_load_address: 0x3ffb0000
+  pc_init: 0x588
+  pc_uninit: 0x5c4
+  pc_program_page: 0x59c
+  pc_erase_sector: 0x578
+  pc_erase_all: 0x56c
+  pc_read: 0x5b0
+  vendor_functions:
+    ChipRevision: 0x5d4
+    FlashSize: 0x5e0
+    Signatures_md5: 0x5ec
+  data_section_offset: 0x12e0
+  rtt_location: 0x3ffc5c90
+  rtt_poll_interval: 500
+  flash_properties:
+    address_range:
+      start: 0x0
+      end: 0x1000000
+    page_size: 0x4000
+    erased_byte_value: 0xff
+    program_page_timeout: 2000
+    erase_sector_timeout: 2000
+    sectors:
+    - size: 0x10000
+      address: 0x0
+  cores:
+  - main
+  - app
+  stack_overflow_check: false
+  transfer_encoding: miniz

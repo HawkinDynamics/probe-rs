@@ -1,4 +1,4 @@
-#![allow(unused)]
+#![expect(unused)]
 
 pub mod commands {
     // Common commands.
@@ -95,6 +95,7 @@ pub enum Status {
     SwdApWdataError,
     SwdApStickyError,
     SwdApStickyorunError,
+    BadApError,
     SwoNotAvailable,
     JtagFreqNotSupported,
     JtagUnknownCmd,
@@ -130,6 +131,7 @@ impl From<u8> for Status {
             0x18 => Self::SwdApWdataError,
             0x19 => Self::SwdApStickyError,
             0x1A => Self::SwdApStickyorunError,
+            0x1D => Self::BadApError,
             0x20 => Self::SwoNotAvailable,
             0x41 => Self::JtagFreqNotSupported,
             0x42 => Self::JtagUnknownCmd,

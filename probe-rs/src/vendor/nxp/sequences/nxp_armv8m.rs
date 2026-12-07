@@ -1,5 +1,6 @@
 //! Sequences for NXP chips that use ARMv8-M cores.
 
+use bitfield::bitfield;
 use std::{
     sync::Arc,
     thread,
@@ -8,16 +9,18 @@ use std::{
 
 use crate::{
     architecture::arm::{
-        ap::{AccessPort, ApAccess, GenericAp, CSW, IDR},
-        communication_interface::{FlushableArmAccess, Initialized},
+        ArmDebugInterface, ArmError, DapAccess, FullyQualifiedApAddress, Pins,
+        ap::{AccessPortError, AccessPortType, ApRegister, GenericAp, IDR},
         core::armv8m::{Aircr, Demcr, Dhcsr},
-        dp::{Abort, Ctrl, DpAccess, Select, DPIDR},
+        dp::{Abort, Ctrl, DPIDR, DpAccess, DpAddress, DpRegister, SelectV1},
         memory::ArmMemoryInterface,
         sequences::ArmDebugSequence,
-        ArmCommunicationInterface, ArmError, DapAccess, DpAddress, FullyQualifiedApAddress, Pins,
     },
     core::MemoryMappedRegister,
 };
+
+/// OL23D0 debug sequences.
+pub mod ol23d0;
 
 /// Start the debug port, and return if the device was (true) or wasn't (false)
 /// powered down.
@@ -25,9 +28,9 @@ use crate::{
 /// Note that this routine only supports SWD protocols. See the inline TODOs to
 /// understand where JTAG support should go.
 fn debug_port_start(
-    interface: &mut ArmCommunicationInterface<Initialized>,
+    interface: &mut dyn DapAccess,
     dp: DpAddress,
-    select: Select,
+    select: SelectV1,
 ) -> Result<bool, ArmError> {
     interface.write_dp_register(dp, select)?;
 
@@ -95,12 +98,12 @@ impl LPC55Sxx {
 impl ArmDebugSequence for LPC55Sxx {
     fn debug_port_start(
         &self,
-        interface: &mut ArmCommunicationInterface<Initialized>,
+        interface: &mut dyn DapAccess,
         dp: DpAddress,
     ) -> Result<(), ArmError> {
         tracing::info!("debug_port_start");
 
-        let _powered_down = self::debug_port_start(interface, dp, Select(0))?;
+        let _powered_down = self::debug_port_start(interface, dp, SelectV1(0))?;
 
         // Per 51.6.2 and 51.6.3 there is no need to issue a debug mailbox
         // command if we're attaching to a valid target. In fact, running
@@ -259,16 +262,9 @@ fn wait_for_stop_after_reset(memory: &mut dyn ArmMemoryInterface) -> Result<(), 
 
     thread::sleep(Duration::from_millis(10));
 
-    let dp = memory.ap().ap_address().dp();
-    let ap = memory.ap();
-    let interface = memory.get_arm_communication_interface()?;
-
-    let ap0_csw: CSW = interface.read_ap_register(&ap)?;
-
-    let ap0_disabled = ap0_csw.DeviceEn == 0;
-
-    if ap0_disabled {
-        enable_debug_mailbox(interface, dp)?;
+    if memory.generic_status()?.DeviceEn() {
+        let dp = memory.fully_qualified_address().dp();
+        enable_debug_mailbox(memory.get_arm_debug_interface()?, dp)?;
     }
 
     let start = Instant::now();
@@ -305,20 +301,22 @@ fn wait_for_stop_after_reset(memory: &mut dyn ArmMemoryInterface) -> Result<(), 
     Ok(())
 }
 
-fn enable_debug_mailbox(
-    interface: &mut ArmCommunicationInterface<Initialized>,
-    dp: DpAddress,
-) -> Result<(), ArmError> {
+fn enable_debug_mailbox(interface: &mut dyn DapAccess, dp: DpAddress) -> Result<(), ArmError> {
     tracing::info!("LPC55xx connect script start");
 
     let ap = FullyQualifiedApAddress::v1_with_dp(dp, 2);
 
-    let status: IDR = interface.read_ap_register(&GenericAp::new(ap.clone()))?;
+    let status: IDR = interface
+        .read_raw_ap_register(GenericAp::new(ap.clone()).ap_address(), IDR::ADDRESS)?
+        .try_into()?;
 
     tracing::info!("APIDR: {:?}", status);
     tracing::info!("APIDR: 0x{:08X}", u32::from(status));
 
-    let status: u32 = interface.read_dp_register::<DPIDR>(dp)?.into();
+    // ADIv5 specification section B4.3.3: "Connection and line reset sequence" states that
+    // in the reset state, reading DPIDR takes the target out of the reset state. Perform
+    // such a read here in order to ensure the core is no longer in reset.
+    let status: u32 = interface.read_raw_dp_register(dp, DPIDR::ADDRESS)?;
 
     tracing::info!("DPIDR: 0x{:08X}", status);
 
@@ -340,7 +338,7 @@ fn enable_debug_mailbox(
 
     let _ = interface.read_raw_ap_register(&ap, 8)?;
 
-    tracing::info!("LPC55xx connect srcipt end");
+    tracing::info!("LPC55xx connect script end");
     Ok(())
 }
 
@@ -419,7 +417,7 @@ impl MIMXRT5xxS {
     /// this chip.
     fn wait_for_stop_after_reset(
         &self,
-        probe: &mut dyn ArmMemoryInterface,
+        memory: &mut dyn ArmMemoryInterface,
     ) -> Result<(), ArmError> {
         tracing::trace!("waiting for MIMXRT5xxS halt after reset");
 
@@ -433,37 +431,38 @@ impl MIMXRT5xxS {
         // Give bootloader time to do what it needs to do
         thread::sleep(Duration::from_millis(100));
 
-        let ap = probe.ap().ap_address().clone();
+        let ap = memory.fully_qualified_address();
         let dp = ap.dp();
         let start = Instant::now();
-        while !self.csw_debug_ready(probe.get_arm_communication_interface()?, &ap)?
-            && start.elapsed() < Duration::from_millis(300)
-        {
+        while !memory.generic_status()?.DeviceEn() && start.elapsed() < Duration::from_millis(300) {
             // Wait for either condition
         }
-        let enabled_mailbox =
-            self.enable_debug_mailbox(probe.get_arm_communication_interface()?, dp, &ap)?;
 
-        // Halt the core in case it didn't stop at a breakpiont.
+        let enabled_mailbox =
+            self.enable_debug_mailbox(memory.get_arm_debug_interface()?, dp, &ap)?;
+
+        // Halt the core in case it didn't stop at a breakpoint.
         tracing::trace!("halting MIMXRT5xxS Cortex-M33 core");
         let mut dhcsr = Dhcsr(0);
         dhcsr.set_c_halt(true);
         dhcsr.set_c_debugen(true);
         dhcsr.enable_write();
-        probe.write_word_32(Dhcsr::get_mmio_address(), dhcsr.into())?;
-        probe.flush()?;
+        memory.write_word_32(Dhcsr::get_mmio_address(), dhcsr.into())?;
+        memory.flush()?;
 
         if enabled_mailbox {
             // We'll double-check now to make sure we're in a reasonable state.
-            if !self.csw_debug_ready(probe.get_arm_communication_interface()?, &ap)? {
-                tracing::warn!("MIMXRT5xxS is still not ready to debug, even after using DebugMailbox to activate session");
+            if !memory.generic_status()?.DeviceEn() {
+                tracing::warn!(
+                    "MIMXRT5xxS is still not ready to debug, even after using DebugMailbox to activate session"
+                );
             }
         }
 
         // Clear watch point
-        probe.write_word_32(Self::DWT_COMP0, 0x0)?;
-        probe.write_word_32(Self::DWT_FUNCTION0, 0x0)?;
-        probe.flush()?;
+        memory.write_word_32(Self::DWT_COMP0, 0x0)?;
+        memory.write_word_32(Self::DWT_FUNCTION0, 0x0)?;
+        memory.flush()?;
         tracing::trace!("cleared data watchpoint for MIMXRT5xxS reset");
 
         // As a heuristic for whether startup seems to have succeeded, we'll
@@ -472,11 +471,12 @@ impl MIMXRT5xxS {
         // This is just a logged warning rather than an error (as long as we
         // manage to read _something_) because the user might not actually be
         // intending to use the FlexSPI0 flash device for boot.
-        let probed = probe.read_word_32(Self::FLEXSPI_NOR_FLASH_HEADER_ADDR)?;
+        let probed = memory.read_word_32(Self::FLEXSPI_NOR_FLASH_HEADER_ADDR)?;
         if probed != Self::FLEXSPI_NOR_FLASH_HEADER_MAGIC {
             tracing::warn!(
                 "FlexSPI0 NOR flash config block starts with {:#010x} (valid blocks start with {:#010x})",
-                probed, Self::FLEXSPI_NOR_FLASH_HEADER_MAGIC,
+                probed,
+                Self::FLEXSPI_NOR_FLASH_HEADER_MAGIC,
             );
         } else {
             tracing::trace!(
@@ -501,11 +501,12 @@ impl MIMXRT5xxS {
             interface.write_word_32(0x40004214, 0x130)?; // full drive and pullup
             interface.write_word_32(0x40102010, 1 << 5)?; // PIO4_5 is an output
             interface.write_word_32(0x40103214, 0)?; // PIO4_5 is driven low
-            thread::sleep(Duration::from_millis(100));
+            interface.flush()?;
+            thread::sleep(Duration::from_micros(100));
 
             interface.write_word_32(0x40102010, 0)?; // PIO4_5 is an input
             interface.flush()?;
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_micros(100));
         } else {
             tracing::trace!("MIMXRT685-EVK FlexSPI flash reset (pulse PIO2_12)");
 
@@ -515,16 +516,19 @@ impl MIMXRT5xxS {
             // generalize this so that the reset is configurable?
             //
             // See MIMX685-EVK schematics page 12 for details.
+
+            // NOTE: This ordering deviates from what is specified in the CMSIS-pack.
             interface.write_word_32(0x40021044, 1 << 2)?; // enable HSGPIO2 clock
-            interface.write_word_32(0x40000074, 1 << 2)?; // take HSGPIO2 out of reset
+            interface.write_word_32(0x40020074, 1 << 2)?; // take HSGPIO2 out of reset
             interface.write_word_32(0x40004130, 0x130)?; // full drive and pullup
             interface.write_word_32(0x40102008, 1 << 12)?; // PIO2_12 is an output
             interface.write_word_32(0x40102288, 1 << 12)?; // PIO2_12 is driven low
-            thread::sleep(Duration::from_millis(100));
+            interface.flush()?;
+            thread::sleep(Duration::from_micros(100));
 
             interface.write_word_32(0x40102208, 1 << 12)?; // PIO2_12 is driven high
             interface.flush()?;
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_micros(100));
         }
 
         Ok(())
@@ -532,7 +536,7 @@ impl MIMXRT5xxS {
 
     fn csw_debug_ready(
         &self,
-        interface: &mut ArmCommunicationInterface<Initialized>,
+        interface: &mut dyn DapAccess,
         ap: &FullyQualifiedApAddress,
     ) -> Result<bool, ArmError> {
         let csw = interface.read_raw_ap_register(ap, 0x00)?;
@@ -548,7 +552,7 @@ impl MIMXRT5xxS {
     /// if it was necessary but unsuccessful.
     fn enable_debug_mailbox(
         &self,
-        interface: &mut ArmCommunicationInterface<Initialized>,
+        interface: &mut dyn DapAccess,
         dp: DpAddress,
         mem_ap: &FullyQualifiedApAddress,
     ) -> Result<bool, ArmError> {
@@ -585,33 +589,43 @@ impl MIMXRT5xxS {
 impl ArmDebugSequence for MIMXRT5xxS {
     fn debug_port_start(
         &self,
-        interface: &mut ArmCommunicationInterface<Initialized>,
+        interface: &mut dyn DapAccess,
         dp: DpAddress,
     ) -> Result<(), ArmError> {
-        const SW_DP_ABORT: u8 = 0x0;
-        const DP_CTRL_STAT: u8 = 0x4;
-        const DP_SELECT: u8 = 0x8;
+        let mut abort = Abort::default();
+        abort.set_wderrclr(true);
+        abort.set_orunerrclr(true);
+        abort.set_stkcmpclr(true);
+        abort.set_stkerrclr(true);
 
         tracing::trace!("MIMXRT5xxS debug port start");
 
         // Clear WDATAERR, STICKYORUN, STICKYCMP, and STICKYERR bits of CTRL/STAT Register by write to ABORT register
-        interface.write_raw_dp_register(dp, SW_DP_ABORT, 0x0000001E)?;
+        interface.write_dp_register(dp, abort)?;
+
+        let dpidr: DPIDR = interface.read_dp_register(dp)?;
 
         // Switch to DP Register Bank 0
-        interface.write_raw_dp_register(dp, DP_SELECT, 0x00000000)?;
+        interface.write_dp_register(dp, SelectV1(0))?;
 
         // Read DP CTRL/STAT Register and check if CSYSPWRUPACK and CDBGPWRUPACK bits are set
-        let powered_down =
-            (interface.read_raw_dp_register(dp, DP_CTRL_STAT)? & 0xA0000000) != 0xA0000000;
+        let mut ctrl: Ctrl = interface.read_dp_register(dp)?;
+        let powered_down = !ctrl.csyspwrupack() || !ctrl.cdbgpwrupack();
         if powered_down {
             tracing::trace!("MIMXRT5xxS is powered down, so requesting power-up");
 
             // Request Debug/System Power-Up
-            interface.write_raw_dp_register(dp, DP_CTRL_STAT, 0x50000000)?;
+            ctrl.set_csyspwrupreq(true);
+            ctrl.set_cdbgpwrupreq(true);
+            interface.write_dp_register(dp, ctrl)?;
 
             // Wait for Power-Up Request to be acknowledged
             let start = Instant::now();
-            while (interface.read_raw_dp_register(dp, DP_CTRL_STAT)? & 0xA0000000) != 0xA0000000 {
+            loop {
+                ctrl = interface.read_dp_register(dp)?;
+                if ctrl.csyspwrupack() && ctrl.cdbgpwrupack() {
+                    break;
+                }
                 if start.elapsed() >= Duration::from_secs(1) {
                     return Err(ArmError::Timeout);
                 }
@@ -623,12 +637,13 @@ impl ArmDebugSequence for MIMXRT5xxS {
         // SWD Specific Part of sequence
         // TODO: Should we skip this if we're not using SWD? How?
         // CMSIS Pack code uses: <control if="(__protocol &amp; 0xFFFF) == 2">
-        {
+        if !dpidr.min() {
             // Init AP Transfer Mode, Transaction Counter, and Lane Mask (Normal Transfer Mode, Include all Byte Lanes)
-            interface.write_raw_dp_register(dp, DP_CTRL_STAT, 0x50000F00)?;
+            ctrl.set_mask_lane(0xF);
+            interface.write_dp_register(dp, ctrl)?;
 
             // Clear WDATAERR, STICKYORUN, STICKYCMP, and STICKYERR bits of CTRL/STAT Register by write to ABORT register
-            interface.write_raw_dp_register(dp, SW_DP_ABORT, 0x0000001E)?;
+            interface.write_dp_register(dp, abort)?;
 
             let ap = FullyQualifiedApAddress::v1_with_dp(dp, 0);
             self.enable_debug_mailbox(interface, dp, &ap)?;
@@ -689,11 +704,15 @@ impl ArmDebugSequence for MIMXRT5xxS {
         self.wait_for_stop_after_reset(probe)
     }
 
-    fn reset_hardware_deassert(&self, memory: &mut dyn ArmMemoryInterface) -> Result<(), ArmError> {
+    fn reset_hardware_deassert(
+        &self,
+        memory: &mut dyn ArmDebugInterface,
+        _default_ap: &FullyQualifiedApAddress,
+    ) -> Result<(), ArmError> {
         tracing::trace!("MIMXRT5xxS reset hardware deassert");
         let n_reset = Pins(0x80).0 as u32;
 
-        let can_read_pins = memory.swj_pins(0, n_reset, 0)? != 0xffff_ffff;
+        let can_read_pins = memory.swj_pins(n_reset, n_reset, 0)? != 0xffff_ffff;
 
         thread::sleep(Duration::from_millis(50));
 
@@ -701,9 +720,9 @@ impl ArmDebugSequence for MIMXRT5xxS {
 
         if can_read_pins {
             let start = Instant::now();
-            let timeout_occured = || start.elapsed() > Duration::from_secs(1);
+            let timeout_occurred = || start.elapsed() > Duration::from_secs(1);
 
-            while assert_n_reset()? & n_reset == 0 && !timeout_occured() {
+            while assert_n_reset()? & n_reset == 0 && !timeout_occurred() {
                 // Block until either condition passes
             }
         } else {
@@ -716,4 +735,109 @@ impl ArmDebugSequence for MIMXRT5xxS {
 
     // "ResetHardware" intentionally omitted because the default implementation
     // seems equivalent to the one in the CMSIS-Pack.
+}
+
+/// Debug sequences for MIMXRT118x MCUs.
+///
+/// Currently only supports the Cortex M33.
+#[derive(Debug)]
+pub struct MIMXRT118x(());
+
+bitfield! {
+    /// SRC Reset Mask Register
+    ///
+    /// In probe-rs context used only to unmask AIRCR.SYSRESETREQ as a reset source
+    ///
+    /// Reference:
+    /// `27.6.1.5` in `i.MX RT1180 Reference Manual, Rev. 6, 09/2024`
+    #[derive(Copy, Clone)]
+    pub struct Srmask(pub u32);
+    impl Debug;
+    /// Masks CM33 reset source
+    ///
+    /// `false` - the reset source is unmasked and active
+    /// `true` - the reset source is masked and ignored
+    ///
+    /// Default value is `true`
+    pub _, set_cm33_reset_mask : 8;
+}
+
+impl MIMXRT118x {
+    fn new() -> Self {
+        Self(())
+    }
+
+    /// Create a sequence handle for the MIMXRT118x.
+    pub fn create() -> Arc<dyn ArmDebugSequence> {
+        Arc::new(Self::new())
+    }
+
+    /// Necessary for AIRCR.SYSRESETREQ to not be a noop
+    /// Reference:
+    /// binaries/Scripts/RT1180_connect_M33_wake_M7.scp:53 in Linkserver
+    /// `27.3.3.2` in `i.MX RT1180 Reference Manual, Rev. 6, 09/2024`
+    fn clear_cm33_reset_mask(
+        &self,
+        interface: &mut dyn ArmMemoryInterface,
+    ) -> Result<(), ArmError> {
+        const SRC_SRMASK: u64 = 0x54460018;
+        let mut srmask = Srmask(interface.read_word_32(SRC_SRMASK)?);
+        srmask.set_cm33_reset_mask(false);
+        tracing::trace!("Clearing the SRC.SRMASK.CM33_RESET_MASK mask...");
+        interface.write_word_32(SRC_SRMASK, srmask.0)?;
+        interface.flush()
+    }
+}
+
+impl ArmDebugSequence for MIMXRT118x {
+    fn reset_system(
+        &self,
+        interface: &mut dyn ArmMemoryInterface,
+        _core_type: crate::CoreType,
+        _: Option<u64>,
+    ) -> Result<(), ArmError> {
+        tracing::trace!("MIMXRT118x reset system");
+
+        self.clear_cm33_reset_mask(interface)?;
+        let mut aircr = Aircr(0);
+        aircr.vectkey();
+        aircr.set_sysresetreq(true);
+        interface.write_word_32(Aircr::get_mmio_address(), aircr.into())?;
+        interface.flush()?;
+        tracing::trace!("Reset requested..");
+        // After SYSRESETREQ, a _short_ sleep seems to be necessary. Otherwise debug interface enters some lock-up state.
+        // NXP's Linkserver sends a vendor CMSIS DAP command to MCU-Link after reset which seems to be just a ~50ms sleep.
+        // Doing the same seems to solve the issue ™️.
+        //
+        // It is pretty much the only reason why we cannot use a vanilla `cortex_m_reset_system`.
+        thread::sleep(Duration::from_millis(50));
+
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(500) {
+            let dhcsr = match interface.read_word_32(Dhcsr::get_mmio_address()) {
+                Ok(val) => Dhcsr(val),
+                // Some combinations of debug probe and target (in
+                // particular, hs-probe and ATSAMD21) result in
+                // register read errors while the target is
+                // resetting.
+                Err(ArmError::AccessPort {
+                    source: AccessPortError::RegisterRead { .. },
+                    ..
+                }) => continue,
+                Err(err) => return Err(err),
+            };
+            if dhcsr.s_reset_st() {
+                tracing::trace!("System reset was successful");
+                return Ok(());
+            }
+        }
+
+        tracing::error!("System reset timed out");
+        Err(ArmError::Timeout)
+    }
+
+    fn allowed_access_ports(&self) -> Vec<u8> {
+        // AP5 locks the whole DP if you try to read its IDR.
+        vec![0, 1, 3, 4, 6]
+    }
 }

@@ -1,0 +1,152 @@
+name: esp32s2
+manufacturer:
+  id: 0x12
+  cc: 0xc
+chip_detection:
+- !Espressif
+  idcode: 0x120034e5
+  magic_address: 0x40001000
+  variants:
+    0x7c6: esp32s2
+variants:
+- name: esp32s2
+  cores:
+  - name: main
+    type: xtensa
+    core_access_options: !Xtensa
+      core_properties:
+        debug_level: 6
+        hw_breakpoint_num: 2
+        window_properties:
+          num_aregs: 64
+      skip_bulk_write_status: true
+  memory_map:
+  - !Nvm
+    range:
+      start: 0x0
+      end: 0x4000000
+    cores:
+    - main
+    access:
+      read: false
+      execute: false
+      boot: true
+  - !Nvm
+    name: External data bus 1
+    range:
+      start: 0x3f000000
+      end: 0x3f400000
+    cores:
+    - main
+    is_alias: true
+    access:
+      execute: false
+  - !Nvm
+    name: External data bus 2
+    range:
+      start: 0x3f500000
+      end: 0x3ff80000
+    cores:
+    - main
+    is_alias: true
+    access:
+      execute: false
+  - !Generic
+    name: ROM1, Data bus
+    range:
+      start: 0x3ffa0000
+      end: 0x3ffb0000
+    cores:
+    - main
+  - !Ram
+    name: SRAM0, Data bus
+    range:
+      start: 0x3ffb0000
+      end: 0x3ffb8000
+    cores:
+    - main
+  - !Ram
+    name: SRAM1, Data bus
+    range:
+      start: 0x3ffb8000
+      end: 0x40000000
+    cores:
+    - main
+  - !Generic
+    name: ROM0
+    range:
+      start: 0x40000000
+      end: 0x40010000
+    cores:
+    - main
+  - !Generic
+    name: ROM1
+    range:
+      start: 0x40010000
+      end: 0x40020000
+    cores:
+    - main
+  - !Ram
+    name: SRAM0, Instruction bus
+    range:
+      start: 0x40020000
+      end: 0x40028000
+    cores:
+    - main
+  - !Ram
+    name: SRAM1, Instruction bus
+    range:
+      start: 0x40028000
+      end: 0x40070000
+    cores:
+    - main
+  - !Nvm
+    name: External instruction bus
+    range:
+      start: 0x40080000
+      end: 0x40800000
+    cores:
+    - main
+    is_alias: true
+  flash_algorithms:
+  - esp32s2-flashloader
+  jtag:
+    scan_chain:
+    - name: main
+      ir_len: 5
+  default_binary_format: idf
+flash_algorithms:
+- name: esp32s2-flashloader
+  description: A flash loader for the esp32s2.
+  default: true
+  instructions: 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
+  load_address: 0x4002c400
+  data_load_address: 0x3ffcc400
+  pc_init: 0x464
+  pc_uninit: 0x4a0
+  pc_program_page: 0x478
+  pc_erase_sector: 0x454
+  pc_erase_all: 0x448
+  pc_read: 0x48c
+  vendor_functions:
+    ChipRevision: 0x4b0
+    FlashSize: 0x4bc
+    Signatures_md5: 0x4c8
+  data_section_offset: 0xf88
+  rtt_location: 0x3ffe0070
+  rtt_poll_interval: 500
+  flash_properties:
+    address_range:
+      start: 0x0
+      end: 0x40000000
+    page_size: 0x4000
+    erased_byte_value: 0xff
+    program_page_timeout: 2000
+    erase_sector_timeout: 2000
+    sectors:
+    - size: 0x10000
+      address: 0x0
+  cores:
+  - main
+  stack_overflow_check: false
+  transfer_encoding: miniz

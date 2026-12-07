@@ -1,13 +1,22 @@
-use std::{fmt::Debug, time::Duration};
+//! Low level access to the Xtensa Debug Module (XDM).
+use std::{
+    fmt::Debug,
+    time::{Duration, Instant},
+};
+
+use bitvec::{field::BitField, slice::BitSlice};
 
 use crate::{
     architecture::xtensa::arch::instruction::{Instruction, InstructionEncoding},
     probe::{
-        CommandResult, DebugProbeError, DeferredResultIndex, DeferredResultSet, JTAGAccess,
-        JtagCommandQueue, JtagWriteCommand, ShiftDrCommand,
+        BitSequence, CommandResult, JtagBatch, JtagChain, JtagWriteCommand, JtagWriteData,
+        ShiftDrCommand, ShiftDrData,
+        queue::{BatchError, Handle, JtagQueue, Results},
     },
-    Error as ProbeRsError,
 };
+
+use crate::probe::DebugProbeError;
+use crate::probe::common::valid_idcode;
 
 use super::communication_interface::XtensaError;
 
@@ -21,6 +30,12 @@ const NARADR_DDREXEC: u8 = 0x46;
 const NARADR_DIR0EXEC: u8 = 0x47;
 // Assume we only support 16-24b instructions for now
 const NARADR_DIR0: u8 = 0x48;
+
+/// Idle TCK cycles after an instruction, after the first instruction that was still running at
+/// its status check.
+const MIN_EXEC_IDLE_CYCLES: u32 = 64;
+/// The largest number of idle TCK cycles after an instruction.
+const MAX_EXEC_IDLE_CYCLES: u32 = 4096;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum TapInstruction {
@@ -51,19 +66,6 @@ impl TapInstruction {
             TapInstruction::Idcode => 32,
         }
     }
-
-    fn capture_to_u8(self, capture: &[u8]) -> u8 {
-        capture[0]
-    }
-
-    fn capture_to_u32(self, capture: &[u8]) -> u32 {
-        match self {
-            TapInstruction::Ndr | TapInstruction::Idcode => {
-                u32::from_le_bytes(capture.try_into().unwrap())
-            }
-            _ => capture[0] as u32,
-        }
-    }
 }
 
 /// Power registers are separate from the other registers. They are part of the Access Port.
@@ -84,6 +86,7 @@ impl From<PowerDevice> for TapInstruction {
     }
 }
 
+/// Errors that can occur when accessing Xtensa Debug Module registers.
 #[derive(thiserror::Error, Debug, Copy, Clone, docsplay::Display)]
 pub enum DebugRegisterError {
     /// Register is busy
@@ -92,13 +95,14 @@ pub enum DebugRegisterError {
     /// Register-specific error
     Error,
 
-    /// Unexpected value {0}
+    /// Unexpected value {0:#04x}
     Unexpected(u8),
 }
 
+/// Xtensa Debug Module errors
 #[derive(thiserror::Error, Debug, Clone, Copy, docsplay::Display)]
 pub enum Error {
-    /// Error {access} register {narsel:#04X}
+    /// Error {access} {print_narsel(narsel)} register
     Xdm {
         /// Nexus Address Register selector. Contains the ID of the register being accessed.
         narsel: u8,
@@ -111,7 +115,7 @@ pub enum Error {
     },
 
     /// The instruction execution has encountered an exception.
-    ExecExeception,
+    ExecException,
 
     /// The core is still executing a previous instruction.
     ExecBusy,
@@ -127,8 +131,23 @@ pub enum Error {
     XdmPoweredOff,
 }
 
+fn print_narsel(narsel: &u8) -> String {
+    let name = match *narsel {
+        0x40 => "the OCDID",
+        0x42 => "the DCRCLR",
+        0x43 => "the DCRSET",
+        0x44 => "the DSR",
+        0x45 => "the DDR",
+        0x46 => "the DDREXEC",
+        0x47 => "the DIR0EXEC",
+        0x48 => "the DIR0",
+        _ => "an unknown",
+    };
+    format!("{name} ({narsel:#04X})")
+}
+
 #[derive(Debug, Default)]
-pub struct XdmState {
+pub(crate) struct XdmState {
     /// The last instruction to be executed.
     // This is used to:
     // - detect incorrect uses of `schedule_write_ddr_and_execute` which expects an instruction to
@@ -139,10 +158,10 @@ pub struct XdmState {
 
     /// The command queue for the current batch. JTAG accesses are batched to reduce the number of
     /// IO operations.
-    queue: JtagCommandQueue,
+    queue: JtagQueue<Error>,
 
     /// The results of the reads in the already executed batched JTAG commands.
-    jtag_results: DeferredResultSet,
+    jtag_results: Results,
 
     /// Read handles for accesses that need to force capturing their bits.
     ///
@@ -150,7 +169,24 @@ pub struct XdmState {
     /// the number of JTAG operations. However, some accesses need to capture their bits to
     /// complete correctly, or to - ironically - increase performance. We store their otherwise
     /// ignored handles in this vector and drop them when we're done with the batch.
-    status_idxs: Vec<DeferredResultIndex>,
+    status_idxs: Vec<Handle<CommandResult>>,
+
+    /// Idle TCK cycles after an instruction that probe-rs waits for. Zero until an instruction is
+    /// still running at its status check.
+    ///
+    /// On the ESP32, a load that misses the flash cache stays busy when the next debug module
+    /// access comes in while it runs.
+    exec_idle_cycles: u32,
+
+    /// Whether the NAR scan of a fast memory store skips the status capture of the access before
+    /// it.
+    skip_bulk_write_status: bool,
+}
+
+impl XdmState {
+    pub(crate) fn set_skip_bulk_write_status(&mut self, skip: bool) {
+        self.skip_bulk_write_status = skip;
+    }
 }
 
 /// The lower level functions of the Xtensa Debug Module.
@@ -158,68 +194,102 @@ pub struct XdmState {
 // move the instruction execution into the current communication_interface module.
 #[derive(Debug)]
 pub struct Xdm<'probe> {
-    /// The JTAG interface.
-    pub probe: &'probe mut dyn JTAGAccess,
+    probe: JtagChain<'probe>,
 
-    /// Debug module state.
     state: &'probe mut XdmState,
 }
 
 impl<'probe> Xdm<'probe> {
-    pub fn new(probe: &'probe mut dyn JTAGAccess, state: &'probe mut XdmState) -> Self {
+    pub(crate) fn new(probe: JtagChain<'probe>, state: &'probe mut XdmState) -> Self {
         // TODO implement openocd's esp32_queue_tdi_idle() to prevent potentially damaging flash ICs
 
         Self { probe, state }
     }
 
+    /// Move the TAP to Test-Logic-Reset, then to Run-Test/Idle.
+    ///
+    /// Use this after an event outside of probe-rs's control, such as a system reset, leaves the
+    /// TAP in an unknown state.
+    pub fn tap_reset(&mut self) -> Result<(), XtensaError> {
+        let mut batch = JtagBatch::new();
+        self.probe.tap_reset(&mut batch);
+        self.probe.run(batch).map(|_| ()).map_err(XtensaError::from)
+    }
+
+    fn exchange_register(
+        &mut self,
+        address: u32,
+        dr: BitSequence,
+        idle_cycles: u32,
+    ) -> Result<BitSequence, XtensaError> {
+        if address > self.probe.params().max_ir_address() {
+            return Err(DebugProbeError::Other(format!(
+                "Invalid instruction register access: {address}"
+            ))
+            .into());
+        }
+
+        let ir_len = self.probe.params().irlen;
+        let mut batch = JtagBatch::new();
+        let ir = BitSequence::from_bytes(&address.to_le_bytes(), ir_len);
+        self.probe.shift_ir(&mut batch, &ir);
+        let handle = self.probe.exchange_dr(&mut batch, &dr);
+        self.probe.run_test_idle(&mut batch, idle_cycles);
+        let mut results = self.probe.run(batch)?;
+        results
+            .take(handle)
+            .map_err(|_| XtensaError::BatchedResultNotAvailable)
+    }
+
     #[tracing::instrument(skip(self))]
     pub(crate) fn enter_debug_mode(&mut self) -> Result<(), XtensaError> {
-        self.probe.tap_reset()?;
+        self.state.queue = JtagQueue::new();
+        self.state.jtag_results = Results::new();
+
+        self.tap_reset()?;
+
+        // Reset PCM
+        let mut pwr_control = PowerControl(0);
+        pwr_control.set_debug_reset(true);
+        pwr_control.set_debug_wakeup(true);
+        self.pwr_write(PowerDevice::PowerControl, pwr_control.0)?;
+
+        // Reset must be high for 10 CPU clocks.
+        std::thread::sleep(Duration::from_millis(1));
 
         let mut pwr_control = PowerControl(0);
-
         pwr_control.set_debug_wakeup(true);
         pwr_control.set_mem_wakeup(true);
         pwr_control.set_core_wakeup(true);
-
-        // Wakeup and enable the JTAG
+        // Wakeup. We enable JTAG in a separate write.
         self.pwr_write(PowerDevice::PowerControl, pwr_control.0)?;
 
-        tracing::trace!("Waiting for power domain to turn on");
-        let now = std::time::Instant::now();
-        loop {
-            let bits = self.pwr_write(PowerDevice::PowerStat, 0)?;
-            if PowerStatus(bits).debug_domain_on() {
-                break;
-            }
-
-            if now.elapsed() > Duration::from_millis(500) {
-                return Err(XtensaError::Timeout);
-            }
-        }
-
         // Set JTAG_DEBUG_USE separately to ensure it doesn't get reset by a previous write.
-        // We don't reset anything but this is a good practice to avoid sneaky issues.
+        // "any write to PWRCTL when JtagDebugUse is set also clears the bit".
         pwr_control.set_jtag_debug_use(true);
         self.pwr_write(PowerDevice::PowerControl, pwr_control.0)?;
 
-        // enable the debug module
-        self.write_nexus_register(DebugControlSet({
-            let mut reg = DebugControlBits(0);
-            reg.set_enable_ocd(true);
-            reg
-        }))?;
+        // After software deasserts this bit (DebugReset), before reading other Debug registers,
+        // polling on bit 31 of the Debug Status Register (see Table 5-22) should be performed until
+        // it returns 1'b1.
+        let now = Instant::now();
+        loop {
+            let status = self.status()?;
+            if status.dbgmod_power_on() {
+                break;
+            }
 
-        // read the device_id
-        let device_id = self.read_nexus_register::<OcdId>()?.0;
-
-        if device_id == 0 || device_id == !0 {
-            return Err(DebugProbeError::TargetNotFound.into());
+            if now.elapsed() > Duration::from_millis(100) {
+                return Err(XtensaError::CoreDisabled);
+            }
         }
-        tracing::info!("Found Xtensa device with OCDID: 0x{:08X}", device_id);
 
-        let status = self.status()?;
-        tracing::debug!("{:?}", status);
+        let mut reset_bits = PowerStatus(0);
+        reset_bits.set_core_was_reset(true);
+        reset_bits.set_debug_was_reset(true);
+        self.pwr_write(PowerDevice::PowerStat, reset_bits.0)?;
+
+        self.check_enabled()?;
 
         // we might find that an old instruction execution left the core with an exception
         // try to clear problematic bits
@@ -231,26 +301,78 @@ impl<'probe> Xdm<'probe> {
             status.set_exec_overrun(true);
             status.set_debug_pend_break(true);
             status.set_debug_pend_host(true);
+            status.set_debug_int_break(true);
 
             status
+        })?;
+
+        // configure the debug module
+        self.debug_control({
+            let mut reg = DebugControlBits(0);
+            reg.set_enable_ocd(true);
+            reg
         })?;
 
         Ok(())
     }
 
-    pub fn clear_exec_exception(&mut self) -> Result<(), XtensaError> {
-        self.write_nexus_register({
+    /// Schedule a write of the Debug Control Register
+    pub fn debug_control(&mut self, bits: DebugControlBits) -> Result<(), XtensaError> {
+        self.schedule_write_nexus_register(DebugControlSet(bits));
+        self.schedule_write_nexus_register(DebugControlClear({
+            let mut reg = DebugControlBits(0);
+
+            reg.set_break_in_en(!bits.break_in_en());
+            reg.set_break_out_en(!bits.break_out_en());
+            reg.set_debug_sw_active(!bits.debug_sw_active());
+            reg.set_run_stall_in_en(!bits.run_stall_in_en());
+            reg.set_debug_mode_out_en(!bits.debug_mode_out_en());
+
+            reg
+        }));
+        // Clear pending interrupts that would re-enter us into the Stopped state.
+        self.schedule_write_nexus_register({
             let mut status = DebugStatus(0);
 
-            status.set_exec_exception(true);
+            status.set_debug_pend_break(true);
+            status.set_debug_int_break(true);
 
             status
-        })?;
+        });
 
         Ok(())
     }
 
-    pub(super) fn execute(&mut self) -> Result<(), XtensaError> {
+    fn check_enabled(&mut self) -> Result<(), XtensaError> {
+        let Ok(device_id) = self.read_nexus_register::<OcdId>() else {
+            return Err(XtensaError::CoreDisabled);
+        };
+        let device_id = device_id.0;
+        tracing::debug!("Read OCDID: {:#010X}", device_id);
+
+        if device_id == 0 || device_id == u32::MAX {
+            // Disable the debug module if we can't work with it.
+            self.pwr_write(PowerDevice::PowerControl, 0)?;
+            return Err(XtensaError::CoreDisabled);
+        }
+        tracing::info!("Found Xtensa device with OCDID: {:#010X}", device_id);
+        Ok(())
+    }
+
+    /// Read and clear the `PowerStatus` flags.
+    pub fn power_status(&mut self, clear: PowerStatus) -> Result<PowerStatus, XtensaError> {
+        let bits = self.pwr_write(PowerDevice::PowerStat, clear.0)?;
+        Ok(PowerStatus(bits))
+    }
+
+    /// Read and clear the `core_was_reset` flag.
+    pub fn read_power_status(&mut self) -> Result<PowerStatus, XtensaError> {
+        let bits = self.pwr_write(PowerDevice::PowerStat, 0)?;
+        Ok(PowerStatus(bits))
+    }
+
+    /// Execute the queued commands.
+    pub fn execute(&mut self) -> Result<(), XtensaError> {
         let mut queue = std::mem::take(&mut self.state.queue);
 
         tracing::debug!("Executing {} commands", queue.len());
@@ -259,37 +381,80 @@ impl<'probe> Xdm<'probe> {
         // We take now to avoid a possibly recursive call to clear before it's time.
         let _idxs = std::mem::take(&mut self.state.status_idxs);
 
+        let mut started = Instant::now();
+        let mut previous_queue_len = queue.len();
         while !queue.is_empty() {
-            match self.probe.write_register_batch(&queue) {
+            match queue.execute(|queue| self.probe.run_command_batch(queue)) {
                 Ok(result) => {
                     self.state.jtag_results.merge_from(result);
                     return Ok(());
                 }
                 Err(e) => {
-                    match e.error {
-                        ProbeRsError::Xtensa(XtensaError::XdmError(Error::Xdm {
-                            source: DebugRegisterError::Busy,
-                            ..
-                        })) => {
-                            // The specific nexus register may need some longer delay. For now we just
-                            // retry, but we should probably add some no-ops later.
-                        }
-                        ProbeRsError::Xtensa(XtensaError::XdmError(Error::ExecBusy)) => {
-                            // The instruction is still executing. We don't do anything except clear the
-                            // error and retry.
-                            // While this is recursive, this register read-write does not involve
-                            // instructions so we can't end up with an unbounded recursion here.
-                            self.clear_exec_exception()?;
-                        }
-                        ProbeRsError::Probe(error) => return Err(error.into()),
-                        ProbeRsError::Xtensa(error) => return Err(error),
-                        other => panic!("Unexpected error: {other}"),
-                    }
-
-                    // queue up the remaining commands when we retry
+                    // Consume the successful commands.
                     queue.consume(e.results.len());
+
+                    match e.error {
+                        BatchError::Specific(err) => {
+                            // err is now ProbeRsError, not Box<dyn Error>
+                            match err {
+                                Error::Xdm {
+                                    source: DebugRegisterError::Busy,
+                                    ..
+                                } => {
+                                    // The specific nexus register may need some longer delay. For now we just
+                                    // retry, but we should probably add some no-ops later.
+                                }
+                                Error::ExecBusy => {
+                                    // The probe ran the rest of the batch while the instruction
+                                    // was still running, and the core ignored the instructions in
+                                    // it. Only the results before the status check are correct,
+                                    // so the caller must run its access again.
+                                    self.state.jtag_results.merge_from(e.results);
+                                    self.state.exec_idle_cycles = (self.state.exec_idle_cycles * 2)
+                                        .clamp(MIN_EXEC_IDLE_CYCLES, MAX_EXEC_IDLE_CYCLES);
+                                    self.wait_for_exec_idle()?;
+                                    return Err(XtensaError::XdmError(Error::ExecBusy));
+                                }
+                                Error::ExecOverrun => {
+                                    // Clear exception/overrun to allow executing further instructions.
+                                    self.clear_exception_state()?;
+                                    // This state is reported by a DebugStatus read. We need to rewind this read and
+                                    // the previous commands that attempted to execute an instruction. Commands come in NAR-NDR
+                                    // pairs, and we don't have to rewind the last NDR, because the failed instruction is not
+                                    // part of the returned results, hence it is not consumed.
+                                    if !queue.rewind(3) {
+                                        return Err(XtensaError::XdmError(Error::ExecOverrun));
+                                    }
+                                }
+                                Error::ExecException => {
+                                    // Clear exception to allow executing further instructions.
+                                    self.clear_exception_state()?;
+                                    // TODO: in the future, we might want to bubble up the exception cause.
+                                    // We might also want to store this error for each result that has not
+                                    // yet been read.
+                                    return Err(XtensaError::XdmError(Error::ExecException));
+                                }
+
+                                error => return Err(XtensaError::XdmError(error)),
+                            }
+                        }
+                        BatchError::Probe(debug_probe_error) => {
+                            return Err(debug_probe_error.into());
+                        }
+                    };
+
                     self.state.jtag_results.merge_from(e.results);
                 }
+            }
+
+            // If progress was made, reset the timeout.
+            if queue.len() < previous_queue_len {
+                started = Instant::now();
+                previous_queue_len = queue.len();
+            }
+
+            if started.elapsed() > Duration::from_millis(500) {
+                return Err(XtensaError::Timeout);
             }
         }
 
@@ -298,51 +463,73 @@ impl<'probe> Xdm<'probe> {
 
     pub(crate) fn read_deferred_result(
         &mut self,
-        index: DeferredResultIndex,
+        index: Handle<CommandResult>,
     ) -> Result<CommandResult, XtensaError> {
         match self.state.jtag_results.take(index) {
             Ok(result) => Ok(result),
-            Err(index) => {
+            Err(handle) => {
                 self.execute()?;
-                // We can lose data if `execute` fails.
                 self.state
                     .jtag_results
-                    .take(index)
+                    .take(handle)
                     .map_err(|_| XtensaError::BatchedResultNotAvailable)
             }
         }
     }
 
-    fn do_nexus_op(&mut self, nar: u8, ndr: u32, transform: TransformFn) -> DeferredResultIndex {
-        let nar = self.state.queue.schedule(JtagWriteCommand {
-            address: TapInstruction::Nar.code(),
-            data: nar.to_le_bytes().to_vec(),
-            len: TapInstruction::Nar.bits(),
+    /// Schedule a NAR scan with `nar`, then an NDR scan with `ndr` and `idle_cycles` TCK cycles in
+    /// Run-Test/Idle after it.
+    ///
+    /// With `check_status`, the NAR scan captures the status of the previous access.
+    fn do_nexus_op(
+        &mut self,
+        nar: u8,
+        ndr: u32,
+        idle_cycles: u32,
+        check_status: bool,
+        transform: TransformFn,
+    ) -> Handle<CommandResult> {
+        let nar_idx = self.state.queue.schedule(JtagWriteCommand {
+            data: JtagWriteData {
+                address: TapInstruction::Nar.code(),
+                data: BitSequence::from_bytes(
+                    &nar.to_le_bytes(),
+                    TapInstruction::Nar.bits() as usize,
+                ),
+                idle_cycles: 0,
+            },
             transform: |write, capture| {
-                let capture = TapInstruction::Nar.capture_to_u8(&capture);
-                let nar = write.data[0] >> 1;
-                let write = write.data[0] & 1 == 1;
+                let capture = capture.load_le::<u8>();
+                let nar_byte = write.data.as_bits().load_le::<u8>();
+                let nar = nar_byte >> 1;
+                let is_write = nar_byte & 1 == 1;
 
-                // eww...?
-                Err(ProbeRsError::Xtensa(XtensaError::XdmError(Error::Xdm {
+                Err(Error::Xdm {
                     narsel: nar,
-                    access: if write { "writing" } else { "reading" },
+                    access: if is_write { "writing" } else { "reading" },
                     source: match capture & 0b00000011 {
                         0 => return Ok(CommandResult::None),
                         1 => DebugRegisterError::Error,
                         2 => DebugRegisterError::Busy,
                         _ => DebugRegisterError::Unexpected(capture),
                     },
-                })))
+                })
             },
         });
 
         // We save the nar reader because we want to capture the previous status.
-        self.state.status_idxs.push(nar);
+        if check_status {
+            self.state.status_idxs.push(nar_idx);
+        }
 
         self.state.queue.schedule(ShiftDrCommand {
-            data: ndr.to_le_bytes().to_vec(),
-            len: TapInstruction::Ndr.bits(),
+            inner: ShiftDrData {
+                data: BitSequence::from_bytes(
+                    &ndr.to_le_bytes(),
+                    TapInstruction::Ndr.bits() as usize,
+                ),
+                idle_cycles,
+            },
             transform,
         })
     }
@@ -351,54 +538,78 @@ impl<'probe> Xdm<'probe> {
     fn schedule_dbg_read_and_transform(
         &mut self,
         address: u8,
+        idle_cycles: u32,
         transform: TransformFn,
-    ) -> DeferredResultIndex {
+    ) -> Handle<CommandResult> {
         let regdata = address << 1;
 
-        self.do_nexus_op(regdata, 0, transform)
+        self.do_nexus_op(regdata, 0, idle_cycles, true, transform)
     }
 
     /// Perform an access to a register
-    fn schedule_dbg_read(&mut self, address: u8) -> DeferredResultIndex {
-        self.schedule_dbg_read_and_transform(address, transform_u32)
+    fn schedule_dbg_read(&mut self, address: u8) -> Handle<CommandResult> {
+        self.schedule_dbg_read_and_transform(address, 0, transform_u32)
     }
 
     /// Perform an access to a register
-    fn schedule_dbg_write(&mut self, address: u8, value: u32) -> DeferredResultIndex {
+    fn schedule_dbg_write(
+        &mut self,
+        address: u8,
+        value: u32,
+        idle_cycles: u32,
+    ) -> Handle<CommandResult> {
+        self.schedule_dbg_write_with_check(address, value, idle_cycles, true)
+    }
+
+    /// Perform an access to a register. With `check_status`, check the status of the previous
+    /// access.
+    fn schedule_dbg_write_with_check(
+        &mut self,
+        address: u8,
+        value: u32,
+        idle_cycles: u32,
+        check_status: bool,
+    ) -> Handle<CommandResult> {
         let regdata = (address << 1) | 1;
 
-        self.do_nexus_op(regdata, value, transform_noop)
+        self.do_nexus_op(regdata, value, idle_cycles, check_status, transform_noop)
     }
 
     fn pwr_write(&mut self, dev: PowerDevice, value: u8) -> Result<u8, XtensaError> {
         let instr = TapInstruction::from(dev);
 
-        let capture = self
-            .probe
-            .write_register(instr.code(), &[value], instr.bits())?;
+        let capture = self.exchange_register(
+            instr.code(),
+            BitSequence::from_bytes(&[value], instr.bits() as usize),
+            0,
+        )?;
 
-        let res = instr.capture_to_u8(&capture);
-
+        let res = capture.as_bits().load_le::<u8>();
         tracing::trace!("pwr_write response: {:?}", res);
 
         Ok(res)
     }
 
-    pub(super) fn read_idcode(&mut self) -> Result<u32, XtensaError> {
+    pub(super) fn read_idcode(&mut self) -> Result<Option<u32>, XtensaError> {
+        self.tap_reset()?;
         let instr = TapInstruction::Idcode;
 
-        let capture = self
-            .probe
-            .write_register(instr.code(), &[0, 0, 0, 0], instr.bits())?;
+        let capture = self.exchange_register(
+            instr.code(),
+            BitSequence::repeat(false, instr.bits() as usize),
+            0,
+        )?;
 
-        let res = instr.capture_to_u32(&capture);
+        let res = capture.as_bits().load_le::<u32>();
 
         tracing::debug!("idcode response: {:x?}", res);
 
-        Ok(res)
+        Ok(valid_idcode(res))
     }
 
-    fn schedule_read_nexus_register<R: NexusRegister>(&mut self) -> DeferredResultIndex {
+    pub(super) fn schedule_read_nexus_register<R: NexusRegister>(
+        &mut self,
+    ) -> Handle<CommandResult> {
         tracing::debug!("Reading from {}", R::NAME);
         self.schedule_dbg_read(R::ADDRESS)
     }
@@ -412,12 +623,15 @@ impl<'probe> Xdm<'probe> {
         Ok(reg)
     }
 
-    fn schedule_write_nexus_register<R: NexusRegister>(&mut self, register: R) {
+    pub(crate) fn schedule_write_nexus_register<R: NexusRegister>(&mut self, register: R) {
         tracing::debug!("Writing {}: {:08x}", R::NAME, register.bits());
-        self.schedule_dbg_write(R::ADDRESS, register.bits());
+        self.schedule_dbg_write(R::ADDRESS, register.bits(), 0);
     }
 
-    fn write_nexus_register<R: NexusRegister>(&mut self, register: R) -> Result<(), XtensaError> {
+    pub(crate) fn write_nexus_register<R: NexusRegister>(
+        &mut self,
+        register: R,
+    ) -> Result<(), XtensaError> {
         self.schedule_write_nexus_register(register);
         self.execute()
     }
@@ -427,8 +641,11 @@ impl<'probe> Xdm<'probe> {
     }
 
     pub(super) fn schedule_wait_for_exec_done(&mut self) {
-        let status_reader = self
-            .schedule_dbg_read_and_transform(DebugStatus::ADDRESS, transform_instruction_status);
+        let status_reader = self.schedule_dbg_read_and_transform(
+            DebugStatus::ADDRESS,
+            0,
+            transform_instruction_status,
+        );
 
         self.state.status_idxs.push(status_reader);
     }
@@ -488,6 +705,8 @@ impl<'probe> Xdm<'probe> {
             let mut control = DebugControlBits(0);
 
             control.set_enable_ocd(true);
+            control.set_break_in_en(true);
+            control.set_break_out_en(true);
 
             control
         }))?;
@@ -508,7 +727,12 @@ impl<'probe> Xdm<'probe> {
         });
 
         self.schedule_execute_instruction(Instruction::Rfdo(0));
-        self.execute()
+        match self.execute() {
+            Ok(_) => Ok(()),
+            // Core may just have resumed into a `waiti`
+            Err(XtensaError::XdmError(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     pub(super) fn schedule_write_instruction(&mut self, instruction: Instruction) {
@@ -528,19 +752,25 @@ impl<'probe> Xdm<'probe> {
 
         match instruction.encode() {
             InstructionEncoding::Narrow(inst) => {
-                self.schedule_write_nexus_register(DebugInstructionAndExecRegister(inst));
+                self.schedule_write_exec_register(DebugInstructionAndExecRegister(inst));
             }
         }
 
         self.schedule_wait_for_last_instruction();
     }
 
-    pub(super) fn schedule_read_ddr(&mut self) -> DeferredResultIndex {
+    pub(super) fn schedule_read_ddr(&mut self) -> Handle<CommandResult> {
         self.schedule_read_nexus_register::<DebugDataRegister>()
     }
 
-    pub(super) fn schedule_read_ddr_and_execute(&mut self) -> DeferredResultIndex {
-        let reader = self.schedule_read_nexus_register::<DebugDataAndExecRegister>();
+    pub(super) fn schedule_read_ddr_and_execute(&mut self) -> Handle<CommandResult> {
+        tracing::debug!("Reading from {}", DebugDataAndExecRegister::NAME);
+        let idle_cycles = self.exec_idle_cycles();
+        let reader = self.schedule_dbg_read_and_transform(
+            DebugDataAndExecRegister::ADDRESS,
+            idle_cycles,
+            transform_u32,
+        );
         self.schedule_wait_for_last_instruction();
 
         reader
@@ -557,27 +787,55 @@ impl<'probe> Xdm<'probe> {
             tracing::warn!("Writing DDREXEC without instruction");
         }
 
-        self.schedule_write_nexus_register(DebugDataAndExecRegister(ddr));
+        self.schedule_write_exec_register(DebugDataAndExecRegister(ddr));
         self.schedule_wait_for_last_instruction();
     }
 
     fn schedule_wait_for_last_instruction(&mut self) {
-        // Assume some instructions complete practically instantly and don't waste bandwidth
-        // checking their results.
-        if !matches!(
-            self.state.last_instruction,
-            Some(
-                Instruction::Lddr32P(_)
-                    | Instruction::Sddr32P(_)
-                    | Instruction::Rsr(_, _)
-                    | Instruction::Wsr(_, _)
-            )
-        ) {
+        if self.last_instruction_waits() {
             self.schedule_wait_for_exec_done();
         }
     }
 
-    pub fn reset_and_halt(&mut self) -> Result<(), XtensaError> {
+    /// Whether probe-rs checks the status of the last instruction.
+    fn last_instruction_waits(&self) -> bool {
+        // Assume some instructions complete practically instantly and don't waste bandwidth
+        // checking their results.
+        self.state.last_instruction.is_some_and(|instruction| {
+            !matches!(
+                instruction,
+                Instruction::Rsr(_, _)
+                    | Instruction::Wsr(_, _)
+                    | Instruction::Lddr32P(_)
+                    | Instruction::Sddr32P(_)
+            )
+        })
+    }
+
+    /// Idle TCK cycles after the last instruction starts, before the next debug module access.
+    fn exec_idle_cycles(&self) -> u32 {
+        if self.last_instruction_waits() {
+            self.state.exec_idle_cycles
+        } else {
+            0
+        }
+    }
+
+    /// Write a register that starts the last instruction.
+    ///
+    /// With `skip_bulk_write_status`, the NAR scan of a bulk store (`SDDR32.P`) does not capture
+    /// the status of the access before it. The debug module reports an error or busy status only
+    /// for variable-time registers (TRAXDATA), and the capture makes the probe read the data back.
+    fn schedule_write_exec_register<R: NexusRegister>(&mut self, register: R) {
+        tracing::debug!("Writing {}: {:08x}", R::NAME, register.bits());
+        let idle_cycles = self.exec_idle_cycles();
+        let check_status = !(self.state.skip_bulk_write_status
+            && matches!(self.state.last_instruction, Some(Instruction::Sddr32P(_))));
+        self.schedule_dbg_write_with_check(R::ADDRESS, register.bits(), idle_cycles, check_status);
+    }
+
+    pub(crate) fn reset_and_halt(&mut self) -> Result<(), XtensaError> {
+        self.execute()?;
         self.pwr_write(PowerDevice::PowerControl, {
             let mut pwr_control = PowerControl(0);
 
@@ -604,120 +862,220 @@ impl<'probe> Xdm<'probe> {
 
         Ok(())
     }
+
+    /// Wait until the core has run its instruction, and clear the errors that the instructions
+    /// which came in during it left.
+    fn wait_for_exec_idle(&mut self) -> Result<(), XtensaError> {
+        let start = Instant::now();
+        while self.status()?.exec_busy() {
+            if start.elapsed() > Duration::from_millis(100) {
+                return Err(XtensaError::Timeout);
+            }
+        }
+        self.clear_exception_state()
+    }
+
+    fn clear_exception_state(&mut self) -> Result<(), XtensaError> {
+        self.write_nexus_register({
+            let mut status = DebugStatus(0);
+
+            status.set_exec_exception(true);
+            status.set_exec_overrun(true);
+
+            status
+        })
+    }
 }
 
-type TransformFn = fn(&ShiftDrCommand, Vec<u8>) -> Result<CommandResult, ProbeRsError>;
+type TransformFn = fn(&ShiftDrData, &BitSlice) -> Result<CommandResult, Error>;
 
-fn transform_u32(
-    _command: &ShiftDrCommand,
-    capture: Vec<u8>,
-) -> Result<CommandResult, ProbeRsError> {
-    Ok(CommandResult::U32(
-        TapInstruction::Ndr.capture_to_u32(&capture),
-    ))
+fn transform_u32(_data: &ShiftDrData, capture: &BitSlice) -> Result<CommandResult, Error> {
+    Ok(CommandResult::U32(capture.load_le::<u32>()))
 }
 
-fn transform_noop(
-    _command: &ShiftDrCommand,
-    _capture: Vec<u8>,
-) -> Result<CommandResult, ProbeRsError> {
+fn transform_noop(_data: &ShiftDrData, _capture: &BitSlice) -> Result<CommandResult, Error> {
     Ok(CommandResult::None)
 }
 
 fn transform_instruction_status(
-    _command: &ShiftDrCommand,
-    capture: Vec<u8>,
-) -> Result<CommandResult, ProbeRsError> {
-    let status = DebugStatus(TapInstruction::Ndr.capture_to_u32(&capture));
+    _data: &ShiftDrData,
+    capture: &BitSlice,
+) -> Result<CommandResult, Error> {
+    let status = DebugStatus(capture.load_le::<u32>());
 
     if status.exec_overrun() {
-        return Err(ProbeRsError::Xtensa(XtensaError::XdmError(
-            Error::ExecOverrun,
-        )));
+        return Err(Error::ExecOverrun);
     }
     if status.exec_exception() {
-        return Err(ProbeRsError::Xtensa(XtensaError::XdmError(
-            Error::ExecExeception,
-        )));
+        return Err(Error::ExecException);
     }
-    if !status.exec_busy() && !status.exec_done() {
-        return Err(ProbeRsError::Xtensa(XtensaError::XdmError(
-            Error::InstructionIgnored,
-        )));
+    if status.exec_busy() {
+        return Err(Error::ExecBusy);
+    }
+    if status.exec_done() {
+        return Ok(CommandResult::None);
     }
 
-    Ok(CommandResult::None)
+    Err(Error::InstructionIgnored)
 }
 
 bitfield::bitfield! {
+    /// Power and Reset Control register
     #[derive(Copy, Clone)]
-    pub struct PowerControl(u8);
+    pub struct PowerControl(pub u8);
+    impl Debug;
 
+    /// Request power to core
     pub core_wakeup,    set_core_wakeup:    0;
+
+    /// Request power to Memory domain
     pub mem_wakeup,     set_mem_wakeup:     1;
+
+    /// Request power to Debug module
     pub debug_wakeup,   set_debug_wakeup:   2;
+
+    /// Setting to 1 asserts reset to the core
     pub core_reset,     set_core_reset:     4;
+
+    /// Setting to 1 asserts reset to the Xtensa Debug module
     pub debug_reset,    set_debug_reset:    6;
+
+    /// Set to enable JTAG access to Debug
+    ///
+    /// Tied high in configurations without PSO.
     pub jtag_debug_use, set_jtag_debug_use: 7;
 }
 
 bitfield::bitfield! {
+    /// Power and Reset Status register
     #[derive(Copy, Clone)]
-    pub struct PowerStatus(u8);
+    pub struct PowerStatus(pub u8);
+    impl Debug;
 
+    /// Set if core is powered on
     pub core_domain_on,    _: 0;
+
+    /// Set if memory domain is powered on
     pub mem_domain_on,     _: 1;
+
+    /// Set if debug domain is powered on
     pub debug_domain_on,   _: 2;
+
+    /// Set if any core wakeup signal is set. Indicates some
+    /// agent still requires power to the core.
     pub core_still_needed, _: 3;
+
+    /// Core was reset since last time this bit was cleared
+    ///
     /// Clears bit when written as 1
     pub core_was_reset,    set_core_was_reset: 4;
+
+    /// Debug module was reset since last time this bit was cleared
+    ///
     /// Clears bit when written as 1
     pub debug_was_reset,   set_debug_was_reset: 6;
 }
 
 bitfield::bitfield! {
+    /// Debug Status register
+    ///
+    /// The DSR register provides OCD status to host debugger.
     #[derive(Copy, Clone)]
-    pub struct DebugStatus(u32);
+    pub struct DebugStatus(pub u32);
     impl Debug;
 
-    // Cleared by writing 1
+    /// Instruction in DIR completed execution (w/ or w/o exception)
+    ///
+    /// Cleared by writing 1
     pub exec_done,         set_exec_done: 0;
-    // Cleared by writing 1
+
+    /// A previous instruction in DIR completed with an exception
+    ///
+    /// Cleared by writing 1
     pub exec_exception,    set_exec_exception: 1;
+
+    /// Core is executing DIR (meaningful while Stopped is 1)
     pub exec_busy,         _: 2;
-    // Cleared by writing 1
+
+    /// DIR execution attempted while previous execute still busy
+    ///
+    /// Cleared by writing 1
     pub exec_overrun,      set_exec_overrun: 3;
+
+    /// Core is under OCD debug control, in Stopped or executing DIR
     pub stopped,           _: 4;
-    // Cleared by writing 1
+
+    /// Core wrote to DDR, i.e. executed WSR.DDR or XSR.DDR
+    ///
+    /// Cleared by writing 1
     pub core_wrote_ddr,    set_core_wrote_ddr: 10;
-    // Cleared by writing 1
+
+    /// Core read from DDR, i.e. executed RSR.DDR or XSR.DDR
+    ///
+    /// Cleared by writing 1
     pub core_read_ddr,     set_core_read_ddr: 11;
-    // Cleared by writing 1
+
+    /// Host wrote to DDR (via JTAG or APB) (includes DDREXEC)
+    ///
+    /// Cleared by writing 1
     pub host_wrote_ddr,    set_host_wrote_ddr: 14;
-    // Cleared by writing 1
+
+    /// Host read from DDR (via JTAG or APB) (includes DDREXEC)
+    ///
+    /// Cleared by writing 1
     pub host_read_ddr,     set_host_read_ddr: 15;
-    // Cleared by writing 1
+
+    /// Debug interrupt pending due to BreakIn signal
+    ///
+    /// Cleared by writing 1
     pub debug_pend_break,  set_debug_pend_break: 16;
-    // Cleared by writing 1
+
+    /// Debug interrupt pending due to DCR.DebugInterrupt
+    ///
+    /// Cleared by writing 1
     pub debug_pend_host,   set_debug_pend_host: 17;
-    // Cleared by writing 1
+
+    /// Debug interrupt pending due to TRAX PTO
+    ///
+    /// Cleared by writing 1
     pub debug_pend_trax,   set_debug_pend_trax: 18;
-    // Cleared by writing 1
+
+    /// Debug interrupt taken due to BreakIn signal
+    ///
+    /// Cleared by writing 1
     pub debug_int_break,   set_debug_int_break: 20;
-    // Cleared by writing 1
+
+    /// Debug interrupt taken due to DCR.DebugInterrupt signal
+    ///
+    /// Cleared by writing 1
     pub debug_int_host,    set_debug_int_host: 21;
-    // Cleared by writing 1
+
+    /// Debug interrupt taken due to TRAX PTO
+    ///
+    /// Cleared by writing 1
     pub debug_int_trax,    set_debug_int_trax: 22;
-    // Cleared by writing 1
+
+    /// Set when RunStall input to Xtensa changes polarity
+    ///
+    /// Cleared by writing 1
     pub run_stall_toggle,  set_run_stall_toggle: 23;
+
+    /// Provides the real-time value of the RunStall input to Xtensa
     pub run_stall_sample,  _: 24;
+
+    /// Break-out topology detection status bit (BreakOutAck signal state)
     pub break_out_ack_iti, _: 25;
+
+    /// Break-in topology detection status bit (BreakIn signal state)
     pub break_in_iti,      _: 26;
+
+    /// Always 1 (Read as zero when the Debug module is powered off.)
     pub dbgmod_power_on,   _: 31;
+
 }
 
 /// An abstraction over all registers that can be accessed via the NAR/NDR instruction pair.
-trait NexusRegister: Sized + Copy + Debug {
+pub(crate) trait NexusRegister: Sized + Copy + Debug {
     /// NAR register address
     const ADDRESS: u8;
     const NAME: &'static str;
@@ -741,7 +1099,7 @@ impl NexusRegister for DebugStatus {
 
 /// Writes and executes DIR.
 #[derive(Copy, Clone, Debug)]
-struct OcdId(u32);
+struct OcdId(pub u32);
 
 impl NexusRegister for OcdId {
     const ADDRESS: u8 = NARADR_OCDID;
@@ -757,29 +1115,47 @@ impl NexusRegister for OcdId {
 }
 
 bitfield::bitfield! {
+    /// Debug Control register bits.
     #[derive(Copy, Clone)]
-    pub struct DebugControlBits(u32);
+    pub struct DebugControlBits(pub u32);
     impl Debug;
 
+    /// Set to activate the OCD.
     pub enable_ocd,          set_enable_ocd         : 0;
-    // R/set
+
+    /// Set to break the core (same as DSR.DebugPendHost)
+    ///
+    /// R/set
     pub debug_interrupt,     set_debug_interrupt    : 1;
+
+    /// Set to allow debug interrupts to supersede all conditions
     pub interrupt_all_conds, set_interrupt_all_conds: 2;
 
+    /// Enable BreakIn
     pub break_in_en,         set_break_in_en        : 16;
+
+    /// Enable BreakOut
     pub break_out_en,        set_break_out_en       : 17;
 
+    /// A software-set flag that indicates user-controlled debug mode
     pub debug_sw_active,     set_debug_sw_active    : 20;
+
+    /// Enable the RunStall input
     pub run_stall_in_en,     set_run_stall_in_en    : 21;
+
+    /// Enable the XOCDMode output
     pub debug_mode_out_en,   set_debug_mode_out_en  : 22;
 
+    /// BreakOut topology detection control bit
     pub break_out_ito,       set_break_out_ito      : 24;
+
+    /// BreakInAck topology detection control bit
     pub break_in_ack_ito,    set_break_in_ack_ito   : 25;
 }
 
 #[derive(Copy, Clone, Debug)]
 /// Bits written as 1 are set to 1 in hardware.
-struct DebugControlSet(DebugControlBits);
+pub struct DebugControlSet(pub(crate) DebugControlBits);
 
 impl NexusRegister for DebugControlSet {
     const ADDRESS: u8 = NARADR_DCRSET;
@@ -790,13 +1166,13 @@ impl NexusRegister for DebugControlSet {
     }
 
     fn bits(&self) -> u32 {
-        self.0 .0
+        self.0.0
     }
 }
 
 #[derive(Copy, Clone, Debug)]
 /// Bits written as 1 are set to 0 in hardware.
-struct DebugControlClear(DebugControlBits);
+pub struct DebugControlClear(pub(crate) DebugControlBits);
 
 impl NexusRegister for DebugControlClear {
     const ADDRESS: u8 = NARADR_DCRCLR;
@@ -807,13 +1183,13 @@ impl NexusRegister for DebugControlClear {
     }
 
     fn bits(&self) -> u32 {
-        self.0 .0
+        self.0.0
     }
 }
 
 /// Writes DDR.
 #[derive(Copy, Clone, Debug)]
-struct DebugDataRegister(u32);
+struct DebugDataRegister(pub u32);
 
 impl NexusRegister for DebugDataRegister {
     const ADDRESS: u8 = NARADR_DDR;
@@ -830,7 +1206,7 @@ impl NexusRegister for DebugDataRegister {
 
 /// Writes DDR and executes DIR on write AND READ.
 #[derive(Copy, Clone, Debug)]
-struct DebugDataAndExecRegister(u32);
+struct DebugDataAndExecRegister(pub u32);
 
 impl NexusRegister for DebugDataAndExecRegister {
     const ADDRESS: u8 = NARADR_DDREXEC;
@@ -847,7 +1223,7 @@ impl NexusRegister for DebugDataAndExecRegister {
 
 /// Writes DIR.
 #[derive(Copy, Clone, Debug)]
-struct DebugInstructionRegister(u32);
+struct DebugInstructionRegister(pub u32);
 
 impl NexusRegister for DebugInstructionRegister {
     const ADDRESS: u8 = NARADR_DIR0;
@@ -864,7 +1240,7 @@ impl NexusRegister for DebugInstructionRegister {
 
 /// Writes and executes DIR.
 #[derive(Copy, Clone, Debug)]
-struct DebugInstructionAndExecRegister(u32);
+struct DebugInstructionAndExecRegister(pub u32);
 
 impl NexusRegister for DebugInstructionAndExecRegister {
     const ADDRESS: u8 = NARADR_DIR0EXEC;

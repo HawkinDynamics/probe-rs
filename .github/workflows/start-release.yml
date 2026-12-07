@@ -15,9 +15,9 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     env:
-      BRANCH_NAME: release/${{ inputs.version }}
+      BRANCH_NAME: create-release/${{ inputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # The custom token is needed so that this workflow can trigger
           # another workflow. By default, pushing tags from inside a workflow
@@ -28,10 +28,6 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-release,cargo-semver-checks
-      - name: Install libudev (linux)
-        run: |
-          sudo apt update
-          sudo apt install -y libudev-dev
       - name: Install SSH
         run: |
           apt-get update -y && apt-get install openssh-client -y
@@ -65,13 +61,13 @@ jobs:
 
       - name: Bump versions
         run: |
-          cargo release version ${{ inputs.version }} --exclude probe-rs-mi --execute --verbose --no-confirm --allow-branch ${BRANCH_NAME}
+          # mi and rpc follow a separate versioning scheme
+          cargo release version ${{ inputs.version }} --exclude probe-rs-mi --exclude probe-rs-rpc --exclude probe-rs-rpc-client --execute --verbose --no-confirm --allow-branch ${BRANCH_NAME}
           cargo release replace --execute --verbose --no-confirm
           cargo release hook --execute --verbose --no-confirm
           cargo release commit --execute --verbose --no-confirm --sign-commit
         env:
           SSH_AUTH_SOCK: /tmp/ssh_agent.sock
-
 
       - name: Check semver compliance
         run: |
@@ -83,15 +79,28 @@ jobs:
 
       - name: create pull request
         run: |
-          gh pr create -B master -H "${BRANCH_NAME}"\
+          # PR patch version releases against the corresponding release/$version branch
+          # and all other versions against master
+          IFS='.' read -ra version <<< "${{ inputs.version }}"
+          if [[ "${version[2]}" == "0" ]]
+          then
+            branch="master"
+          else
+            branch="release/${version[0]}.${version[1]}"
+          fi
+          gh pr create -B $branch -H "${BRANCH_NAME}"\
             --title "Release ${{ inputs.version }}"\
             --label "release"\
-            --label "skip-changelog"\
+            --label "changelog:skip"\
             --body "Released packages are:
 
           - probe-rs
           - probe-rs-target
           - target-gen
-          - rtthost"
+          - probe-rs-tools
+          - probe-rs-mi
+          - probe-rs-rpc
+          - probe-rs-rpc-client
+          - probe-rs-debug"
         env:
-            GH_TOKEN: ${{ secrets.GH_PAT }}
+          GH_TOKEN: ${{ secrets.GH_PAT }}

@@ -19,7 +19,9 @@ impl ConfigureRequest {
 }
 
 impl Request for ConfigureRequest {
-    const COMMAND_ID: CommandId = CommandId::JtagConfigure;
+    fn command(&self) -> CommandId {
+        CommandId::JtagConfigure
+    }
 
     type Response = ConfigureResponse;
 
@@ -32,9 +34,11 @@ impl Request for ConfigureRequest {
     fn parse_response(&self, buffer: &[u8]) -> Result<Self::Response, SendError> {
         let status = Status::from_byte(buffer[0])?;
 
-        Ok(ConfigureResponse(status))
+        Ok(ConfigureResponse { status })
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct ConfigureResponse(pub(crate) Status);
+pub struct ConfigureResponse {
+    pub(crate) status: Status,
+}

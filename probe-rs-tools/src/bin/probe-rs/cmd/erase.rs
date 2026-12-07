@@ -1,21 +1,36 @@
-use probe_rs::{
-    flashing::{erase_all, FlashProgress},
-    probe::list::Lister,
-};
-
-use crate::util::common_options::ProbeOptions;
+use crate::util::{cli, common_options::ProbeOptions, flash::CliProgressBars};
+use probe_rs_rpc_client::RpcClient;
 
 #[derive(clap::Parser)]
 pub struct Cmd {
     #[clap(flatten)]
     common: ProbeOptions,
+
+    #[arg(long, help_heading = "DOWNLOAD CONFIGURATION")]
+    pub disable_progressbars: bool,
+
+    /// Whether to read the RTT output from the flash loader, if available.
+    #[clap(long)]
+    pub read_flasher_rtt: bool,
 }
 
 impl Cmd {
-    pub fn run(self, lister: &Lister) -> anyhow::Result<()> {
-        let (mut session, _probe_options) = self.common.simple_attach(lister)?;
+    pub async fn run(self, client: RpcClient) -> anyhow::Result<()> {
+        let session = cli::attach_probe(&client, self.common, None, false).await?;
 
-        erase_all(&mut session, FlashProgress::empty())?;
+        let pb = if self.disable_progressbars {
+            None
+        } else {
+            Some(CliProgressBars::new())
+        };
+
+        session
+            .erase_all(self.read_flasher_rtt, async move |event| {
+                if let Some(pb) = pb.as_ref() {
+                    pb.handle(event);
+                }
+            })
+            .await?;
 
         Ok(())
     }
